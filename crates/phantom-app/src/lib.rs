@@ -583,13 +583,17 @@ impl PhantomApp {
                 sp.snap(0.0);
             }
         }
-        match &pane.backend {
+        Self::send_backend_bytes(&pane.backend, self.sync_conn.as_ref(), bytes);
+    }
+
+    fn send_backend_bytes(backend: &PaneBackend, sync_conn: Option<&SyncClientConn>, bytes: &[u8]) {
+        match backend {
             #[cfg(not(any(target_os = "ios", target_os = "android")))]
             PaneBackend::Local(pty) => {
                 let _ = pty.write_bytes(bytes);
             }
             PaneBackend::Remote { session_id } => {
-                if let Some(conn) = &self.sync_conn {
+                if let Some(conn) = sync_conn {
                     let _ = conn.send(SyncMessage::PtyInput {
                         session_id: *session_id,
                         bytes: bytes.to_vec(),
@@ -1802,6 +1806,10 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
                 let scroll_output = self.config.scroll_to_bottom_on_output;
                 if let Some(pane) = self.panes.get_mut(&pane_id) {
                     pane.terminal.feed(&bytes);
+                    let replies = std::mem::take(&mut pane.terminal.pending_replies);
+                    for reply in replies {
+                        Self::send_backend_bytes(&pane.backend, self.sync_conn.as_ref(), &reply);
+                    }
                     if scroll_output {
                         pane.terminal.viewport_scroll = 0;
                     }

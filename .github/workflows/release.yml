@@ -19,6 +19,7 @@ jobs:
   build-macos:
     name: macOS (${{ matrix.arch }})
     runs-on: macos-15
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -70,6 +71,7 @@ jobs:
   build-linux:
     name: Linux (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -166,6 +168,7 @@ jobs:
   build-windows:
     name: Windows (x86_64)
     runs-on: windows-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
@@ -206,6 +209,7 @@ jobs:
   build-android:
     name: Android (arm64-v8a + x86_64 APK)
     runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
@@ -227,7 +231,9 @@ jobs:
         with:
           key: android
 
-      - uses: taiki-e/install-action@cargo-ndk
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
 
       - name: Set release metadata and NDK env
         shell: bash
@@ -264,6 +270,7 @@ jobs:
   build-ios:
     name: iOS (xcframework + unsigned IPA + simulator app)
     runs-on: macos-15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
@@ -382,6 +389,7 @@ jobs:
   release:
     name: Publish GitHub Release
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     needs: [build-macos, build-linux, build-windows, build-android, build-ios]
     steps:
       - name: Set release metadata

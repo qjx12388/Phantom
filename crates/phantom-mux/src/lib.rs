@@ -77,8 +77,14 @@ impl ManagedSession {
             return;
         }
         let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
-        if let Ok(mut term) = self.terminal.lock() {
+        let replies = if let Ok(mut term) = self.terminal.lock() {
             term.feed(&bytes);
+            std::mem::take(&mut term.pending_replies)
+        } else {
+            Vec::new()
+        };
+        for reply in replies {
+            let _ = self.send_input(&reply);
         }
         if let Ok(mut ring) = self.output_ring.lock() {
             ring.push(seq, bytes.clone());
