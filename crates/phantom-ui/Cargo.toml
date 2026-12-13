@@ -1,0 +1,11 @@
+[package]
+name = "phantom-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+phantom-config.workspace = true
+phantom-gpu.workspace = true
+phantom-sync.workspace = true
+phantom-vt.workspace = true
