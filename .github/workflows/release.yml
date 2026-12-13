@@ -1,0 +1,419 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - '[0-9]+.[0-9]+.[0-9]+*'
+      - 'v[0-9]+.[0-9]+.[0-9]+*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (e.g. 0.0.1)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: macOS (${{ matrix.arch }})
+    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch: arm64
+          - target: x86_64-apple-darwin
+            arch: x86_64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.99.1'
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: macos-${{ matrix.arch }}
+
+      - name: Set release metadata
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "RELEASE_VERSION=${TAG#v}" >> "$GITHUB_ENV"
+
+      - name: Run workspace tests
+        if: matrix.target == 'aarch64-apple-darwin'
+        shell: bash
+        run: cargo test --workspace
+
+      - name: Build and package macOS app & CLI archive
+        shell: bash
+        run: |
+          VERSION="${RELEASE_VERSION}" TARGET="${{ matrix.target }}" ./scripts/package_macos.sh
+          tar -C "target/${{ matrix.target }}/release" \
+            -czf "dist/phantom-${RELEASE_VERSION}-macos-${{ matrix.arch }}.tar.gz" \
+            phantom phantomd
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: |
+            dist/Phantom-${{ env.RELEASE_VERSION }}-macos-${{ matrix.arch }}.dmg
+            dist/phantom-${{ env.RELEASE_VERSION }}-macos-${{ matrix.arch }}.tar.gz
+          if-no-files-found: error
+
+  build-linux:
+    name: Linux (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+            deb_arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+            deb_arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.99.1'
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-${{ matrix.arch }}
+
+      - name: Set release metadata
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "RELEASE_VERSION=${TAG#v}" >> "$GITHUB_ENV"
+
+      - name: Install Linux system dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libxkbcommon-dev \
+            libxcb1-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            libfontconfig1-dev \
+            fonts-dejavu-core \
+            fonts-noto-cjk \
+            dpkg
+
+      - name: Run workspace tests
+        shell: bash
+        run: cargo test --workspace
+
+      - name: Build and package Linux tar.gz & deb
+        shell: bash
+        run: |
+          cargo build --release -p phantom-desktop -p phantomd
+          mkdir -p dist deb-staging/DEBIAN deb-staging/usr/bin \
+            deb-staging/usr/share/applications \
+            deb-staging/usr/share/icons/hicolor/512x512/apps
+
+          cp target/release/phantom target/release/phantomd deb-staging/usr/bin/
+          chmod 755 deb-staging/usr/bin/phantom deb-staging/usr/bin/phantomd
+          cp apps/desktop/phantom.desktop deb-staging/usr/share/applications/phantom.desktop
+          cp assets/icons/phantom-512.png deb-staging/usr/share/icons/hicolor/512x512/apps/phantom.png
+
+          cat > deb-staging/DEBIAN/control <<EOF
+          Package: phantom-terminal
+          Version: ${RELEASE_VERSION}
+          Section: utils
+          Priority: optional
+          Architecture: ${{ matrix.deb_arch }}
+          Maintainer: Phantom Contributors <qjx12388@gmail.com>
+          Description: GPU-accelerated cross-platform terminal with real-time E2EE sync
+          EOF
+
+          dpkg-deb --build deb-staging "dist/phantom_${RELEASE_VERSION}_${{ matrix.deb_arch }}.deb"
+
+          TAR_SRC="$(mktemp -d)"
+          cp target/release/phantom target/release/phantomd apps/desktop/phantom.desktop "$TAR_SRC/"
+          cp assets/icons/phantom-512.png "$TAR_SRC/phantom.png"
+          tar -C "$TAR_SRC" -czf "dist/phantom-${RELEASE_VERSION}-linux-${{ matrix.arch }}.tar.gz" .
+          rm -rf "$TAR_SRC" deb-staging
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ matrix.arch }}
+          path: |
+            dist/phantom-${{ env.RELEASE_VERSION }}-linux-${{ matrix.arch }}.tar.gz
+            dist/phantom_${{ env.RELEASE_VERSION }}_${{ matrix.deb_arch }}.deb
+          if-no-files-found: error
+
+  build-windows:
+    name: Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.99.1'
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-x86_64
+
+      - name: Set release metadata
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "RELEASE_VERSION=${TAG#v}" >> "$GITHUB_ENV"
+
+      - name: Run workspace tests
+        shell: bash
+        run: cargo test --workspace
+
+      - name: Build and package Windows zip
+        shell: bash
+        run: |
+          cargo build --release -p phantom-desktop -p phantomd
+          mkdir -p dist staging
+          cp target/release/phantom.exe target/release/phantomd.exe assets/icons/phantom.ico staging/
+          powershell.exe -NoProfile -Command "Compress-Archive -Path 'staging/*' -DestinationPath \"dist/phantom-${RELEASE_VERSION}-windows-x86_64.zip\" -Force"
+          rm -rf staging
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x86_64
+          path: dist/phantom-${{ env.RELEASE_VERSION }}-windows-x86_64.zip
+          if-no-files-found: error
+
+  build-android:
+    name: Android (arm64-v8a + x86_64 APK)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.99.1'
+          targets: aarch64-linux-android,x86_64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+
+      - uses: taiki-e/install-action@cargo-ndk
+
+      - name: Set release metadata and NDK env
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "RELEASE_VERSION=${TAG#v}" >> "$GITHUB_ENV"
+          if [[ -z "${ANDROID_NDK_HOME:-}" ]]; then
+            if [[ -n "${ANDROID_NDK_LATEST_HOME:-}" ]]; then
+              echo "ANDROID_NDK_HOME=${ANDROID_NDK_LATEST_HOME}" >> "$GITHUB_ENV"
+            elif [[ -n "${ANDROID_HOME:-}" && -d "${ANDROID_HOME}/ndk" ]]; then
+              NDK_DIR="$(ls -1d "${ANDROID_HOME}/ndk/"* | sort -V | tail -n 1)"
+              echo "ANDROID_NDK_HOME=${NDK_DIR}" >> "$GITHUB_ENV"
+            fi
+          fi
+
+      - name: Build native Android libraries & universal release APK
+        shell: bash
+        run: |
+          cargo ndk -t arm64-v8a -t x86_64 -o apps/android/app/src/main/jniLibs build --release -p phantom-mobile
+          gradle -p apps/android assembleRelease -PphantomVersion="${RELEASE_VERSION}"
+          mkdir -p dist
+          cp apps/android/app/build/outputs/apk/release/app-release.apk \
+            "dist/Phantom-${RELEASE_VERSION}-android-universal.apk"
+          unzip -l "dist/Phantom-${RELEASE_VERSION}-android-universal.apk" | grep -q 'lib/arm64-v8a/libphantom_mobile.so'
+          unzip -l "dist/Phantom-${RELEASE_VERSION}-android-universal.apk" | grep -q 'lib/x86_64/libphantom_mobile.so'
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: dist/Phantom-${{ env.RELEASE_VERSION }}-android-universal.apk
+          if-no-files-found: error
+
+  build-ios:
+    name: iOS (xcframework + unsigned IPA + simulator app)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.99.1'
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ios
+
+      - name: Set release metadata
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "RELEASE_VERSION=${TAG#v}" >> "$GITHUB_ENV"
+
+      - name: Build phantom-mobile for iOS device and simulator
+        shell: bash
+        run: |
+          cargo build --release -p phantom-mobile --target aarch64-apple-ios
+          cargo build --release -p phantom-mobile --target aarch64-apple-ios-sim
+
+      - name: Package XCFramework, unsigned IPA, and simulator app
+        shell: bash
+        run: |
+          mkdir -p dist
+          STAGING="$(mktemp -d)"
+          trap 'rm -rf "$STAGING"' EXIT
+
+          mkdir -p "$STAGING/headers"
+          cp apps/ios/phantom_mobile.h "$STAGING/headers/"
+
+          xcodebuild -create-xcframework \
+            -library target/aarch64-apple-ios/release/libphantom_mobile.a \
+            -headers "$STAGING/headers" \
+            -library target/aarch64-apple-ios-sim/release/libphantom_mobile.a \
+            -headers "$STAGING/headers" \
+            -output "$STAGING/PhantomMobile.xcframework"
+          (cd "$STAGING" && zip -ry "$GITHUB_WORKSPACE/dist/PhantomMobile-${RELEASE_VERSION}-ios.xcframework.zip" PhantomMobile.xcframework)
+
+          IOS_LINK_FLAGS=(
+            -framework UIKit
+            -framework Foundation
+            -framework CoreGraphics
+            -framework CoreText
+            -framework CoreFoundation
+            -framework QuartzCore
+            -framework Metal
+            -framework Security
+            -framework CoreMotion
+            -framework GameController
+            -framework SystemConfiguration
+            -framework ImageIO
+            -framework UniformTypeIdentifiers
+            -lc++
+          )
+
+          # Device unsigned IPA
+          DEV_PAYLOAD="$STAGING/ipa/Payload"
+          DEV_APP="$DEV_PAYLOAD/Phantom.app"
+          mkdir -p "$DEV_APP"
+          cp apps/ios/Info.plist "$DEV_APP/Info.plist"
+          plutil -replace CFBundleShortVersionString -string "${RELEASE_VERSION}" "$DEV_APP/Info.plist"
+          plutil -replace MinimumOSVersion -string "16.0" "$DEV_APP/Info.plist"
+          printf 'APPL????' > "$DEV_APP/PkgInfo"
+          xcrun actool apps/ios/Assets.xcassets \
+            --compile "$DEV_APP" \
+            --platform iphoneos \
+            --minimum-deployment-target 16.0 \
+            --app-icon AppIcon \
+            --output-partial-info-plist "$STAGING/dev_partial.plist"
+          xcrun --sdk iphoneos swiftc -parse-as-library -O \
+            -target arm64-apple-ios16.0 \
+            -import-objc-header apps/ios/phantom_mobile.h \
+            apps/ios/PhantomApp.swift \
+            target/aarch64-apple-ios/release/libphantom_mobile.a \
+            "${IOS_LINK_FLAGS[@]}" \
+            -o "$DEV_APP/Phantom"
+          (cd "$STAGING/ipa" && zip -ry "$GITHUB_WORKSPACE/dist/Phantom-${RELEASE_VERSION}-ios-unsigned.ipa" Payload)
+
+          # Simulator app
+          SIM_ROOT="$STAGING/sim"
+          SIM_APP="$SIM_ROOT/Phantom.app"
+          mkdir -p "$SIM_APP"
+          cp apps/ios/Info.plist "$SIM_APP/Info.plist"
+          plutil -replace CFBundleShortVersionString -string "${RELEASE_VERSION}" "$SIM_APP/Info.plist"
+          plutil -replace MinimumOSVersion -string "16.0" "$SIM_APP/Info.plist"
+          printf 'APPL????' > "$SIM_APP/PkgInfo"
+          xcrun actool apps/ios/Assets.xcassets \
+            --compile "$SIM_APP" \
+            --platform iphonesimulator \
+            --minimum-deployment-target 16.0 \
+            --app-icon AppIcon \
+            --output-partial-info-plist "$STAGING/sim_partial.plist"
+          xcrun --sdk iphonesimulator swiftc -parse-as-library -O \
+            -target arm64-apple-ios16.0-simulator \
+            -import-objc-header apps/ios/phantom_mobile.h \
+            apps/ios/PhantomApp.swift \
+            target/aarch64-apple-ios-sim/release/libphantom_mobile.a \
+            "${IOS_LINK_FLAGS[@]}" \
+            -o "$SIM_APP/Phantom"
+          (cd "$SIM_ROOT" && zip -ry "$GITHUB_WORKSPACE/dist/Phantom-${RELEASE_VERSION}-ios-simulator.app.zip" Phantom.app)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ios-bundles
+          path: |
+            dist/PhantomMobile-${{ env.RELEASE_VERSION }}-ios.xcframework.zip
+            dist/Phantom-${{ env.RELEASE_VERSION }}-ios-unsigned.ipa
+            dist/Phantom-${{ env.RELEASE_VERSION }}-ios-simulator.app.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-24.04
+    needs: [build-macos, build-linux, build-windows, build-android, build-ios]
+    steps:
+      - name: Set release metadata
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "RELEASE_VERSION=${TAG#v}" >> "$GITHUB_ENV"
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        shell: bash
+        run: |
+          cd release-assets
+          find . -maxdepth 1 -type f ! -name 'SHA256SUMS.txt' -exec basename {} \; | sort | xargs sha256sum > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          shopt -s nullglob
+          ASSETS=(release-assets/*)
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release upload "${RELEASE_TAG}" "${ASSETS[@]}" --clobber
+          else
+            gh release create "${RELEASE_TAG}" "${ASSETS[@]}" \
+              --title "Phantom ${RELEASE_TAG}" \
+              --notes "Phantom ${RELEASE_TAG} cross-platform release (macOS, Linux, Windows, Android, iOS)."
+          fi
