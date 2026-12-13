@@ -24,6 +24,19 @@ pub extern "C" fn phantom_ios_main() {
 
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_dev_phantom_MainActivity_nativeSetInsets(
+    _env: *mut std::ffi::c_void,
+    _this: *mut std::ffi::c_void,
+    top: f32,
+    bottom: f32,
+    left: f32,
+    right: f32,
+) {
+    set_mobile_safe_insets(top, bottom, left, right);
+}
+
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
 pub fn android_main(app: android_activity::AndroidApp) {
     use phantom_app::{AppEvent, LaunchOptions, PhantomApp};
     use winit::event_loop::EventLoop;

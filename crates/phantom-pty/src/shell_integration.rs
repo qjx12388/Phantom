@@ -1,8 +1,8 @@
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use std::path::PathBuf;
 
 /// Prepares lightweight OSC 133 + OSC 7 shell integration environment variables.
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub fn prepare_shell_env(shell_path: &str) -> Vec<(String, String)> {
     let base_dir = std::env::temp_dir().join("phantom-shell-integration");
     if std::fs::create_dir_all(&base_dir).is_err() {
@@ -41,7 +41,7 @@ pub fn prepare_shell_env(shell_path: &str) -> Vec<(String, String)> {
     env
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn zsh_zshenv() -> &'static str {
     r#"if [[ -n "${PHANTOM_ORIG_ZDOTDIR:-}" && -f "$PHANTOM_ORIG_ZDOTDIR/.zshenv" ]]; then
   ZDOTDIR="$PHANTOM_ORIG_ZDOTDIR" source "$PHANTOM_ORIG_ZDOTDIR/.zshenv"
@@ -49,7 +49,7 @@ fi
 "#
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn zsh_zprofile() -> &'static str {
     r#"if [[ -n "${PHANTOM_ORIG_ZDOTDIR:-}" && -f "$PHANTOM_ORIG_ZDOTDIR/.zprofile" ]]; then
   ZDOTDIR="$PHANTOM_ORIG_ZDOTDIR" source "$PHANTOM_ORIG_ZDOTDIR/.zprofile"
@@ -57,7 +57,7 @@ fi
 "#
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn zsh_zshrc() -> &'static str {
     r#"if [[ -n "${PHANTOM_ORIG_ZDOTDIR:-}" ]]; then
   local _phantom_saved="$ZDOTDIR"
@@ -84,7 +84,7 @@ add-zsh-hook preexec __phantom_preexec
 "#
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn bash_rc() -> &'static str {
     r#"[[ -f "$HOME/.bashrc" ]] && source "$HOME/.bashrc"
 __phantom_prompt() {
@@ -95,7 +95,7 @@ PROMPT_COMMAND="__phantom_prompt${PROMPT_COMMAND:+;$PROMPT_COMMAND}"
 "#
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub fn integration_dir() -> PathBuf {
     std::env::temp_dir().join("phantom-shell-integration")
 }

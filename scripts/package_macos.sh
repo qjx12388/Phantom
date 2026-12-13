@@ -4,12 +4,19 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-ARCH="$(uname -m)"
-VERSION="0.1.0"
+TARGET="${TARGET:-}"
+if [[ "$TARGET" == "aarch64-apple-darwin" ]]; then
+  ARCH="arm64"
+elif [[ "$TARGET" == "x86_64-apple-darwin" ]]; then
+  ARCH="x86_64"
+else
+  ARCH="$(uname -m)"
+fi
+VERSION="${VERSION:-0.0.1}"
 APP_NAME="Phantom"
 DIST_DIR="$ROOT/dist"
 APP_DIR="$DIST_DIR/${APP_NAME}.app"
-DMG_PATH="$DIST_DIR/${APP_NAME}-${VERSION}-${ARCH}.dmg"
+DMG_PATH="$DIST_DIR/${APP_NAME}-${VERSION}-macos-${ARCH}.dmg"
 ICNS_SRC="$ROOT/assets/icons/Phantom.icns"
 
 if [[ ! -f "$ICNS_SRC" ]]; then
@@ -18,14 +25,21 @@ if [[ ! -f "$ICNS_SRC" ]]; then
 fi
 
 echo "=== Building Release Binaries (phantom, phantomd) ==="
-cargo build --release -p phantom-desktop -p phantomd
+CARGO_TARGET_ARGS=()
+TARGET_RELEASE_DIR="$ROOT/target/release"
+if [[ -n "$TARGET" ]]; then
+  rustup target add "$TARGET"
+  CARGO_TARGET_ARGS=(--target "$TARGET")
+  TARGET_RELEASE_DIR="$ROOT/target/$TARGET/release"
+fi
+cargo build --release "${CARGO_TARGET_ARGS[@]}" -p phantom-desktop -p phantomd
 
 echo "=== Assembling ${APP_DIR} ==="
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
-cp "$ROOT/target/release/phantom" "$APP_DIR/Contents/MacOS/phantom"
-cp "$ROOT/target/release/phantomd" "$APP_DIR/Contents/MacOS/phantomd"
+cp "$TARGET_RELEASE_DIR/phantom" "$APP_DIR/Contents/MacOS/phantom"
+cp "$TARGET_RELEASE_DIR/phantomd" "$APP_DIR/Contents/MacOS/phantomd"
 chmod 755 "$APP_DIR/Contents/MacOS/phantom" "$APP_DIR/Contents/MacOS/phantomd"
 cp "$ICNS_SRC" "$APP_DIR/Contents/Resources/Phantom.icns"
 printf 'APPL????' > "$APP_DIR/Contents/PkgInfo"
@@ -76,7 +90,16 @@ STAGING_DIR="$(mktemp -d)"
 trap 'rm -rf "$STAGING_DIR"' EXIT
 cp -R "$APP_DIR" "$STAGING_DIR/"
 ln -s /Applications "$STAGING_DIR/Applications"
-hdiutil create -volname "$APP_NAME" -srcfolder "$STAGING_DIR" -ov -format UDZO "$DMG_PATH"
+for attempt in 1 2 3; do
+  if hdiutil create -volname "$APP_NAME" -srcfolder "$STAGING_DIR" -ov -format UDZO "$DMG_PATH"; then
+    break
+  fi
+  if [[ "$attempt" -eq 3 ]]; then
+    echo "hdiutil create failed after 3 attempts" >&2
+    exit 1
+  fi
+  sleep 2
+done
 
 echo "=== Packaged Deliverables ==="
 ls -lh "$APP_DIR" "$DMG_PATH"

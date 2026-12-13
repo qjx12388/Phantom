@@ -68,11 +68,16 @@ async fn e2e_daemon_syncs_live_pty_and_crdt_between_quic_and_ws_clients() {
             rows: 24,
         })
         .unwrap();
+    #[cfg(windows)]
+    let eol = "\r\n";
+    #[cfg(not(windows))]
+    let eol = "\n";
+
     client_a
         .conn
         .send(SyncMessage::PtyInput {
             session_id,
-            bytes: b"echo PHANTOM_E2E_OK\n".to_vec(),
+            bytes: format!("echo PHANTOM_E2E_OK{eol}").into_bytes(),
         })
         .unwrap();
 
@@ -154,7 +159,7 @@ async fn e2e_daemon_syncs_live_pty_and_crdt_between_quic_and_ws_clients() {
         .conn
         .send(SyncMessage::PtyInput {
             session_id,
-            bytes: b"echo FROM_CLIENT_B\n".to_vec(),
+            bytes: format!("echo FROM_CLIENT_B{eol}").into_bytes(),
         })
         .unwrap();
 
@@ -209,7 +214,7 @@ async fn e2e_daemon_syncs_live_pty_and_crdt_between_quic_and_ws_clients() {
 
     let _ = client_a.conn.send(SyncMessage::PtyInput {
         session_id,
-        bytes: b"exit\n".to_vec(),
+        bytes: format!("exit{eol}").into_bytes(),
     });
     let _ = std::fs::remove_dir_all(&dir);
 }

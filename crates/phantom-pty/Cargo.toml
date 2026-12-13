@@ -7,5 +7,5 @@ license.workspace = true
 [dependencies]
 thiserror.workspace = true
 
-[target.'cfg(not(target_os = "ios"))'.dependencies]
+[target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 portable-pty.workspace = true

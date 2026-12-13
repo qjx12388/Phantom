@@ -3,10 +3,10 @@ mod macos_menu;
 pub mod menu;
 
 use std::collections::HashMap;
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use std::io::Read;
 use std::path::PathBuf;
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -16,7 +16,7 @@ use phantom_config::themes::{builtin_themes, by_name};
 use phantom_config::watcher::ConfigWatcher;
 use phantom_config::{Config, CursorShape, SshProfile};
 use phantom_gpu::{PaneRenderView, Renderer, UiRectInstance, UiTextRun};
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 use phantom_pty::{LocalPty, SpawnOptions};
 use phantom_ssh::known_hosts::HostKeyPolicy;
 use phantom_ssh::{SshAuthMethod, SshClient, SshShellEvent, SshWriteCmd};
@@ -105,7 +105,7 @@ pub enum AppEvent {
 }
 
 enum PaneBackend {
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     Local(Arc<LocalPty>),
     Remote {
         session_id: u64,
@@ -330,7 +330,7 @@ impl PhantomApp {
         );
         terminal.screen_mut().cursor.style = map_cursor_shape(self.config.cursor_style);
 
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         let backend = {
             let cmd_spec = if self.panes.is_empty() {
                 self.config
@@ -412,10 +412,10 @@ impl PhantomApp {
             }
         };
 
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         let backend = {
             terminal.feed(
-                "\r\nPhantom iOS — Tap Cmd/Switcher to attach to a paired phantomd host or SSH profile.\r\n".as_bytes(),
+                "\r\nPhantom Mobile — Tap Cmd/Switcher to attach to a paired phantomd host or SSH profile.\r\n".as_bytes(),
             );
             PaneBackend::Disconnected
         };
@@ -584,7 +584,7 @@ impl PhantomApp {
             }
         }
         match &pane.backend {
-            #[cfg(not(target_os = "ios"))]
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
             PaneBackend::Local(pty) => {
                 let _ = pty.write_bytes(bytes);
             }
@@ -633,7 +633,7 @@ impl PhantomApp {
                 pane.last_rows = rows;
                 pane.terminal.resize(cols, rows);
                 match &pane.backend {
-                    #[cfg(not(target_os = "ios"))]
+                    #[cfg(not(any(target_os = "ios", target_os = "android")))]
                     PaneBackend::Local(pty) => {
                         let _ = pty.resize(cols, rows);
                     }
@@ -946,11 +946,11 @@ impl PhantomApp {
         let Some(pane) = self.panes.remove(&target) else {
             return;
         };
-        #[cfg(not(target_os = "ios"))]
+        #[cfg(not(any(target_os = "ios", target_os = "android")))]
         if kill_process && let PaneBackend::Local(pty) = pane.backend {
             let _ = pty.kill();
         }
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "android"))]
         let _ = (kill_process, pane);
         self.remote_to_pane.retain(|_, &mut pid| pid != target);
 
@@ -974,11 +974,11 @@ impl PhantomApp {
             self.secure_input = false;
         }
         for (_, pane) in self.panes.drain() {
-            #[cfg(not(target_os = "ios"))]
+            #[cfg(not(any(target_os = "ios", target_os = "android")))]
             if let PaneBackend::Local(pty) = pane.backend {
                 let _ = pty.kill();
             }
-            #[cfg(target_os = "ios")]
+            #[cfg(any(target_os = "ios", target_os = "android"))]
             let _ = pane;
         }
         self.remote_to_pane.clear();
@@ -1250,11 +1250,11 @@ impl PhantomApp {
                     for pid in removed {
                         self.remote_to_pane.retain(|_, &mut p| p != pid);
                         if let Some(pane) = self.panes.remove(&pid) {
-                            #[cfg(not(target_os = "ios"))]
+                            #[cfg(not(any(target_os = "ios", target_os = "android")))]
                             if let PaneBackend::Local(pty) = pane.backend {
                                 let _ = pty.kill();
                             }
-                            #[cfg(target_os = "ios")]
+                            #[cfg(any(target_os = "ios", target_os = "android"))]
                             let _ = pane;
                         }
                     }
@@ -2551,7 +2551,7 @@ impl PhantomApp {
         Some((col, row, base + row as usize))
     }
 
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     fn resolve_working_dir(&self) -> Option<PathBuf> {
         let raw = self.config.working_directory.as_deref()?.trim();
         if raw.eq_ignore_ascii_case("home") {
@@ -2853,7 +2853,7 @@ fn parse_option_as_alt(val: &str) -> OptionAsAlt {
     }
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn parse_command_line(raw: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut cur = String::new();

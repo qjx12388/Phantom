@@ -18,7 +18,7 @@ pub enum PtyError {
     Io(#[from] std::io::Error),
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 mod native {
     use std::io::{Read, Write};
     use std::sync::Mutex;
@@ -241,13 +241,13 @@ mod native {
     }
 }
 
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
 pub use native::LocalPty;
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 pub struct LocalPty;
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "android"))]
 impl LocalPty {
     pub fn default_shell() -> String {
         String::new()
