@@ -415,6 +415,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           shopt -s nullglob
           ASSETS=(release-assets/*)
@@ -422,6 +423,7 @@ jobs:
             gh release upload "${RELEASE_TAG}" "${ASSETS[@]}" --clobber
           else
             gh release create "${RELEASE_TAG}" "${ASSETS[@]}" \
+              --verify-tag \
               --title "Phantom ${RELEASE_TAG}" \
               --notes "Phantom ${RELEASE_TAG} cross-platform release (macOS, Linux, Windows, Android, iOS)."
           fi
