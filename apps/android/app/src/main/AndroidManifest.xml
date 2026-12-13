@@ -9,7 +9,7 @@
         android:label="Phantom"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="true"
-        android:theme="@android:style/Theme.NoTitleBar">
+        android:theme="@style/Theme.AppCompat.NoActionBar">
         <activity
             android:name="dev.phantom.MainActivity"
             android:exported="true"
