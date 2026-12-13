@@ -1,0 +1,17 @@
+[package]
+name = "phantomd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+clap.workspace = true
+dirs.workspace = true
+phantom-mux.workspace = true
+phantom-sync.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+phantom-vt.workspace = true

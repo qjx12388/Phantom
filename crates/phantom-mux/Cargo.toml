@@ -1,0 +1,13 @@
+[package]
+name = "phantom-mux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+phantom-pty.workspace = true
+phantom-ssh.workspace = true
+phantom-sync.workspace = true
+phantom-vt.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
