@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Phantom
+Comment=GPU-accelerated cross-platform terminal with real-time E2EE sync
+Exec=phantom
+Icon=phantom
+Terminal=false
+Type=Application
+Categories=System;TerminalEmulator;
+StartupNotify=true

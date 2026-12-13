@@ -1,0 +1,16 @@
+[package]
+name = "phantom-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "phantom"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+phantom-app.workspace = true
+phantom-vt.workspace = true
+tracing-subscriber.workspace = true
+winit.workspace = true
