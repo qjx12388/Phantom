@@ -1,0 +1,25 @@
+[package]
+name = "phantom-sync"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+chacha20poly1305.workspace = true
+ed25519-dalek.workspace = true
+futures-util.workspace = true
+hkdf.workspace = true
+lz4_flex.workspace = true
+phantom-config.workspace = true
+postcard.workspace = true
+quinn.workspace = true
+rand.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+serde.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+x25519-dalek.workspace = true
