@@ -1,0 +1,90 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/phantom-vt",
+    "crates/phantom-config",
+    "crates/phantom-pty",
+    "crates/phantom-ssh",
+    "crates/phantom-sync",
+    "crates/phantom-mux",
+    "crates/phantom-gpu",
+    "crates/phantom-ui",
+    "crates/phantom-app",
+    "crates/phantomd",
+    "crates/phantom-mobile",
+    "apps/desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+# Core VT & zero-alloc primitives
+memchr = "2"
+simdutf8 = "0.1"
+lz4_flex = "0.11"
+regex-automata = "0.4"
+unicode-width = "0.2"
+bitflags = { version = "2", features = ["serde"] }
+bytemuck = { version = "1", features = ["derive"] }
+
+# Serialization & config
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
+postcard = { version = "1", features = ["use-std"] }
+notify = "8"
+dirs = "6"
+
+# Async, networking, crypto & SSH
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "signal"] }
+quinn = "0.11"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "logging", "tls12"] }
+rcgen = "0.13"
+tokio-tungstenite = "0.30"
+futures-util = "0.3"
+russh = { version = "0.66", default-features = false, features = ["flate2", "ring", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption"] }
+russh-sftp = "4"
+chacha20poly1305 = "0.10"
+x25519-dalek = { version = "2", features = ["static_secrets"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+hkdf = "0.12"
+sha2 = "0.10"
+rand = "0.8"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+
+# PTY
+portable-pty = "0.9"
+
+# GPU, text & windowing
+wgpu = "31"
+winit = "0.30"
+cosmic-text = { version = "0.19", default-features = false, features = ["std", "swash"] }
+swash = "0.2"
+arboard = "3"
+pollster = "0.4"
+
+# Mobile
+android-activity = { version = "0.6", features = ["game-activity"] }
+
+# Internal workspace crates
+phantom-vt = { path = "crates/phantom-vt" }
+phantom-config = { path = "crates/phantom-config" }
+phantom-pty = { path = "crates/phantom-pty" }
+phantom-ssh = { path = "crates/phantom-ssh" }
+phantom-sync = { path = "crates/phantom-sync" }
+phantom-mux = { path = "crates/phantom-mux" }
+phantom-gpu = { path = "crates/phantom-gpu" }
+phantom-ui = { path = "crates/phantom-ui" }
+phantom-app = { path = "crates/phantom-app" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
