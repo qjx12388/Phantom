@@ -6,6 +6,33 @@
 
 ## 中文
 
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/desktop-workspace.png" alt="桌面分屏工作区与终端检查器 HUD" width="100%" />
+      <br />
+      <sub>桌面分屏工作区与终端检查器 HUD</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/command-palette-search.png" alt="命令面板与回滚正则搜索" width="100%" />
+      <br />
+      <sub>命令面板与回滚正则搜索</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/session-ssh-switcher.png" alt="E2EE 会话复用与 SSH 主机切换器" width="100%" />
+      <br />
+      <sub>E2EE 会话复用与 SSH 主机切换器</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/mobile-terminal.png" alt="移动端终端与触控快捷按键栏" width="160" />
+      <br />
+      <sub>移动端终端与触控快捷按键栏</sub>
+    </td>
+  </tr>
+</table>
+
 **Phantom（仓库 `ghostty-rust`）** 是一个使用纯 Rust（Edition 2024，v0.0.1，MIT / Apache-2.0 双许可）编写的超低资源占用、GPU 加速跨平台终端模拟器，内置持久化会话复用、原生 SSH/SFTP 与端到端加密（E2EE）实时同步。
 
 - **核心架构（12-crate 工作区）**：
@@ -19,6 +46,33 @@
 ---
 
 ## English
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/desktop-workspace.png" alt="Desktop Split-Pane Workspace &amp; Inspector HUD" width="100%" />
+      <br />
+      <sub>Desktop Split-Pane Workspace &amp; Inspector HUD</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/command-palette-search.png" alt="Command Palette &amp; Scrollback Regex Search" width="100%" />
+      <br />
+      <sub>Command Palette &amp; Scrollback Regex Search</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/session-ssh-switcher.png" alt="E2EE Session Multiplexer &amp; SSH Host Switcher" width="100%" />
+      <br />
+      <sub>E2EE Session Multiplexer &amp; SSH Host Switcher</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/mobile-terminal.png" alt="Mobile Terminal &amp; Touch Accessory Keybar" width="160" />
+      <br />
+      <sub>Mobile Terminal &amp; Touch Accessory Keybar</sub>
+    </td>
+  </tr>
+</table>
 
 **Phantom** (repository `ghostty-rust`) is an ultra-low-resource, GPU-accelerated, cross-platform terminal emulator written in pure Rust (Edition 2024, v0.0.1, dual-licensed `MIT OR Apache-2.0`) featuring persistent session multiplexing, built-in SSH/SFTP, and real-time end-to-end encrypted (E2EE) sync.
 
@@ -34,6 +88,33 @@
 
 ## 日本語
 
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/desktop-workspace.png" alt="デスクトップ画面分割ワークスペース＆インスペクタ HUD" width="100%" />
+      <br />
+      <sub>デスクトップ画面分割ワークスペース＆インスペクタ HUD</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/command-palette-search.png" alt="コマンドパレット＆スクロールバック正規表現検索" width="100%" />
+      <br />
+      <sub>コマンドパレット＆スクロールバック正規表現検索</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/session-ssh-switcher.png" alt="E2EE セッションマルチプレクサ＆SSH ホストスイッチャ" width="100%" />
+      <br />
+      <sub>E2EE セッションマルチプレクサ＆SSH ホストスイッチャ</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/mobile-terminal.png" alt="モバイル端末＆タッチ補助キーバー" width="160" />
+      <br />
+      <sub>モバイル端末＆タッチ補助キーバー</sub>
+    </td>
+  </tr>
+</table>
+
 **Phantom**（リポジトリ `ghostty-rust`）は、純粋な Rust（Edition 2024、v0.0.1、`MIT OR Apache-2.0` デュアルライセンス）で開発された、超低リソース・GPU アクセラレーション対応のクロスプラットフォーム端末エミュレータです。永続セッションのマルチプレクシング、内蔵 SSH/SFTP、リアルタイムのエンドツーエンド暗号化（E2EE）同期を備えています。
 
 - **コアアーキテクチャ（12 クレートのワークスペース）**：
@@ -48,6 +129,33 @@
 
 ## Español
 
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/desktop-workspace.png" alt="Espacio de trabajo dividido y HUD Inspector" width="100%" />
+      <br />
+      <sub>Espacio de trabajo dividido y HUD Inspector</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/command-palette-search.png" alt="Paleta de comandos y búsqueda regex en historial" width="100%" />
+      <br />
+      <sub>Paleta de comandos y búsqueda regex en historial</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/session-ssh-switcher.png" alt="Multiplexor de sesiones E2EE y selector SSH" width="100%" />
+      <br />
+      <sub>Multiplexor de sesiones E2EE y selector SSH</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/mobile-terminal.png" alt="Terminal móvil y barra táctil de teclas" width="160" />
+      <br />
+      <sub>Terminal móvil y barra táctil de teclas</sub>
+    </td>
+  </tr>
+</table>
+
 **Phantom** (repositorio `ghostty-rust`) es un emulador de terminal multiplataforma de consumo mínimo de recursos y acelerado por GPU, escrito íntegramente en Rust (Edition 2024, v0.0.1, doble licencia `MIT OR Apache-2.0`), con multiplexación persistente de sesiones, SSH/SFTP integrado y sincronización cifrada de extremo a extremo (E2EE) en tiempo real.
 
 - **Arquitectura principal (workspace de 12 crates)**:
@@ -61,6 +169,33 @@
 ---
 
 ## العربية
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/desktop-workspace.png" alt="مساحة عمل مقسّمة ولوحة فحص الطرفية (HUD)" width="100%" />
+      <br />
+      <sub>مساحة عمل مقسّمة ولوحة فحص الطرفية (HUD)</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/command-palette-search.png" alt="لوحة الأوامر والبحث بالتعابير النمطية في السجل" width="100%" />
+      <br />
+      <sub>لوحة الأوامر والبحث بالتعابير النمطية في السجل</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/session-ssh-switcher.png" alt="مضاعِف جلسات E2EE ومبدّل مضيفي SSH" width="100%" />
+      <br />
+      <sub>مضاعِف جلسات E2EE ومبدّل مضيفي SSH</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="assets/screenshots/mobile-terminal.png" alt="طرفية الأجهزة المحمولة وشريط مفاتيح اللمس" width="160" />
+      <br />
+      <sub>طرفية الأجهزة المحمولة وشريط مفاتيح اللمس</sub>
+    </td>
+  </tr>
+</table>
 
 **Phantom** (المستودع `ghostty-rust`) هو محاكي طرفية متعدد المنصات، فائق الانخفاض في استهلاك الموارد، ومسرَّع بوحدة معالجة الرسومات (GPU)، مكتوب بالكامل بلغة Rust (إصدار Edition 2024، النسخة v0.0.1، بترخيص مزدوج `MIT OR Apache-2.0`)، ويضم مضاعفة جلسات مستمرة، وعميل SSH/SFTP مدمجاً، ومزامنة فورية مشفَّرة من طرف إلى طرف (E2EE).
 
