@@ -460,7 +460,7 @@ impl UiState {
                 }
                 if p.focused {
                     rects.push(UiRectInstance {
-                        rect: [p.x - 1.0, p.y - 1.0, p.w + 2.0, p.h + 2.0],
+                        rect: [p.x, p.y, p.w, p.h],
                         fill_rgba: 0,
                         border_rgba: theme.accent.to_rgba_u32(180),
                         radius_px: 4.0 * scale,
@@ -479,7 +479,7 @@ impl UiState {
                 {
                     rects.push(UiRectInstance {
                         rect: [sb.track_x, sb.track_y, sb.track_w, sb.track_h],
-                        fill_rgba: theme.ui_surface.to_rgba_u32(45),
+                        fill_rgba: theme.ui_surface.to_rgba_u32(12),
                         border_rgba: 0,
                         radius_px: sb.track_w * 0.5,
                         border_width: 0.0,
@@ -487,9 +487,9 @@ impl UiState {
                     rects.push(UiRectInstance {
                         rect: [sb.track_x, sb.thumb_y, sb.track_w, sb.thumb_h],
                         fill_rgba: if vp.focused {
-                            theme.foreground.to_rgba_u32(130)
+                            theme.foreground.to_rgba_u32(90)
                         } else {
-                            theme.foreground.to_rgba_u32(80)
+                            theme.foreground.to_rgba_u32(55)
                         },
                         border_rgba: 0,
                         radius_px: sb.track_w * 0.5,
@@ -509,17 +509,22 @@ impl UiState {
                     viewport_w - left_inset - right_inset,
                     tab_h,
                 ],
-                fill_rgba: theme.ui_surface.to_rgba_u32(245),
+                fill_rgba: theme.ui_surface.to_rgba_u32(255),
                 border_rgba: theme.ui_border.to_rgba_u32(255),
                 radius_px: 0.0,
                 border_width: 1.0,
             });
             let count = self.layout.tabs.len().max(1) as f32;
-            let tw =
-                ((viewport_w - left_inset - right_inset - 12.0 * scale) / count).min(200.0 * scale);
+            let gap = 4.0 * scale;
+            let usable = (viewport_w - left_inset - right_inset - 12.0 * scale - gap * (count - 1.0))
+                .max(24.0 * scale);
+            let tw = (usable / count).min(200.0 * scale).max(36.0 * scale);
+            let tab_max_chars = ((tw - 18.0 * scale) / (7.5 * scale.max(0.5)))
+                .floor()
+                .max(3.0) as usize;
             for (idx, tab) in self.layout.tabs.iter().enumerate() {
                 let active = idx == self.layout.active_tab;
-                let tx = left_inset + 6.0 * scale + (idx as f32) * (tw + 4.0 * scale);
+                let tx = left_inset + 6.0 * scale + (idx as f32) * (tw + gap);
                 let ty = top_inset + 4.0 * scale;
                 let th = tab_h - 8.0 * scale;
                 rects.push(UiRectInstance {
@@ -527,7 +532,7 @@ impl UiState {
                     fill_rgba: if active {
                         theme.background.to_rgba_u32(255)
                     } else {
-                        theme.ui_surface.to_rgba_u32(200)
+                        theme.ui_surface.to_rgba_u32(255)
                     },
                     border_rgba: if active {
                         theme.accent.to_rgba_u32(220)
@@ -546,7 +551,7 @@ impl UiState {
                 text_runs.push(UiTextRun {
                     x: tx + 10.0 * scale,
                     y: ty + 5.0 * scale,
-                    text: format!("{}: {}", idx + 1, tab.title),
+                    text: truncate_chars(&format!("{}: {}", idx + 1, tab.title), tab_max_chars),
                     px_size: 12.0 * scale,
                     rgba: if active {
                         theme.foreground.to_rgba_u32(255)
@@ -635,7 +640,7 @@ impl UiState {
             let by = content_y + 8.0 * scale;
             rects.push(UiRectInstance {
                 rect: [bx, by, bw, bh],
-                fill_rgba: theme.ui_surface.to_rgba_u32(246),
+                fill_rgba: theme.ui_surface.to_rgba_u32(255),
                 border_rgba: theme.accent.to_rgba_u32(235),
                 radius_px: 8.0 * scale,
                 border_width: 1.5,
@@ -749,13 +754,16 @@ impl UiState {
             let px = (viewport_w - pw) * 0.5;
             let py = content_y + 28.0 * scale;
 
+            let pal_max_chars = ((pw - 32.0 * scale) / (7.6 * scale.max(0.5)))
+                .floor()
+                .max(8.0) as usize;
             if use_unified {
                 let items = self.palette.filtered_items();
                 let shown = items.len().min(8);
                 let ph = 52.0 * scale + (shown as f32) * row_h;
                 rects.push(UiRectInstance {
                     rect: [px, py, pw, ph],
-                    fill_rgba: theme.ui_surface.to_rgba_u32(248),
+                    fill_rgba: theme.ui_surface.to_rgba_u32(255),
                     border_rgba: theme.accent.to_rgba_u32(240),
                     radius_px: 10.0 * scale,
                     border_width: 1.5,
@@ -763,7 +771,7 @@ impl UiState {
                 text_runs.push(UiTextRun {
                     x: px + 14.0 * scale,
                     y: py + 12.0 * scale,
-                    text: format!("> {}", self.palette.query),
+                    text: truncate_chars(&format!("> {}", self.palette.query), pal_max_chars),
                     px_size: 14.0 * scale,
                     rgba: theme.accent.to_rgba_u32(255),
                 });
@@ -772,7 +780,7 @@ impl UiState {
                     if i == self.palette.selected {
                         rects.push(UiRectInstance {
                             rect: [px + 8.0 * scale, ry, pw - 16.0 * scale, row_h - 2.0 * scale],
-                            fill_rgba: theme.selection_bg.to_rgba_u32(240),
+                            fill_rgba: theme.selection_bg.to_rgba_u32(255),
                             border_rgba: 0,
                             radius_px: 6.0 * scale,
                             border_width: 0.0,
@@ -786,7 +794,7 @@ impl UiState {
                     text_runs.push(UiTextRun {
                         x: px + 16.0 * scale,
                         y: ry + 7.0 * scale,
-                        text: line,
+                        text: truncate_chars(&line, pal_max_chars),
                         px_size: 13.0 * scale,
                         rgba: theme.foreground.to_rgba_u32(255),
                     });
@@ -797,7 +805,7 @@ impl UiState {
                 let ph = 52.0 * scale + (shown as f32) * row_h;
                 rects.push(UiRectInstance {
                     rect: [px, py, pw, ph],
-                    fill_rgba: theme.ui_surface.to_rgba_u32(248),
+                    fill_rgba: theme.ui_surface.to_rgba_u32(255),
                     border_rgba: theme.accent.to_rgba_u32(240),
                     radius_px: 10.0 * scale,
                     border_width: 1.5,
@@ -805,7 +813,7 @@ impl UiState {
                 text_runs.push(UiTextRun {
                     x: px + 14.0 * scale,
                     y: py + 12.0 * scale,
-                    text: format!("> {}", self.palette.query),
+                    text: truncate_chars(&format!("> {}", self.palette.query), pal_max_chars),
                     px_size: 14.0 * scale,
                     rgba: theme.accent.to_rgba_u32(255),
                 });
@@ -814,20 +822,21 @@ impl UiState {
                     if i == self.palette.selected {
                         rects.push(UiRectInstance {
                             rect: [px + 8.0 * scale, ry, pw - 16.0 * scale, row_h - 2.0 * scale],
-                            fill_rgba: theme.selection_bg.to_rgba_u32(240),
+                            fill_rgba: theme.selection_bg.to_rgba_u32(255),
                             border_rgba: 0,
                             radius_px: 6.0 * scale,
                             border_width: 0.0,
                         });
                     }
+                    let line = if entry.shortcut.is_empty() {
+                        entry.label.to_owned()
+                    } else {
+                        format!("{}   [{}]", entry.label, entry.shortcut)
+                    };
                     text_runs.push(UiTextRun {
                         x: px + 16.0 * scale,
                         y: ry + 7.0 * scale,
-                        text: if entry.shortcut.is_empty() {
-                            entry.label.to_owned()
-                        } else {
-                            format!("{}   [{}]", entry.label, entry.shortcut)
-                        },
+                        text: truncate_chars(&line, pal_max_chars),
                         px_size: 13.0 * scale,
                         rgba: theme.foreground.to_rgba_u32(255),
                     });
@@ -835,6 +844,9 @@ impl UiState {
             }
         } else if self.switcher.open {
             let pw = (540.0 * scale).min(viewport_w * 0.9);
+            let sw_max_chars = ((pw - 32.0 * scale) / (7.6 * scale.max(0.5)))
+                .floor()
+                .max(8.0) as usize;
             let items = self.switcher.filtered();
             let shown = items.len().min(8);
             let row_h = 32.0 * scale;
@@ -843,7 +855,7 @@ impl UiState {
             let py = content_y + 28.0 * scale;
             rects.push(UiRectInstance {
                 rect: [px, py, pw, ph],
-                fill_rgba: theme.ui_surface.to_rgba_u32(248),
+                fill_rgba: theme.ui_surface.to_rgba_u32(255),
                 border_rgba: theme.accent.to_rgba_u32(240),
                 radius_px: 10.0 * scale,
                 border_width: 1.5,
@@ -851,7 +863,10 @@ impl UiState {
             text_runs.push(UiTextRun {
                 x: px + 14.0 * scale,
                 y: py + 12.0 * scale,
-                text: format!("Switch Session / SSH: {}", self.switcher.query),
+                text: truncate_chars(
+                    &format!("Switch Session / SSH: {}", self.switcher.query),
+                    sw_max_chars,
+                ),
                 px_size: 14.0 * scale,
                 rgba: theme.accent.to_rgba_u32(255),
             });
@@ -860,7 +875,7 @@ impl UiState {
                 if i == self.switcher.selected {
                     rects.push(UiRectInstance {
                         rect: [px + 8.0 * scale, ry, pw - 16.0 * scale, row_h - 2.0 * scale],
-                        fill_rgba: theme.selection_bg.to_rgba_u32(240),
+                        fill_rgba: theme.selection_bg.to_rgba_u32(255),
                         border_rgba: 0,
                         radius_px: 6.0 * scale,
                         border_width: 0.0,
@@ -869,7 +884,10 @@ impl UiState {
                 text_runs.push(UiTextRun {
                     x: px + 16.0 * scale,
                     y: ry + 7.0 * scale,
-                    text: format!("{} — {}", entry.label, entry.subtitle),
+                    text: truncate_chars(
+                        &format!("{} — {}", entry.label, entry.subtitle),
+                        sw_max_chars,
+                    ),
                     px_size: 13.0 * scale,
                     rgba: theme.foreground.to_rgba_u32(255),
                 });
@@ -881,7 +899,7 @@ impl UiState {
         if self.mobile_bar.visible {
             rects.push(UiRectInstance {
                 rect: [0.0, mobile_bar_y, viewport_w, mobile_h],
-                fill_rgba: theme.ui_surface.to_rgba_u32(245),
+                fill_rgba: theme.ui_surface.to_rgba_u32(255),
                 border_rgba: theme.ui_border.to_rgba_u32(255),
                 radius_px: 0.0,
                 border_width: 1.0,
@@ -928,7 +946,7 @@ impl UiState {
             let py = (mobile_bar_y - pill_h - 10.0 * scale).max(content_y);
             rects.push(UiRectInstance {
                 rect: [px, py, pill_w, pill_h],
-                fill_rgba: theme.ui_surface.to_rgba_u32(245),
+                fill_rgba: theme.ui_surface.to_rgba_u32(255),
                 border_rgba: theme.ui_border.to_rgba_u32(220),
                 radius_px: 6.0 * scale,
                 border_width: 1.0,
@@ -961,7 +979,7 @@ impl UiState {
                 let ty = (mobile_bar_y - th - toast_bottom_offset).max(content_y + 8.0 * scale);
                 rects.push(UiRectInstance {
                     rect: [tx, ty, tw, th],
-                    fill_rgba: theme.ui_surface.to_rgba_u32((244.0 * alpha_f).round() as u8),
+                    fill_rgba: theme.ui_surface.to_rgba_u32((255.0 * alpha_f).round() as u8),
                     border_rgba: theme.accent.to_rgba_u32((220.0 * alpha_f).round() as u8),
                     radius_px: 8.0 * scale,
                     border_width: 1.25,
@@ -993,7 +1011,7 @@ impl UiState {
             let iy = (mobile_bar_y - ih - 12.0 * scale).max(content_y + 8.0 * scale);
             rects.push(UiRectInstance {
                 rect: [ix, iy, iw, ih],
-                fill_rgba: theme.ui_surface.to_rgba_u32(244),
+                fill_rgba: theme.ui_surface.to_rgba_u32(255),
                 border_rgba: theme.accent.to_rgba_u32(230),
                 radius_px: 8.0 * scale,
                 border_width: 1.5,
@@ -1038,7 +1056,7 @@ impl UiState {
                 );
                 rects.push(UiRectInstance {
                     rect: [rx, ry, pill_w, pill_h],
-                    fill_rgba: theme.ui_surface.to_rgba_u32((235.0 * alpha_f).round() as u8),
+                    fill_rgba: theme.ui_surface.to_rgba_u32((255.0 * alpha_f).round() as u8),
                     border_rgba: theme.accent.to_rgba_u32((235.0 * alpha_f).round() as u8),
                     radius_px: 10.0 * scale,
                     border_width: 1.5,
@@ -1076,7 +1094,7 @@ impl UiState {
 
             rects.push(UiRectInstance {
                 rect: [panel_x, panel_y, panel_w, panel_h],
-                fill_rgba: theme.ui_surface.to_rgba_u32(248),
+                fill_rgba: theme.ui_surface.to_rgba_u32(255),
                 border_rgba: theme.ui_border.to_rgba_u32(240),
                 radius_px: 12.0 * scale,
                 border_width: 1.5,
@@ -1108,11 +1126,7 @@ impl UiState {
 
                 rects.push(UiRectInstance {
                     rect: [cx, cy, card_w, card_h],
-                    fill_rgba: if is_active {
-                        theme.background.to_rgba_u32(255)
-                    } else {
-                        theme.background.to_rgba_u32(215)
-                    },
+                    fill_rgba: theme.background.to_rgba_u32(255),
                     border_rgba: if is_selected {
                         theme.accent.to_rgba_u32(255)
                     } else if is_active {
@@ -1145,10 +1159,13 @@ impl UiState {
                         if panes.len() == 1 { "" } else { "s" }
                     )
                 };
+                let card_max_chars = ((card_w - 24.0 * scale) / (8.0 * scale.max(0.5)))
+                    .floor()
+                    .max(4.0) as usize;
                 text_runs.push(UiTextRun {
                     x: cx + 12.0 * scale,
                     y: cy + 12.0 * scale,
-                    text: format!("{}: {}", idx + 1, tab.title),
+                    text: truncate_chars(&format!("{}: {}", idx + 1, tab.title), card_max_chars),
                     px_size: 13.0 * scale,
                     rgba: theme.foreground.to_rgba_u32(255),
                 });
@@ -1178,7 +1195,7 @@ impl UiState {
             let cy = (viewport_h - ch) * 0.5;
             rects.push(UiRectInstance {
                 rect: [cx, cy, cw, ch],
-                fill_rgba: theme.ui_surface.to_rgba_u32(252),
+                fill_rgba: theme.ui_surface.to_rgba_u32(255),
                 border_rgba: theme.accent.to_rgba_u32(240),
                 radius_px: 12.0 * scale,
                 border_width: 1.5,
@@ -1219,9 +1236,9 @@ impl UiState {
             rects.push(UiRectInstance {
                 rect: [cancel_btn.x, cancel_btn.y, cancel_btn.w, cancel_btn.h],
                 fill_rgba: if !dialog.selected_confirm {
-                    theme.accent.to_rgba_u32(225)
+                    theme.accent.to_rgba_u32(255)
                 } else {
-                    theme.background.to_rgba_u32(235)
+                    theme.background.to_rgba_u32(255)
                 },
                 border_rgba: if !dialog.selected_confirm {
                     theme.accent.to_rgba_u32(255)
@@ -1246,9 +1263,9 @@ impl UiState {
             rects.push(UiRectInstance {
                 rect: [confirm_btn.x, confirm_btn.y, confirm_btn.w, confirm_btn.h],
                 fill_rgba: if dialog.selected_confirm {
-                    theme.accent.to_rgba_u32(235)
+                    theme.accent.to_rgba_u32(255)
                 } else {
-                    theme.background.to_rgba_u32(235)
+                    theme.background.to_rgba_u32(255)
                 },
                 border_rgba: if dialog.selected_confirm {
                     theme.accent.to_rgba_u32(255)

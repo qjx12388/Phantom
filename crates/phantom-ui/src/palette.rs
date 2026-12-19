@@ -748,15 +748,6 @@ impl CommandPalette {
         );
         let mut seen_titles = std::collections::HashSet::new();
 
-        for entry in PALETTE_ENTRIES {
-            seen_titles.insert(entry.label.to_ascii_lowercase());
-            all.push(PaletteDisplayItem {
-                label: entry.label.to_owned(),
-                description: String::new(),
-                shortcut: entry.shortcut.to_owned(),
-                command: PaletteCommand::Builtin(entry.action),
-            });
-        }
         for entry in GHOSTTY_PALETTE_ENTRIES {
             if seen_titles.insert(entry.title.to_ascii_lowercase()) {
                 all.push(PaletteDisplayItem {
@@ -768,6 +759,25 @@ impl CommandPalette {
                         description: entry.description,
                         action: entry.action,
                     },
+                });
+            }
+        }
+        for entry in PALETTE_ENTRIES {
+            if !matches!(
+                entry.action,
+                PaletteAction::SessionSwitcher
+                    | PaletteAction::NextTheme
+                    | PaletteAction::ToggleCustomShader
+                    | PaletteAction::ToggleMobileBar
+            ) {
+                continue;
+            }
+            if seen_titles.insert(entry.label.to_ascii_lowercase()) {
+                all.push(PaletteDisplayItem {
+                    label: entry.label.to_owned(),
+                    description: String::new(),
+                    shortcut: entry.shortcut.to_owned(),
+                    command: PaletteCommand::Builtin(entry.action),
                 });
             }
         }

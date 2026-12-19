@@ -73,7 +73,7 @@ pub fn compute_scrollbar_rect(
     }
     let s = scale.max(0.5);
     let margin = 2.0 * s;
-    let track_w = (6.0 * s).min((pane_w - margin * 2.0).max(2.0));
+    let track_w = (4.0 * s).min((pane_w - margin * 2.0).max(2.0));
     let track_x = pane_x + pane_w - track_w - margin;
     let track_y = pane_y + margin;
     let track_h = (pane_h - 2.0 * margin).max(1.0);

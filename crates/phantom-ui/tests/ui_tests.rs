@@ -550,4 +550,41 @@ fn palette_supports_ghostty_entries_and_custom_injection() {
             ..
         }
     ));
+
+    // Command palette deduplicates overlapping builtin/Ghostty entries (no Split Right (Horizontal)).
+    ui.palette.query = "split".into();
+    let split_labels: Vec<String> = ui
+        .palette
+        .filtered_items()
+        .into_iter()
+        .map(|(_, item)| item.label)
+        .collect();
+    assert!(split_labels.iter().any(|l| l == "Split Right"));
+    assert!(!split_labels.iter().any(|l| l.contains("Horizontal")));
+}
+
+#[test]
+fn tab_titles_truncate_and_overlays_render_opaque() {
+    let mut ui = UiState::new(false);
+    let theme = Theme::default();
+    ui.layout.tabs[0].title = "corrin@very-long-macbook-pro-hostname:~/projects/phantom".into();
+    ui.layout.new_tab("second-very-long-tab-title-here");
+    ui.palette.toggle();
+    ui.palette.show_all_entries = true;
+    ui.palette.query = "split".into();
+    ui.search_bar.open_bar();
+    ui.inspector_open = true;
+    ui.inspector_lines = vec!["line".into()];
+
+    let dl = ui.build_draw_list(600.0, 420.0, 1.0, &theme, 0.0, 0.0);
+    assert!(dl.text_runs.iter().any(|t| t.text.starts_with("1: ") && t.text.ends_with('…')));
+    // Overlay cards (tab strip, search bar, palette, inspector) must use opaque alpha=255.
+    let ui_surface_fills: Vec<u8> = dl
+        .rects
+        .iter()
+        .filter(|r| (r.fill_rgba & 0x00ff_ffff) == (theme.ui_surface.to_rgba_u32(0) & 0x00ff_ffff))
+        .map(|r| (r.fill_rgba >> 24) as u8)
+        .collect();
+    assert!(!ui_surface_fills.is_empty());
+    assert!(ui_surface_fills.iter().all(|&a| a == 255));
 }
