@@ -1,15 +1,33 @@
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
+
 use bytemuck::{Pod, Zeroable};
 use phantom_config::themes::{RgbColor, Theme};
-use phantom_vt::{Color, CursorStyle, StyleFlags, Terminal};
+use phantom_vt::{Color, CursorStyle, KittyPlacement, StyleFlags, Terminal};
 use thiserror::Error;
 use wgpu::util::DeviceExt;
 
-use crate::atlas::{GlyphAtlas, INITIAL_ATLAS_SIZE};
+use crate::atlas::{AtlasGlyph, GlyphAtlas, INITIAL_ATLAS_SIZE};
+use crate::custom_shader::{PostUniforms, compile_custom_shader_source};
+use crate::image_pipeline::{
+    BackgroundImageFit, BackgroundImagePosition, compute_image_quad, decode_image_to_rgba,
+    load_image_file,
+};
+pub use crate::style::{
+    PaneRenderExtras, RenderStyleOptions, SearchHighlightRange, enforce_minimum_contrast,
+    wcag_contrast_ratio,
+};
 
 const CELL_WGSL: &str = include_str!("../../../shaders/cell.wgsl");
+const IMAGE_WGSL: &str = include_str!("../../../shaders/image.wgsl");
 const UI_WGSL: &str = include_str!("../../../shaders/ui.wgsl");
 const UI_TEXT_WGSL: &str = include_str!("../../../shaders/ui_text.wgsl");
 const POST_PASSTHROUGH_WGSL: &str = include_str!("../../../shaders/post_passthrough.wgsl");
+
+const DEFAULT_SEARCH_BG: RgbColor = RgbColor::new(0xFF, 0xE5, 0x7F);
+const DEFAULT_SEARCH_FG: RgbColor = RgbColor::new(0x1D, 0x1F, 0x21);
+const DEFAULT_SEARCH_SELECTED_BG: RgbColor = RgbColor::new(0xFF, 0x9B, 0x42);
+const DEFAULT_SEARCH_SELECTED_FG: RgbColor = RgbColor::new(0x1D, 0x1F, 0x21);
 
 #[derive(Debug, Error)]
 pub enum GpuError {
@@ -31,7 +49,7 @@ pub struct GpuCellInstance {
     pub fg_rgba: u32,
     pub bg_rgba: u32,
     pub flags_deco: u32,
-    pub _pad: u32,
+    pub deco_rgba: u32,
 }
 
 const _: () = assert!(core::mem::size_of::<GpuCellInstance>() == 32);
@@ -64,6 +82,22 @@ const _: () = assert!(core::mem::size_of::<UiGlyphInstance>() == 32);
 
 const MAX_PANE_UNIFORMS: usize = 32;
 
+// Bit flags packed into `GpuCellInstance::flags_deco`.
+pub const FLAG_STRIKETHROUGH: u32 = 1 << 3;
+pub const FLAG_SELECTED: u32 = 1 << 4;
+pub const FLAG_CURSOR_BLOCK: u32 = 1 << 5;
+pub const FLAG_CURSOR_BEAM: u32 = 1 << 6;
+pub const FLAG_CURSOR_UNDERLINE: u32 = 1 << 7;
+pub const FLAG_COLOR_GLYPH: u32 = 1 << 8;
+pub const FLAG_DEFAULT_BG: u32 = 1 << 9;
+pub const FLAG_IS_WIDE: u32 = 1 << 10;
+pub const FLAG_OVERLINE: u32 = 1 << 11;
+pub const FLAG_HIDDEN: u32 = 1 << 12;
+pub const FLAG_BLINK: u32 = 1 << 13;
+pub const FLAG_CURSOR_HOLLOW: u32 = 1 << 14;
+pub const FLAG_HYPERLINK_HOVER: u32 = 1 << 15;
+pub const FLAG_CUSTOM_DECO_RGBA: u32 = 1 << 16;
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct CellUniforms {
@@ -73,8 +107,30 @@ struct CellUniforms {
     pane_origin: [f32; 2],
     time_secs: f32,
     cursor_blink: f32,
-    _pad: [f32; 2],
+    cursor_opacity: f32,
+    alpha_blending_linear: f32,
+    cursor_color: [f32; 4],
+    cursor_text_color: [f32; 4],
+    selection_bg: [f32; 4],
+    underline_adj: [f32; 2],
+    strike_adj: [f32; 2],
+    overline_adj: [f32; 2],
+    cursor_adj: [f32; 2],
 }
+
+const _: () = assert!(core::mem::size_of::<CellUniforms>() == 128);
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ImageUniforms {
+    viewport_size: [f32; 2],
+    opacity: f32,
+    repeat_mode: u32,
+    dest_rect: [f32; 4],
+    uv_rect: [f32; 4],
+}
+
+const _: () = assert!(core::mem::size_of::<ImageUniforms>() == 48);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -88,14 +144,6 @@ struct UiUniforms {
 struct UiTextUniforms {
     viewport_size: [f32; 2],
     atlas_size: [f32; 2],
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct PostUniforms {
-    resolution: [f32; 2],
-    time_secs: f32,
-    _pad: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -116,6 +164,41 @@ pub struct PaneRenderView<'a> {
     pub scroll_pixel_offset: f32,
 }
 
+struct PostPass {
+    pipeline: wgpu::RenderPipeline,
+}
+
+struct OffscreenTarget {
+    _tex: wgpu::Texture,
+    view: wgpu::TextureView,
+    bg: wgpu::BindGroup,
+}
+
+struct BackgroundImageState {
+    _tex: wgpu::Texture,
+    bg: wgpu::BindGroup,
+    width: u32,
+    height: u32,
+    opacity: f32,
+    position: BackgroundImagePosition,
+    fit: BackgroundImageFit,
+    repeat: bool,
+}
+
+struct CachedKittyTex {
+    _tex: wgpu::Texture,
+    view: wgpu::TextureView,
+    width: u32,
+    height: u32,
+    fingerprint: u64,
+}
+
+struct KittyDrawCmd {
+    tex_key: (usize, u32),
+    uniform_idx: usize,
+    scissor: [u32; 4],
+}
+
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
@@ -123,6 +206,7 @@ pub struct Renderer {
     config: wgpu::SurfaceConfiguration,
     caps_present_modes: Vec<wgpu::PresentMode>,
     faint_opacity: f32,
+    style_options: RenderStyleOptions,
     pub atlas: GlyphAtlas,
 
     mask_tex: wgpu::Texture,
@@ -139,6 +223,17 @@ pub struct Renderer {
     cell_instance_buf: wgpu::Buffer,
     cell_instance_cap: usize,
 
+    image_pipeline: wgpu::RenderPipeline,
+    image_bgl: wgpu::BindGroupLayout,
+    image_sampler_clamp: wgpu::Sampler,
+    image_sampler_repeat: wgpu::Sampler,
+    bg_image_uniform_buf: wgpu::Buffer,
+    bg_image: Option<BackgroundImageState>,
+    kitty_textures: HashMap<(usize, u32), CachedKittyTex>,
+    kitty_uniform_buf: wgpu::Buffer,
+    kitty_uniform_stride: usize,
+    kitty_uniform_cap: usize,
+
     ui_pipeline: wgpu::RenderPipeline,
     ui_bind_group: wgpu::BindGroup,
     ui_uniform_buf: wgpu::Buffer,
@@ -152,10 +247,18 @@ pub struct Renderer {
     ui_text_instance_buf: wgpu::Buffer,
     ui_text_instance_cap: usize,
 
-    post_pipeline: Option<wgpu::RenderPipeline>,
+    post_passes: Vec<PostPass>,
     post_bgl: wgpu::BindGroupLayout,
     post_uniform_buf: wgpu::Buffer,
-    offscreen_tex: Option<(wgpu::Texture, wgpu::TextureView, wgpu::BindGroup)>,
+    offscreen_a: Option<OffscreenTarget>,
+    offscreen_b: Option<OffscreenTarget>,
+    shader_frame: i32,
+    last_shader_time: f32,
+    cur_cursor_rect: [f32; 4],
+    prev_cursor_rect: [f32; 4],
+    cur_cursor_color: [f32; 4],
+    prev_cursor_color: [f32; 4],
+    time_cursor_change: f32,
 }
 
 impl Renderer {
@@ -242,14 +345,14 @@ impl Renderer {
             ..Default::default()
         });
 
+        let align = device.limits().min_uniform_buffer_offset_alignment as usize;
+
         // Cell pipeline (dynamic uniform offset per pane so split views render independently)
         let cell_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("cell-wgsl"),
             source: wgpu::ShaderSource::Wgsl(CELL_WGSL.into()),
         });
-        let cell_uniform_stride = (device.limits().min_uniform_buffer_offset_alignment as usize)
-            .max(256)
-            .max(core::mem::size_of::<CellUniforms>());
+        let cell_uniform_stride = align.max(256).max(core::mem::size_of::<CellUniforms>());
         let cell_bgl = create_atlas_bgl(&device, "cell-bgl", true);
         let cell_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("cell-uniforms"),
@@ -302,6 +405,11 @@ impl Renderer {
                 offset: 24,
                 shader_location: 5,
             },
+            wgpu::VertexAttribute {
+                format: wgpu::VertexFormat::Uint32,
+                offset: 28,
+                shader_location: 6,
+            },
         ];
         let cell_pipeline = create_instanced_pipeline(
             &device,
@@ -315,6 +423,105 @@ impl Renderer {
             },
             "cell-pipeline",
         );
+
+        // Image pipeline (background image + Kitty Graphics Protocol placements)
+        let image_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("image-wgsl"),
+            source: wgpu::ShaderSource::Wgsl(IMAGE_WGSL.into()),
+        });
+        let image_sampler_clamp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("image-sampler-clamp"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        let image_sampler_repeat = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("image-sampler-repeat"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            ..Default::default()
+        });
+        let image_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("image-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(
+                            core::mem::size_of::<ImageUniforms>() as u64,
+                        ),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let image_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("image-pl-layout"),
+            bind_group_layouts: &[Some(&image_bgl)],
+            immediate_size: 0,
+        });
+        let image_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("image-pipeline"),
+            layout: Some(&image_pl_layout),
+            vertex: wgpu::VertexState {
+                module: &image_shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &image_shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: config.format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let bg_image_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("bg-image-uniform"),
+            size: core::mem::size_of::<ImageUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let kitty_uniform_stride = align.max(256).max(core::mem::size_of::<ImageUniforms>());
+        let kitty_uniform_cap = 32;
+        let kitty_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kitty-uniforms"),
+            size: (kitty_uniform_cap * kitty_uniform_stride) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
 
         // UI Rect pipeline
         let ui_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -497,9 +704,9 @@ impl Renderer {
         let post_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("post-uniforms"),
             contents: bytemuck::bytes_of(&PostUniforms {
-                resolution: [config.width as f32, config.height as f32],
-                time_secs: 0.0,
-                _pad: 0.0,
+                i_resolution: [config.width as f32, config.height as f32],
+                i_resolution_full: [config.width as f32, config.height as f32, 1.0, 0.0],
+                ..Default::default()
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -521,6 +728,7 @@ impl Renderer {
             config,
             caps_present_modes,
             faint_opacity: 0.5,
+            style_options: RenderStyleOptions::default(),
             atlas,
             mask_tex,
             mask_view,
@@ -534,6 +742,16 @@ impl Renderer {
             cell_uniform_stride,
             cell_instance_buf,
             cell_instance_cap,
+            image_pipeline,
+            image_bgl,
+            image_sampler_clamp,
+            image_sampler_repeat,
+            bg_image_uniform_buf,
+            bg_image: None,
+            kitty_textures: HashMap::new(),
+            kitty_uniform_buf,
+            kitty_uniform_stride,
+            kitty_uniform_cap,
             ui_pipeline,
             ui_bind_group,
             ui_uniform_buf,
@@ -545,10 +763,18 @@ impl Renderer {
             ui_text_uniform_buf,
             ui_text_instance_buf,
             ui_text_instance_cap,
-            post_pipeline: None,
+            post_passes: Vec::new(),
             post_bgl,
             post_uniform_buf,
-            offscreen_tex: None,
+            offscreen_a: None,
+            offscreen_b: None,
+            shader_frame: 0,
+            last_shader_time: 0.0,
+            cur_cursor_rect: [0.0; 4],
+            prev_cursor_rect: [0.0; 4],
+            cur_cursor_color: [1.0; 4],
+            prev_cursor_color: [1.0; 4],
+            time_cursor_change: 0.0,
         })
     }
 
@@ -558,6 +784,71 @@ impl Renderer {
 
     pub fn set_faint_opacity(&mut self, opacity: f32) {
         self.faint_opacity = opacity.clamp(0.1, 1.0);
+    }
+
+    pub fn set_style_options(&mut self, opts: RenderStyleOptions) {
+        self.atlas.apply_style_options(&opts);
+        self.style_options = opts;
+    }
+
+    pub fn set_background_image(
+        &mut self,
+        path: Option<&str>,
+        opacity: f32,
+        position: BackgroundImagePosition,
+        fit: BackgroundImageFit,
+        repeat: bool,
+    ) {
+        let Some(raw_path) = path.map(str::trim).filter(|p| !p.is_empty()) else {
+            self.bg_image = None;
+            return;
+        };
+        let (w, h, rgba) = match load_image_file(raw_path) {
+            Ok(img) => img,
+            Err(err) => {
+                tracing::warn!("background image load failed ({raw_path}): {err}");
+                self.bg_image = None;
+                return;
+            }
+        };
+        let (tex, view) = create_rgba_texture(&self.device, &self.queue, w, h, &rgba, "bg-image");
+        let sampler = if repeat {
+            &self.image_sampler_repeat
+        } else {
+            &self.image_sampler_clamp
+        };
+        let bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bg-image-bg"),
+            layout: &self.image_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &self.bg_image_uniform_buf,
+                        offset: 0,
+                        size: wgpu::BufferSize::new(core::mem::size_of::<ImageUniforms>() as u64),
+                    }),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+        self.bg_image = Some(BackgroundImageState {
+            _tex: tex,
+            bg,
+            width: w,
+            height: h,
+            opacity: opacity.clamp(0.0, 1.0),
+            position,
+            fit,
+            repeat,
+        });
     }
 
     pub fn set_vsync(&mut self, vsync: bool) {
@@ -590,23 +881,22 @@ impl Renderer {
         self.config.width = width;
         self.config.height = height;
         self.surface.configure(&self.device, &self.config);
-        if self.post_pipeline.is_some() {
-            self.ensure_offscreen_target();
+        if !self.post_passes.is_empty() {
+            self.ensure_offscreen_targets();
         }
     }
 
-    pub fn set_custom_shader(&mut self, wgsl_source: Option<&str>) {
-        let Some(src) = wgsl_source else {
-            self.post_pipeline = None;
-            self.offscreen_tex = None;
-            return;
-        };
-        let module = self
-            .device
-            .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("user-post-wgsl"),
-                source: wgpu::ShaderSource::Wgsl(src.into()),
-            });
+    pub fn set_custom_shader(&mut self, shader_source: Option<&str>) {
+        match shader_source {
+            Some(src) => self.set_custom_shaders(&[src.to_owned()]),
+            None => self.set_custom_shaders(&[]),
+        }
+    }
+
+    /// Compiles and stacks one or more WGSL or Ghostty Shadertoy GLSL custom post-process shaders
+    /// executed sequentially via ping-pong offscreen textures. Broken shaders are logged and skipped.
+    pub fn set_custom_shaders(&mut self, sources: &[String]) {
+        self.post_passes.clear();
         let layout = self
             .device
             .create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -614,35 +904,67 @@ impl Renderer {
                 bind_group_layouts: &[Some(&self.post_bgl)],
                 immediate_size: 0,
             });
-        let pipeline = self
-            .device
-            .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("post-pipeline"),
-                layout: Some(&layout),
-                vertex: wgpu::VertexState {
-                    module: &module,
-                    entry_point: Some("vs_main"),
-                    compilation_options: Default::default(),
-                    buffers: &[],
-                },
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                fragment: Some(wgpu::FragmentState {
-                    module: &module,
-                    entry_point: Some("fs_main"),
-                    compilation_options: Default::default(),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: self.config.format,
-                        blend: Some(wgpu::BlendState::REPLACE),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                }),
-                multiview_mask: None,
-                cache: None,
-            });
-        self.post_pipeline = Some(pipeline);
-        self.ensure_offscreen_target();
+
+        for (idx, src) in sources.iter().enumerate() {
+            let trimmed = src.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let wgsl = match compile_custom_shader_source(trimmed) {
+                Ok(code) => code,
+                Err(err) => {
+                    tracing::warn!("custom shader #{idx} failed to compile/validate: {err}");
+                    continue;
+                }
+            };
+            if !has_required_post_entries(&wgsl) {
+                tracing::warn!(
+                    "custom shader #{idx} is missing required vs_main/fs_main entry points"
+                );
+                continue;
+            }
+            let module = self
+                .device
+                .create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("user-post-wgsl"),
+                    source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+                });
+            let pipeline = self
+                .device
+                .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("post-pipeline"),
+                    layout: Some(&layout),
+                    vertex: wgpu::VertexState {
+                        module: &module,
+                        entry_point: Some("vs_main"),
+                        compilation_options: Default::default(),
+                        buffers: &[],
+                    },
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    fragment: Some(wgpu::FragmentState {
+                        module: &module,
+                        entry_point: Some("fs_main"),
+                        compilation_options: Default::default(),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format: self.config.format,
+                            blend: Some(wgpu::BlendState::REPLACE),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                    }),
+                    multiview_mask: None,
+                    cache: None,
+                });
+            self.post_passes.push(PostPass { pipeline });
+        }
+
+        if self.post_passes.is_empty() {
+            self.offscreen_a = None;
+            self.offscreen_b = None;
+        } else {
+            self.ensure_offscreen_targets();
+        }
     }
 
     pub fn enable_default_post_shader(&mut self, enable: bool) {
@@ -653,9 +975,9 @@ impl Renderer {
         }
     }
 
-    fn ensure_offscreen_target(&mut self) {
+    fn create_offscreen_target(&self, label: &str) -> OffscreenTarget {
         let tex = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("post-offscreen"),
+            label: Some(label),
             size: wgpu::Extent3d {
                 width: self.config.width.max(1),
                 height: self.config.height.max(1),
@@ -688,7 +1010,20 @@ impl Renderer {
                 },
             ],
         });
-        self.offscreen_tex = Some((tex, view, bg));
+        OffscreenTarget {
+            _tex: tex,
+            view,
+            bg,
+        }
+    }
+
+    fn ensure_offscreen_targets(&mut self) {
+        self.offscreen_a = Some(self.create_offscreen_target("post-offscreen-a"));
+        if self.post_passes.len() >= 2 {
+            self.offscreen_b = Some(self.create_offscreen_target("post-offscreen-b"));
+        } else {
+            self.offscreen_b = None;
+        }
     }
 
     fn sync_atlas_gpu(&mut self) {
@@ -780,10 +1115,155 @@ impl Renderer {
         }
     }
 
+    fn sync_kitty_graphics(
+        &mut self,
+        panes: &[PaneRenderView<'_>],
+        cell_w: f32,
+        cell_h: f32,
+    ) -> (Vec<KittyDrawCmd>, Vec<KittyDrawCmd>, Vec<ImageUniforms>) {
+        let mut live_keys = HashSet::new();
+        let mut behind = Vec::new();
+        let mut front = Vec::new();
+        let mut uniforms = Vec::new();
+        let vp_w = self.config.width as f32;
+        let vp_h = self.config.height as f32;
+
+        for pane in panes {
+            let term_ptr = pane.terminal as *const Terminal as usize;
+            let base_abs = pane
+                .terminal
+                .screen()
+                .viewport_base_abs_row()
+                .saturating_sub(pane.terminal.viewport_scroll);
+            let scrolled_y = pane.y - pane.scroll_pixel_offset;
+            let sx = (pane.x.max(0.0) as u32).min(self.config.width.saturating_sub(1));
+            let sy = (scrolled_y.max(0.0) as u32).min(self.config.height.saturating_sub(1));
+            let sw = (pane.w.max(1.0) as u32).min(self.config.width - sx);
+            let sh = (pane.h.max(1.0) as u32).min(self.config.height - sy);
+            let scissor = [sx, sy, sw, sh];
+
+            for (&id, img) in pane.terminal.graphics.images() {
+                let key = (term_ptr, id);
+                live_keys.insert(key);
+                let fp = hash_kitty_image(img.width, img.height, &img.data);
+                let needs_upload = self
+                    .kitty_textures
+                    .get(&key)
+                    .is_none_or(|c| c.fingerprint != fp);
+                if needs_upload {
+                    match decode_image_to_rgba(img.format, img.width, img.height, &img.data) {
+                        Ok((w, h, rgba)) => {
+                            let (tex, view) = create_rgba_texture(
+                                &self.device,
+                                &self.queue,
+                                w,
+                                h,
+                                &rgba,
+                                "kitty-image",
+                            );
+                            self.kitty_textures.insert(
+                                key,
+                                CachedKittyTex {
+                                    _tex: tex,
+                                    view,
+                                    width: w,
+                                    height: h,
+                                    fingerprint: fp,
+                                },
+                            );
+                        }
+                        Err(err) => {
+                            tracing::warn!("Kitty image {id} decode failed: {err}");
+                        }
+                    }
+                }
+            }
+
+            for placement in pane.terminal.graphics.placements() {
+                let key = (term_ptr, placement.image_id);
+                let Some(cached) = self.kitty_textures.get(&key) else {
+                    continue;
+                };
+                let vis_row = placement.abs_row as isize - base_abs as isize;
+                let dest_x = pane.x + placement.col as f32 * cell_w;
+                let dest_y = scrolled_y + vis_row as f32 * cell_h;
+                let (dest_w, dest_h) = if placement.cols > 0 && placement.rows > 0 {
+                    (placement.cols as f32 * cell_w, placement.rows as f32 * cell_h)
+                } else if placement.cols > 0 {
+                    let dw = placement.cols as f32 * cell_w;
+                    let dh = dw * (cached.height as f32 / cached.width.max(1) as f32);
+                    (dw, dh)
+                } else if placement.rows > 0 {
+                    let dh = placement.rows as f32 * cell_h;
+                    let dw = dh * (cached.width as f32 / cached.height.max(1) as f32);
+                    (dw, dh)
+                } else {
+                    (cached.width as f32, cached.height as f32)
+                };
+
+                if dest_x + dest_w <= pane.x
+                    || dest_x >= pane.x + pane.w
+                    || dest_y + dest_h <= scrolled_y
+                    || dest_y >= scrolled_y + pane.h
+                {
+                    continue;
+                }
+
+                let uniform_idx = uniforms.len();
+                uniforms.push(ImageUniforms {
+                    viewport_size: [vp_w, vp_h],
+                    opacity: 1.0,
+                    repeat_mode: 0,
+                    dest_rect: [dest_x, dest_y, dest_w, dest_h],
+                    uv_rect: [0.0, 0.0, 1.0, 1.0],
+                });
+                let cmd = KittyDrawCmd {
+                    tex_key: key,
+                    uniform_idx,
+                    scissor,
+                };
+                if placement_z(placement) < 0 {
+                    behind.push(cmd);
+                } else {
+                    front.push(cmd);
+                }
+            }
+        }
+
+        // Evict textures for deleted images.
+        self.kitty_textures.retain(|k, _| live_keys.contains(k));
+
+        (behind, front, uniforms)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn render_frame(
         &mut self,
         panes: &mut [PaneRenderView<'_>],
+        ui_rects: &[UiRectInstance],
+        ui_text_runs: &[UiTextRun],
+        theme: &Theme,
+        opacity: f32,
+        time_secs: f32,
+        cursor_blink_on: bool,
+    ) {
+        self.render_frame_ex(
+            panes,
+            &[],
+            ui_rects,
+            ui_text_runs,
+            theme,
+            opacity,
+            time_secs,
+            cursor_blink_on,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_frame_ex(
+        &mut self,
+        panes: &mut [PaneRenderView<'_>],
+        extras: &[PaneRenderExtras],
         ui_rects: &[UiRectInstance],
         ui_text_runs: &[UiTextRun],
         theme: &Theme,
@@ -807,16 +1287,51 @@ impl Renderer {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
+        let metrics = self.atlas.metrics();
+        let vp = [self.config.width as f32, self.config.height as f32];
+        let default_extras = PaneRenderExtras::default();
+
+        // Update cursor tracking state for Shadertoy custom shaders from pane 0.
+        if let Some(first_pane) = panes.first() {
+            let cur = first_pane.terminal.screen().cursor;
+            let cw = metrics.cell_w;
+            let ch = metrics.cell_h;
+            let cx = first_pane.x + cur.col as f32 * cw;
+            let top_y = first_pane.y - first_pane.scroll_pixel_offset + cur.row as f32 * ch;
+            // Bottom-left origin matching Shadertoy / Ghostty custom-shader convention.
+            let next_rect = [cx, vp[1] - top_y, cw, ch];
+            let next_color = rgba_to_f32_array(theme.cursor.to_rgba_u32(
+                (self.style_options.cursor_opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
+            ));
+            if (next_rect[0] - self.cur_cursor_rect[0]).abs() > 0.1
+                || (next_rect[1] - self.cur_cursor_rect[1]).abs() > 0.1
+                || (next_rect[2] - self.cur_cursor_rect[2]).abs() > 0.1
+                || (next_rect[3] - self.cur_cursor_rect[3]).abs() > 0.1
+            {
+                self.prev_cursor_rect = self.cur_cursor_rect;
+                self.prev_cursor_color = self.cur_cursor_color;
+                self.cur_cursor_rect = next_rect;
+                self.cur_cursor_color = next_color;
+                self.time_cursor_change = time_secs;
+            } else {
+                self.cur_cursor_color = next_color;
+            }
+        }
+
         // 1. Build cell instances across panes and UI text glyphs (populates GlyphAtlas uploads).
         let mut all_cells: Vec<GpuCellInstance> = Vec::new();
         let mut pane_ranges: Vec<(f32, f32, f32, f32, u32, u32)> = Vec::with_capacity(panes.len());
 
-        for pane in panes.iter_mut() {
+        for (p_idx, pane) in panes.iter_mut().enumerate() {
             let start = all_cells.len() as u32;
-            build_pane_cells(
+            let pane_extra = extras.get(p_idx).unwrap_or(&default_extras);
+            build_pane_cells_ex(
                 pane.terminal,
                 theme,
                 self.faint_opacity,
+                &self.style_options,
+                pane_extra,
+                opacity,
                 &mut self.atlas,
                 &mut all_cells,
             );
@@ -849,6 +1364,79 @@ impl Renderer {
         }
 
         self.sync_atlas_gpu();
+        let (kitty_behind, kitty_front, kitty_uniforms) =
+            self.sync_kitty_graphics(panes, metrics.cell_w, metrics.cell_h);
+
+        if kitty_uniforms.len() > self.kitty_uniform_cap {
+            self.kitty_uniform_cap = kitty_uniforms.len().next_power_of_two();
+            self.kitty_uniform_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("kitty-uniforms"),
+                size: (self.kitty_uniform_cap * self.kitty_uniform_stride) as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+        }
+        for (idx, ku) in kitty_uniforms.iter().enumerate() {
+            let offset = (idx * self.kitty_uniform_stride) as u64;
+            self.queue
+                .write_buffer(&self.kitty_uniform_buf, offset, bytemuck::bytes_of(ku));
+        }
+
+        // Pre-build bind groups for Kitty draws (bound against the current kitty_uniform_buf).
+        let kitty_bind_groups: Vec<wgpu::BindGroup> = kitty_behind
+            .iter()
+            .chain(kitty_front.iter())
+            .map(|cmd| {
+                let cached = &self.kitty_textures[&cmd.tex_key];
+                self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("kitty-draw-bg"),
+                    layout: &self.image_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                                buffer: &self.kitty_uniform_buf,
+                                offset: 0,
+                                size: wgpu::BufferSize::new(
+                                    core::mem::size_of::<ImageUniforms>() as u64,
+                                ),
+                            }),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&cached.view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&self.image_sampler_clamp),
+                        },
+                    ],
+                })
+            })
+            .collect();
+
+        if let Some(ref bg_img) = self.bg_image {
+            let (dest_rect, uv_rect) = compute_image_quad(
+                vp[0],
+                vp[1],
+                bg_img.width as f32,
+                bg_img.height as f32,
+                bg_img.fit,
+                bg_img.position,
+                bg_img.repeat,
+            );
+            self.queue.write_buffer(
+                &self.bg_image_uniform_buf,
+                0,
+                bytemuck::bytes_of(&ImageUniforms {
+                    viewport_size: vp,
+                    opacity: bg_img.opacity,
+                    repeat_mode: u32::from(bg_img.repeat),
+                    dest_rect,
+                    uv_rect,
+                }),
+            );
+        }
 
         if all_cells.len() > self.cell_instance_cap {
             self.cell_instance_cap = all_cells.len().next_power_of_two();
@@ -887,7 +1475,6 @@ impl Renderer {
             );
         }
 
-        let vp = [self.config.width as f32, self.config.height as f32];
         let atlas_sz = [
             self.atlas.mask_packer.size as f32,
             self.atlas.mask_packer.size as f32,
@@ -909,7 +1496,13 @@ impl Renderer {
             }),
         );
 
-        let metrics = self.atlas.metrics();
+        let cur_rgb = rgba_to_f32_array(theme.cursor.to_rgba_u32(255));
+        let cur_text_rgba = match theme.cursor_text {
+            Some(c) => rgba_to_f32_array(c.to_rgba_u32(255)),
+            None => [0.0, 0.0, 0.0, 0.0],
+        };
+        let sel_bg_rgba = rgba_to_f32_array(theme.selection_bg.to_rgba_u32(255));
+
         for (idx, &(px, py, _pw, _ph, _start, _count)) in
             pane_ranges.iter().take(MAX_PANE_UNIFORMS).enumerate()
         {
@@ -924,7 +1517,31 @@ impl Renderer {
                     pane_origin: [px, py],
                     time_secs,
                     cursor_blink: if cursor_blink_on { 1.0 } else { 0.0 },
-                    _pad: [0.0; 2],
+                    cursor_opacity: self.style_options.cursor_opacity.clamp(0.0, 1.0),
+                    alpha_blending_linear: if self.style_options.alpha_blending_linear {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                    cursor_color: cur_rgb,
+                    cursor_text_color: cur_text_rgba,
+                    selection_bg: sel_bg_rgba,
+                    underline_adj: [
+                        self.style_options.adjust_underline_pos,
+                        self.style_options.adjust_underline_thickness,
+                    ],
+                    strike_adj: [
+                        self.style_options.adjust_strikethrough_pos,
+                        self.style_options.adjust_strikethrough_thickness,
+                    ],
+                    overline_adj: [
+                        self.style_options.adjust_overline_pos,
+                        self.style_options.adjust_overline_thickness,
+                    ],
+                    cursor_adj: [
+                        self.style_options.adjust_cursor_thickness,
+                        self.style_options.adjust_cursor_height,
+                    ],
                 }),
             );
         }
@@ -935,8 +1552,9 @@ impl Renderer {
                 label: Some("phantom-frame"),
             });
 
-        let target_view = if let Some((_, off_view, _)) = &self.offscreen_tex {
-            off_view
+        let use_post = !self.post_passes.is_empty() && self.offscreen_a.is_some();
+        let target_view = if use_post {
+            &self.offscreen_a.as_ref().unwrap().view
         } else {
             &surface_view
         };
@@ -965,6 +1583,26 @@ impl Renderer {
                 multiview_mask: None,
             });
 
+            // Background image behind all terminal content.
+            if let Some(ref bg_img) = self.bg_image {
+                pass.set_scissor_rect(0, 0, self.config.width.max(1), self.config.height.max(1));
+                pass.set_pipeline(&self.image_pipeline);
+                pass.set_bind_group(0, &bg_img.bg, &[0]);
+                pass.draw(0..6, 0..1);
+            }
+
+            // Kitty graphics with z < 0 behind terminal text.
+            if !kitty_behind.is_empty() {
+                pass.set_pipeline(&self.image_pipeline);
+                for (i, cmd) in kitty_behind.iter().enumerate() {
+                    let [sx, sy, sw, sh] = cmd.scissor;
+                    pass.set_scissor_rect(sx, sy, sw, sh);
+                    let dyn_off = (cmd.uniform_idx * self.kitty_uniform_stride) as u32;
+                    pass.set_bind_group(0, &kitty_bind_groups[i], &[dyn_off]);
+                    pass.draw(0..6, 0..1);
+                }
+            }
+
             if !pane_ranges.is_empty() {
                 pass.set_pipeline(&self.cell_pipeline);
                 pass.set_vertex_buffer(0, self.cell_instance_buf.slice(..));
@@ -985,6 +1623,19 @@ impl Renderer {
                 }
             }
 
+            // Kitty graphics with z >= 0 over terminal text.
+            if !kitty_front.is_empty() {
+                pass.set_pipeline(&self.image_pipeline);
+                let base_bg_idx = kitty_behind.len();
+                for (i, cmd) in kitty_front.iter().enumerate() {
+                    let [sx, sy, sw, sh] = cmd.scissor;
+                    pass.set_scissor_rect(sx, sy, sw, sh);
+                    let dyn_off = (cmd.uniform_idx * self.kitty_uniform_stride) as u32;
+                    pass.set_bind_group(0, &kitty_bind_groups[base_bg_idx + i], &[dyn_off]);
+                    pass.draw(0..6, 0..1);
+                }
+            }
+
             pass.set_scissor_rect(0, 0, self.config.width.max(1), self.config.height.max(1));
 
             if !ui_rects.is_empty() {
@@ -1002,35 +1653,73 @@ impl Renderer {
             }
         }
 
-        if let (Some(post_pl), Some((_, _, post_bg))) = (&self.post_pipeline, &self.offscreen_tex) {
+        if use_post {
+            let animate = self.style_options.custom_shader_animation;
+            let (shader_time, time_delta) = if animate {
+                let dt = (time_secs - self.last_shader_time).max(0.0);
+                self.last_shader_time = time_secs;
+                (time_secs, dt)
+            } else {
+                (self.last_shader_time, 0.0)
+            };
             self.queue.write_buffer(
                 &self.post_uniform_buf,
                 0,
                 bytemuck::bytes_of(&PostUniforms {
-                    resolution: vp,
-                    time_secs,
-                    _pad: 0.0,
+                    i_resolution: vp,
+                    i_time: shader_time,
+                    i_time_delta: time_delta,
+                    i_frame: self.shader_frame,
+                    i_focus: i32::from(self.style_options.focused),
+                    i_time_cursor_change: self.time_cursor_change,
+                    _pad0: 0.0,
+                    i_current_cursor: self.cur_cursor_rect,
+                    i_previous_cursor: self.prev_cursor_rect,
+                    i_current_cursor_color: self.cur_cursor_color,
+                    i_previous_cursor_color: self.prev_cursor_color,
+                    i_resolution_full: [vp[0], vp[1], 1.0, 0.0],
                 }),
             );
-            let mut post_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("phantom-post-pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &surface_view,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
-                    depth_slice: None,
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            post_pass.set_pipeline(post_pl);
-            post_pass.set_bind_group(0, post_bg, &[]);
-            post_pass.draw(0..3, 0..1);
+            if animate {
+                self.shader_frame = self.shader_frame.wrapping_add(1);
+            }
+
+            let off_a = self.offscreen_a.as_ref().unwrap();
+            let off_b = self.offscreen_b.as_ref();
+            let pass_count = self.post_passes.len();
+            for (i, post) in self.post_passes.iter().enumerate() {
+                let src_bg = if i % 2 == 0 {
+                    &off_a.bg
+                } else {
+                    &off_b.unwrap().bg
+                };
+                let dst_view = if i + 1 == pass_count {
+                    &surface_view
+                } else if i % 2 == 0 {
+                    &off_b.unwrap().view
+                } else {
+                    &off_a.view
+                };
+                let mut post_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("phantom-post-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: dst_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                            store: wgpu::StoreOp::Store,
+                        },
+                        depth_slice: None,
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+                post_pass.set_pipeline(&post.pipeline);
+                post_pass.set_bind_group(0, src_bg, &[]);
+                post_pass.draw(0..3, 0..1);
+            }
         }
 
         self.queue.submit(Some(encoder.finish()));
@@ -1038,10 +1727,15 @@ impl Renderer {
     }
 }
 
-fn build_pane_cells(
+/// Builds instanced `GpuCellInstance` records for a terminal pane without requiring a GPU device.
+#[allow(clippy::too_many_arguments)]
+pub fn build_pane_cells_ex(
     term: &mut Terminal,
     theme: &Theme,
     faint_opacity: f32,
+    opts: &RenderStyleOptions,
+    extras: &PaneRenderExtras,
+    window_opacity: f32,
     atlas: &mut GlyphAtlas,
     out: &mut Vec<GpuCellInstance>,
 ) {
@@ -1056,17 +1750,88 @@ fn build_pane_cells(
     let sel = term.selection.map(|s| s.normalized());
     let styles = term.styles.clone();
     let graphemes = term.graphemes.clone();
+    let default_bg_rgb = theme.background;
+    let cell_bg_alpha = if opts.background_opacity_cells {
+        (window_opacity.clamp(0.0, 1.0) * 255.0).round() as u8
+    } else {
+        255
+    };
+    let search_bg = opts.search_bg.unwrap_or(DEFAULT_SEARCH_BG);
+    let search_fg = opts.search_fg.unwrap_or(DEFAULT_SEARCH_FG);
+    let search_sel_bg = opts.search_selected_bg.unwrap_or(DEFAULT_SEARCH_SELECTED_BG);
+    let search_sel_fg = opts.search_selected_fg.unwrap_or(DEFAULT_SEARCH_SELECTED_FG);
+
+    let shape_ops = atlas.ligatures_enabled();
+    let shape_all_ascii = atlas.has_custom_font_features();
+
+    let mut shaped_row: Vec<Option<Option<AtlasGlyph>>> = Vec::new();
+    let mut run_text = String::new();
 
     for r in 0..rows {
         let abs_row = base_abs + (r as usize);
         let Some((_meta, row_cells)) = term.visible_row(r) else {
             continue;
         };
-        for (c, &cell) in row_cells
-            .iter()
-            .enumerate()
-            .take((cols as usize).min(row_cells.len()))
-        {
+        let row_len = (cols as usize).min(row_cells.len());
+
+        // Pre-shape contiguous ligature/feature runs when enabled; keep ASCII fast-path elsewhere.
+        shaped_row.clear();
+        if shape_ops || shape_all_ascii {
+            shaped_row.resize(row_len, None);
+            let mut c = 0usize;
+            while c < row_len {
+                let cell = row_cells[c];
+                let Some(ch) = cell.as_char() else {
+                    c += 1;
+                    continue;
+                };
+                let eligible = !cell.is_wide()
+                    && !cell.is_wide_spacer()
+                    && !cell.is_grapheme()
+                    && (0x21..=0x7E).contains(&(ch as u32))
+                    && (shape_all_ascii || is_ligature_operator(ch));
+                if !eligible {
+                    c += 1;
+                    continue;
+                }
+                let style_id = cell.style_id;
+                let start = c;
+                run_text.clear();
+                run_text.push(ch);
+                c += 1;
+                while c < row_len {
+                    let next = row_cells[c];
+                    let Some(nch) = next.as_char() else {
+                        break;
+                    };
+                    if next.style_id != style_id
+                        || next.is_wide()
+                        || next.is_wide_spacer()
+                        || next.is_grapheme()
+                        || !(0x21..=0x7E).contains(&(nch as u32))
+                        || !(shape_all_ascii || is_ligature_operator(nch))
+                    {
+                        break;
+                    }
+                    run_text.push(nch);
+                    c += 1;
+                }
+                let run_len = c - start;
+                if run_len >= 2 {
+                    let st = styles.get(style_id);
+                    let bold = st.flags.contains(StyleFlags::BOLD);
+                    let italic = st.flags.contains(StyleFlags::ITALIC);
+                    let slices = atlas.shape_run(&run_text, run_len, bold, italic);
+                    for (off, slice) in slices.into_iter().enumerate() {
+                        if start + off < row_len {
+                            shaped_row[start + off] = Some(slice);
+                        }
+                    }
+                }
+            }
+        }
+
+        for (c, &cell) in row_cells.iter().enumerate().take(row_len) {
             if cell.is_wide_spacer() && c > 0 && row_cells[c - 1].is_wide() {
                 continue;
             }
@@ -1075,41 +1840,46 @@ fn build_pane_cells(
             let style = styles.get(cell.style_id);
             let bold = style.flags.contains(StyleFlags::BOLD);
             let italic = style.flags.contains(StyleFlags::ITALIC);
-            let mut fg = resolve_color(style.fg, theme.foreground, theme);
+
+            let resolved_fg_color = match style.fg {
+                Color::Indexed(idx @ 0..=7) if bold && opts.bold_is_bright => {
+                    Color::Indexed(idx + 8)
+                }
+                other => other,
+            };
+            let mut fg_rgb = resolve_rgb(resolved_fg_color, theme.foreground, theme);
             if bold
                 && style.fg == Color::Default
                 && let Some(bc) = theme.bold_color
             {
-                fg = bc.to_rgba_u32(255);
+                fg_rgb = bc;
             }
-            let mut bg = resolve_color(style.bg, theme.background, theme);
-            if style.flags.contains(StyleFlags::INVERSE) {
-                core::mem::swap(&mut fg, &mut bg);
-            }
-            if style.flags.contains(StyleFlags::DIM) {
-                fg = dim_color(fg, faint_opacity);
-            }
+            let mut bg_rgb = resolve_rgb(style.bg, default_bg_rgb, theme);
+            let mut is_default_bg = style.bg == Color::Default;
 
-            let glyph = if cell.is_wide_spacer() || cell.is_empty_space() {
-                None
-            } else if cell.is_grapheme() {
-                graphemes
-                    .get(cell.raw_value())
-                    .and_then(|s| s.chars().next())
-                    .and_then(|ch| atlas.get_char(ch, bold, italic, None))
-            } else if let Some(ch) = cell.as_char() {
-                atlas.get_char(ch, bold, italic, None)
-            } else {
-                None
-            };
+            if style.flags.contains(StyleFlags::INVERSE) {
+                core::mem::swap(&mut fg_rgb, &mut bg_rgb);
+                is_default_bg = false;
+            }
 
             let mut flags_deco: u32 = style.underline as u32;
             if style.flags.contains(StyleFlags::STRIKETHROUGH) {
-                flags_deco |= 1 << 3;
+                flags_deco |= FLAG_STRIKETHROUGH;
+            }
+            if style.flags.contains(StyleFlags::OVERLINE) {
+                flags_deco |= FLAG_OVERLINE;
+            }
+            if style.flags.contains(StyleFlags::HIDDEN) {
+                flags_deco |= FLAG_HIDDEN;
+            }
+            if style.flags.contains(StyleFlags::BLINK) {
+                flags_deco |= FLAG_BLINK;
             }
             if is_wide {
-                flags_deco |= 1 << 10;
+                flags_deco |= FLAG_IS_WIDE;
             }
+
+            let mut in_selection = false;
             if let Some(((r0, c0), (r1, c1))) = sel {
                 let col_in_sel = |col_idx: usize| {
                     (abs_row > r0 && abs_row < r1)
@@ -1121,35 +1891,113 @@ fn build_pane_cells(
                         || (abs_row == r1 && abs_row > r0 && (col_idx as u16) <= c1)
                 };
                 if col_in_sel(c) || (is_wide && col_in_sel(c + 1)) {
-                    flags_deco |= 1 << 4;
+                    flags_deco |= FLAG_SELECTED;
+                    in_selection = true;
                     if let Some(sel_fg) = theme.selection_fg {
-                        fg = sel_fg.to_rgba_u32(255);
+                        fg_rgb = sel_fg;
                     }
                 }
             }
+
+            // Search highlights (selected match takes priority over regular match).
+            let mut search_hit: Option<bool> = None;
+            for m in &extras.search_matches {
+                if m.abs_row == abs_row {
+                    let c_u16 = c as u16;
+                    let covers = (c_u16 >= m.start_col && c_u16 < m.end_col)
+                        || (is_wide && c_u16 + 1 >= m.start_col && c_u16 + 1 < m.end_col);
+                    if covers {
+                        search_hit = Some(search_hit.unwrap_or(false) || m.selected);
+                    }
+                }
+            }
+            if let Some(is_selected_match) = search_hit {
+                is_default_bg = false;
+                if is_selected_match {
+                    bg_rgb = search_sel_bg;
+                    fg_rgb = search_sel_fg;
+                } else {
+                    bg_rgb = search_bg;
+                    fg_rgb = search_fg;
+                }
+            }
+
+            if opts.minimum_contrast > 1.0 && search_hit.is_none() {
+                let contrast_bg = if in_selection {
+                    theme.selection_bg
+                } else {
+                    bg_rgb
+                };
+                fg_rgb = enforce_minimum_contrast(fg_rgb, contrast_bg, opts.minimum_contrast);
+            }
+
+            let mut fg = fg_rgb.to_rgba_u32(255);
+            if style.flags.contains(StyleFlags::DIM) {
+                fg = dim_color(fg, faint_opacity);
+            }
+
+            let bg_alpha = if is_default_bg { 0 } else { cell_bg_alpha };
+            let bg = bg_rgb.to_rgba_u32(bg_alpha);
+            if is_default_bg {
+                flags_deco |= FLAG_DEFAULT_BG;
+            }
+
+            let mut deco_rgba = fg;
+            if style.underline_color != Color::Default {
+                let ul_rgb = resolve_rgb(style.underline_color, fg_rgb, theme);
+                deco_rgba = ul_rgb.to_rgba_u32(255);
+                flags_deco |= FLAG_CUSTOM_DECO_RGBA;
+            }
+
+            if let Some(hovered_id) = extras.hovered_hyperlink_id
+                && cell.hyperlink_id() == Some(hovered_id)
+            {
+                flags_deco |= FLAG_HYPERLINK_HOVER;
+            }
+
+            let glyph = if cell.is_wide_spacer() || cell.is_empty_space() {
+                None
+            } else if cell.is_grapheme() {
+                let span_cols = if is_wide { 2 } else { 1 };
+                graphemes
+                    .get(cell.raw_value())
+                    .and_then(|s| atlas.shape_grapheme(s, span_cols, bold, italic))
+            } else if let Some(shaped_opt) = shaped_row.get(c).copied().flatten() {
+                shaped_opt
+            } else if let Some(ch) = cell.as_char() {
+                atlas.get_char(ch, bold, italic, None)
+            } else {
+                None
+            };
+
             if viewport_scroll == 0
                 && cur.visible
                 && r == cur.row
                 && (cur.col == c as u16 || (is_wide && cur.col == c as u16 + 1))
             {
                 match cur.style {
-                    CursorStyle::Block => flags_deco |= 1 << 5,
-                    CursorStyle::Bar => flags_deco |= 1 << 6,
-                    CursorStyle::Underline => flags_deco |= 1 << 7,
+                    CursorStyle::Block => {
+                        flags_deco |= FLAG_CURSOR_BLOCK;
+                        if !opts.focused {
+                            flags_deco |= FLAG_CURSOR_HOLLOW;
+                        }
+                    }
+                    CursorStyle::Bar => flags_deco |= FLAG_CURSOR_BEAM,
+                    CursorStyle::Underline => flags_deco |= FLAG_CURSOR_UNDERLINE,
                 }
             }
 
             let (atlas_uv, glyph_offset) = if let Some(g) = glyph {
                 if g.is_color {
-                    flags_deco |= 1 << 8;
+                    flags_deco |= FLAG_COLOR_GLYPH;
                 }
                 ([g.u, g.v, g.w, g.h], [g.left, g.top])
             } else {
                 ([0, 0, 0, 0], [0, 0])
             };
 
-            // Skip completely empty default cells unless cursor/selected/underlined for zero-overdraw speed.
-            if bg == theme.background.to_rgba_u32(255) && flags_deco == 0 && glyph.is_none() {
+            // Skip completely empty default cells unless cursor/selected/underlined/hovered.
+            if is_default_bg && flags_deco == FLAG_DEFAULT_BG && glyph.is_none() {
                 continue;
             }
 
@@ -1160,25 +2008,89 @@ fn build_pane_cells(
                 fg_rgba: fg,
                 bg_rgba: bg,
                 flags_deco,
-                _pad: 0,
+                deco_rgba,
             });
         }
     }
 }
 
-fn resolve_color(c: Color, default: RgbColor, theme: &Theme) -> u32 {
+#[inline]
+fn is_ligature_operator(ch: char) -> bool {
+    matches!(
+        ch,
+        '!' | '#'
+            | '$'
+            | '%'
+            | '&'
+            | '*'
+            | '+'
+            | '-'
+            | '.'
+            | '/'
+            | ':'
+            | ';'
+            | '<'
+            | '='
+            | '>'
+            | '?'
+            | '@'
+            | '\\'
+            | '^'
+            | '_'
+            | '|'
+            | '~'
+    )
+}
+
+#[inline]
+fn placement_z(_placement: &KittyPlacement) -> i32 {
+    // Current `phantom-vt::KittyPlacement` does not yet carry a `z` field;
+    // Wave 2 can wire `_placement.z` here once `vt-pty` merges.
+    0
+}
+
+fn has_required_post_entries(wgsl: &str) -> bool {
+    let Ok(module) = naga::front::wgsl::parse_str(wgsl) else {
+        return false;
+    };
+    let has_vs = module
+        .entry_points
+        .iter()
+        .any(|ep| ep.stage == naga::ShaderStage::Vertex && ep.name == "vs_main");
+    let has_fs = module
+        .entry_points
+        .iter()
+        .any(|ep| ep.stage == naga::ShaderStage::Fragment && ep.name == "fs_main");
+    has_vs && has_fs
+}
+
+fn hash_kitty_image(width: u32, height: u32, data: &[u8]) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    width.hash(&mut hasher);
+    height.hash(&mut hasher);
+    data.len().hash(&mut hasher);
+    if data.len() <= 256 {
+        data.hash(&mut hasher);
+    } else {
+        data[..128].hash(&mut hasher);
+        data[data.len() - 128..].hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+fn resolve_rgb(c: Color, default: RgbColor, theme: &Theme) -> RgbColor {
     match c {
-        Color::Default => default.to_rgba_u32(255),
-        Color::Rgb(r, g, b) => RgbColor::new(r, g, b).to_rgba_u32(255),
-        Color::Indexed(idx) => indexed_to_rgba(idx, theme),
+        Color::Default => default,
+        Color::Rgb(r, g, b) => RgbColor::new(r, g, b),
+        Color::Indexed(idx) => indexed_to_rgb(idx, theme),
     }
 }
 
-fn indexed_to_rgba(idx: u8, theme: &Theme) -> u32 {
+fn indexed_to_rgb(idx: u8, theme: &Theme) -> RgbColor {
     if let Some(c) = theme.palette_color(idx) {
-        return c.to_rgba_u32(255);
+        return c;
     }
-    let rgb = match idx {
+    match idx {
         0..=15 => theme.palette[idx as usize],
         16..=231 => {
             let v = idx - 16;
@@ -1192,8 +2104,16 @@ fn indexed_to_rgba(idx: u8, theme: &Theme) -> u32 {
             let gray = 8 + (idx - 232) * 10;
             RgbColor::new(gray, gray, gray)
         }
-    };
-    rgb.to_rgba_u32(255)
+    }
+}
+
+fn rgba_to_f32_array(c: u32) -> [f32; 4] {
+    [
+        (c & 0xff) as f32 / 255.0,
+        ((c >> 8) & 0xff) as f32 / 255.0,
+        ((c >> 16) & 0xff) as f32 / 255.0,
+        ((c >> 24) & 0xff) as f32 / 255.0,
+    ]
 }
 
 fn dim_color(rgba: u32, faint_opacity: f32) -> u32 {
@@ -1203,6 +2123,52 @@ fn dim_color(rgba: u32, faint_opacity: f32) -> u32 {
     let b = (((((rgba >> 16) & 0xff) as f32) * f).round() as u32) & 0xff;
     let a = (rgba >> 24) & 0xff;
     r | (g << 8) | (b << 16) | (a << 24)
+}
+
+fn create_rgba_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    label: &str,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: width.max(1),
+            height: height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        texture_binding_view_dimension: None,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: &tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
 }
 
 fn create_atlas_texture(

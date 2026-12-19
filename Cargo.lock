@@ -2922,6 +2922,7 @@ dependencies = [
  "naga",
  "phantom-config",
  "phantom-vt",
+ "png",
  "pollster",
  "swash",
  "thiserror 2.0.21",
