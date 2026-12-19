@@ -797,6 +797,19 @@ fn kitty_keyboard_full_and_kitty_graphics_extended() {
     term.feed(b"\x1b_Ga=d,d=P,x=6,y=5;\x1b\\");
     assert!(!term.graphics.images().contains_key(&61));
 
+    // Anonymous a=T without i=/I= emits no reply (matches Ghostty/Kitty spec for unnumbered images).
+    term.pending_replies.clear();
+    term.feed(b"\x1b_Ga=T,f=24,s=1,v=1;AAAA\x1b\\");
+    assert!(term.pending_replies.is_empty());
+
+    // Explicit i= and I= emit OK replies unless q=1 suppresses them.
+    term.feed(b"\x1b_Ga=T,f=24,s=1,v=1,i=7;AAAA\x1b\\");
+    assert_eq!(term.pending_replies.pop(), Some(b"\x1b_Gi=7;OK\x1b\\".to_vec()));
+    term.feed(b"\x1b_Ga=T,f=24,s=1,v=1,I=8;AAAA\x1b\\");
+    assert_eq!(term.pending_replies.pop(), Some(b"\x1b_Gi=8;OK\x1b\\".to_vec()));
+    term.feed(b"\x1b_Ga=T,f=24,s=1,v=1,i=7,q=1;AAAA\x1b\\");
+    assert!(term.pending_replies.is_empty());
+
     // Storage limit eviction & oversize rejection
     term.graphics.set_max_storage_bytes(4);
     term.pending_replies.clear();

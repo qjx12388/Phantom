@@ -659,6 +659,7 @@ pub struct KittyPlacement {
 #[derive(Clone, Debug, Default)]
 struct PendingKittyUpload {
     id: u32,
+    explicit_id: bool,
     placement_id: u32,
     action: u8,
     format: KittyImageFormat,
@@ -791,6 +792,7 @@ impl KittyGraphicsStore {
         let mut compression = 0u8;
         let mut quiet = 0u8;
         let mut id = 0u32;
+        let mut explicit_id = false;
         let mut placement_id = 0u32;
         let mut width = 0u32;
         let mut height = 0u32;
@@ -823,7 +825,19 @@ impl KittyGraphicsStore {
                     }
                     "o" => compression = v.as_bytes().first().copied().unwrap_or(0),
                     "q" => quiet = v.parse().unwrap_or(0),
-                    "i" => id = v.parse().unwrap_or(0),
+                    "i" => {
+                        id = v.parse().unwrap_or(0);
+                        if id != 0 {
+                            explicit_id = true;
+                        }
+                    }
+                    "I" => {
+                        let num = v.parse().unwrap_or(0);
+                        if num != 0 {
+                            id = num;
+                            explicit_id = true;
+                        }
+                    }
                     "p" => placement_id = v.parse().unwrap_or(0),
                     "s" => width = v.parse().unwrap_or(0),
                     "v" => height = v.parse().unwrap_or(0),
@@ -875,6 +889,7 @@ impl KittyGraphicsStore {
 
         let mut upload = PendingKittyUpload {
             id,
+            explicit_id,
             placement_id,
             action,
             format,
@@ -1053,7 +1068,9 @@ impl KittyGraphicsStore {
                 z_index: upload.z_index,
                 cursor_movement: upload.cursor_movement,
             });
-            self.push_reply(upload.id, upload.placement_id, upload.quiet, false, "OK");
+            if upload.explicit_id || upload.action == b'q' {
+                self.push_reply(upload.id, upload.placement_id, upload.quiet, false, "OK");
+            }
             return;
         }
 
@@ -1100,7 +1117,9 @@ impl KittyGraphicsStore {
         };
 
         if upload.action == b'q' {
-            self.push_reply(upload.id, upload.placement_id, upload.quiet, false, "OK");
+            if upload.explicit_id || upload.action == b'q' {
+                self.push_reply(upload.id, upload.placement_id, upload.quiet, false, "OK");
+            }
             return;
         }
 
@@ -1147,7 +1166,9 @@ impl KittyGraphicsStore {
                 cursor_movement: upload.cursor_movement,
             });
         }
-        self.push_reply(upload.id, upload.placement_id, upload.quiet, false, "OK");
+        if upload.explicit_id || upload.action == b'q' {
+            self.push_reply(upload.id, upload.placement_id, upload.quiet, false, "OK");
+        }
     }
 }
 
