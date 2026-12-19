@@ -332,6 +332,39 @@ pub fn resolve_theme(spec: &str, base_dir: Option<&Path>, prefer_dark: bool) -> 
         .or_else(|| search_theme_in_dirs(&system_theme_search_dirs(), chosen))
 }
 
+/// Lists all available theme names across built-in themes, user theme directories,
+/// and system Ghostty theme directories (deduplicated and sorted case-insensitively).
+pub fn list_available_themes() -> Vec<String> {
+    let mut seen = std::collections::BTreeMap::<String, String>::new();
+    for theme in builtin_themes() {
+        seen.entry(theme.name.to_ascii_lowercase())
+            .or_insert(theme.name);
+    }
+    for dir in user_theme_search_dirs()
+        .into_iter()
+        .chain(system_theme_search_dirs())
+    {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.is_empty() || name.starts_with('.') {
+                continue;
+            }
+            seen.entry(name.to_ascii_lowercase())
+                .or_insert_with(|| name.to_owned());
+        }
+    }
+    seen.into_values().collect()
+}
+
 pub fn by_name(name: &str) -> Option<Theme> {
     let normalized = name.trim().to_ascii_lowercase().replace([' ', '_'], "-");
     let key = if normalized == "default" {

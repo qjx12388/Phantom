@@ -1,5 +1,9 @@
-use phantom_config::ghostty::{GHOSTTY_KNOWN_KEYS, apply_ghostty_config_str};
-use phantom_config::themes::{RgbColor, catppuccin_mocha};
+use phantom_config::ghostty::{
+    GHOSTTY_DEFAULT_KEYBINDS, GHOSTTY_KNOWN_ACTIONS, GHOSTTY_KNOWN_KEYS, apply_ghostty_cli_args,
+    apply_ghostty_config_str, explain_ghostty_key, format_ghostty_default_config,
+    is_known_ghostty_action, validate_config_file, validate_ghostty_config_str,
+};
+use phantom_config::themes::{RgbColor, builtin_themes, catppuccin_mocha, list_available_themes};
 use phantom_config::{Config, CursorShape};
 
 #[test]
@@ -352,4 +356,612 @@ fn ghostty_syntax_config_hot_reload_works() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ghostty_fonts_and_text_options_parse_into_typed_fields() {
+    let raw = r#"
+font-family-bold = JetBrains Mono Bold
+font-family-italic = Victor Mono Italic
+font-family-bold-italic = Victor Mono Bold Italic
+font-style = Regular
+font-style-bold = Heavy
+font-style-italic = false
+font-style-bold-italic = Bold Oblique
+font-synthetic-style = no-italic
+font-variation = wght=550
+font-variation-bold = wght=750
+font-variation-italic = slnt=-10
+font-variation-bold-italic = wdth=90
+font-codepoint-map = U+E000-U+F8FF=Symbols Nerd Font
+clipboard-codepoint-map = U+2500=U+002D
+font-shaping-break = no-cursor
+alpha-blending = linear
+adjust-underline-position = 2
+adjust-underline-thickness = 15%
+adjust-strikethrough-position = -1
+adjust-strikethrough-thickness = 10%
+adjust-overline-position = 3
+adjust-overline-thickness = 5%
+adjust-cursor-thickness = 2
+adjust-cursor-height = 10%
+adjust-box-thickness = 1
+adjust-icon-height = -5%
+grapheme-width-method = legacy
+freetype-load-flags = no-autohint,monochrome
+"#;
+    assert!(validate_ghostty_config_str(raw).is_empty());
+    let mut cfg = Config::default();
+    apply_ghostty_config_str(raw, &mut cfg);
+
+    assert_eq!(cfg.font_family_bold.as_deref(), Some("JetBrains Mono Bold"));
+    assert_eq!(cfg.font_family_italic.as_deref(), Some("Victor Mono Italic"));
+    assert_eq!(
+        cfg.font_family_bold_italic.as_deref(),
+        Some("Victor Mono Bold Italic")
+    );
+    assert_eq!(cfg.font_style, "Regular");
+    assert_eq!(cfg.font_style_bold, "Heavy");
+    assert_eq!(cfg.font_style_italic, "false");
+    assert_eq!(cfg.font_style_bold_italic, "Bold Oblique");
+    assert_eq!(cfg.font_synthetic_style, vec!["bold", "bold-italic"]);
+    assert_eq!(cfg.font_variation, vec![("wght".into(), 550.0)]);
+    assert_eq!(cfg.font_variation_bold, vec![("wght".into(), 750.0)]);
+    assert_eq!(cfg.font_variation_italic, vec![("slnt".into(), -10.0)]);
+    assert_eq!(cfg.font_variation_bold_italic, vec![("wdth".into(), 90.0)]);
+    assert_eq!(
+        cfg.font_codepoint_map,
+        vec![("U+E000-U+F8FF".into(), "Symbols Nerd Font".into())]
+    );
+    assert_eq!(
+        cfg.clipboard_codepoint_map,
+        vec![("U+2500".into(), "U+002D".into())]
+    );
+    assert!(cfg.font_shaping_break.is_empty());
+    assert_eq!(cfg.alpha_blending, "linear");
+    assert_eq!(cfg.adjust_underline_position.px, 2.0);
+    assert_eq!(cfg.adjust_underline_thickness.percent, 15.0);
+    assert_eq!(cfg.adjust_strikethrough_position.px, -1.0);
+    assert_eq!(cfg.adjust_strikethrough_thickness.percent, 10.0);
+    assert_eq!(cfg.adjust_overline_position.px, 3.0);
+    assert_eq!(cfg.adjust_overline_thickness.percent, 5.0);
+    assert_eq!(cfg.adjust_cursor_thickness.px, 2.0);
+    assert_eq!(cfg.adjust_cursor_height.percent, 10.0);
+    assert_eq!(cfg.adjust_box_thickness.px, 1.0);
+    assert_eq!(cfg.adjust_icon_height.percent, -5.0);
+    assert_eq!(cfg.grapheme_width_method, "legacy");
+    assert_eq!(cfg.freetype_load_flags, vec!["hinting", "monochrome", "light"]);
+}
+
+#[test]
+fn ghostty_colors_padding_window_mouse_clipboard_quick_terminal_parse() {
+    let raw = r#"
+bold-color = bright
+background-image = /tmp/wall.png
+background-image-opacity = 0.4
+background-image-position = bottom-right
+background-image-fit = cover
+background-image-repeat = true
+background-opacity-cells = true
+palette-generate = true
+palette-harmonious = true
+selection-word-chars =  	-_
+window-padding-x = 4,12
+window-padding-y = 6,14
+window-padding-color = extend-always
+window-inherit-working-directory = false
+tab-inherit-working-directory = false
+split-inherit-working-directory = false
+window-inherit-font-size = false
+window-subtitle = working-directory
+window-colorspace = display-p3
+window-save-state = always
+window-step-resize = true
+window-new-tab-position = end
+window-titlebar-background = #102030
+window-titlebar-foreground = #f0e0d0
+drag-handle = never
+resize-overlay = always
+resize-overlay-position = top-left
+resize-overlay-duration = 1s 250ms
+initial-window = false
+undo-timeout = 2m
+quit-after-last-window-closed-delay = 250ms
+split-preserve-zoom = navigation
+scrollbar = never
+cursor-click-to-move = false
+mouse-shift-capture = always
+right-click-action = copy-or-paste
+middle-click-action = clipboard-paste
+click-repeat-interval = 400
+clipboard-read = allow
+clipboard-write = deny
+clipboard-write-limit-bytes = unlimited
+clipboard-paste-bracketed-safe = false
+link-url = false
+link-osc8 = false
+link-previews = osc8
+quick-terminal-position = bottom
+quick-terminal-screen = mouse
+quick-terminal-animation-duration = 0.35
+quick-terminal-autohide = false
+quick-terminal-space-behavior = remain
+quick-terminal-keyboard-interactivity = exclusive
+"#;
+    assert_eq!(validate_ghostty_config_str(raw), Vec::<String>::new());
+    let mut cfg = Config::default();
+    apply_ghostty_config_str(raw, &mut cfg);
+
+    assert!(cfg.bold_is_bright);
+    assert_eq!(cfg.theme.bold_color, None);
+    assert_eq!(cfg.background_image.as_deref(), Some("/tmp/wall.png"));
+    assert!((cfg.background_image_opacity - 0.4).abs() < 1e-5);
+    assert_eq!(cfg.background_image_position, "bottom-right");
+    assert_eq!(cfg.background_image_fit, "cover");
+    assert!(cfg.background_image_repeat);
+    assert!(cfg.background_opacity_cells);
+    assert!(cfg.palette_generate);
+    assert!(cfg.palette_harmonious);
+    assert_eq!(cfg.selection_word_chars, " \t-_");
+
+    assert_eq!(cfg.padding_left, 4.0);
+    assert_eq!(cfg.padding_right, 12.0);
+    assert_eq!(cfg.padding_x, 4.0);
+    assert_eq!(cfg.padding_top, 6.0);
+    assert_eq!(cfg.padding_bottom, 14.0);
+    assert_eq!(cfg.padding_y, 6.0);
+    assert_eq!(cfg.window_padding_color, "extend-always");
+    assert!(!cfg.window_inherit_working_directory);
+    assert!(!cfg.tab_inherit_working_directory);
+    assert!(!cfg.split_inherit_working_directory);
+    assert!(!cfg.window_inherit_font_size);
+    assert_eq!(cfg.window_subtitle, "working-directory");
+    assert_eq!(cfg.window_colorspace, "display-p3");
+    assert_eq!(cfg.window_save_state, "always");
+    assert!(cfg.window_step_resize);
+    assert_eq!(cfg.window_new_tab_position, "end");
+    assert_eq!(
+        cfg.window_titlebar_background,
+        Some(RgbColor::new(0x10, 0x20, 0x30))
+    );
+    assert_eq!(
+        cfg.window_titlebar_foreground,
+        Some(RgbColor::new(0xf0, 0xe0, 0xd0))
+    );
+    assert_eq!(cfg.drag_handle, "never");
+    assert_eq!(cfg.resize_overlay, "always");
+    assert_eq!(cfg.resize_overlay_position, "top-left");
+    assert_eq!(cfg.resize_overlay_duration_ms, 1250);
+    assert!(!cfg.initial_window);
+    assert_eq!(cfg.undo_timeout_ms, 120_000);
+    assert_eq!(cfg.quit_after_last_window_closed_delay_ms, Some(1000));
+    assert_eq!(cfg.split_preserve_zoom, vec!["navigation"]);
+    assert_eq!(cfg.scrollbar, "never");
+
+    assert!(!cfg.cursor_click_to_move);
+    assert_eq!(cfg.mouse_shift_capture, "always");
+    assert_eq!(cfg.right_click_action, "copy-or-paste");
+    assert_eq!(cfg.middle_click_action, "clipboard-paste");
+    assert_eq!(cfg.click_repeat_interval, 400);
+    assert_eq!(cfg.clipboard_read, "allow");
+    assert_eq!(cfg.clipboard_write, "deny");
+    assert_eq!(cfg.clipboard_write_limit_bytes, usize::MAX);
+    assert!(!cfg.clipboard_paste_bracketed_safe);
+    assert!(!cfg.link_url);
+    assert!(!cfg.link_osc8);
+    assert_eq!(cfg.link_previews, "osc8");
+
+    assert_eq!(cfg.quick_terminal_position, "bottom");
+    assert_eq!(cfg.quick_terminal_screen, "mouse");
+    assert!((cfg.quick_terminal_animation_duration - 0.35).abs() < 1e-5);
+    assert!(!cfg.quick_terminal_autohide);
+    assert_eq!(cfg.quick_terminal_space_behavior, "remain");
+    assert_eq!(cfg.quick_terminal_keyboard_interactivity, "exclusive");
+
+    // Switching bold-color from `bright` to explicit hex clears bold_is_bright.
+    apply_ghostty_config_str("bold-color = #ffcc00\n", &mut cfg);
+    assert!(!cfg.bold_is_bright);
+    assert_eq!(cfg.theme.bold_color, Some(RgbColor::new(0xff, 0xcc, 0x00)));
+}
+
+#[test]
+fn ghostty_vt_bell_shaders_macos_and_palette_entries_parse() {
+    let raw = r#"
+shell-integration-features = sudo,no-title,ssh-env
+command-palette-entry = clear
+command-palette-entry = title:"Split Right, Now",description:"Open split:right",action:new_split:right
+osc-color-report-format = 8-bit
+vt-kam-allowed = true
+vt-window-resize-allowed = true
+vt-xt-checksum-report = true
+vt-xt-checksum-extension = no-negate,full
+custom-shader = shaders/a.glsl
+custom-shader = shaders/b.glsl
+bell-features = audio,border,no-title
+bell-audio-path = /tmp/ding.wav
+bell-audio-volume = 0.75
+app-notifications = no-config-reload
+desktop-notifications = false
+progress-style = false
+enquiry-response = PHANTOM
+notify-on-command-finish = unfocused
+notify-on-command-finish-action = no-bell,notify
+notify-on-command-finish-after = 10s
+abnormal-command-exit-runtime = 500
+input = raw:echo hi\n
+title-report = true
+image-storage-limit = 64000000
+macos-titlebar-proxy-icon = hidden
+macos-dock-drop-behavior = new-window
+macos-hidden = always
+macos-secure-input-indication = false
+macos-icon = custom-style
+macos-custom-icon = /tmp/icon.icns
+macos-icon-frame = chrome
+macos-icon-ghost-color = #abcdef
+macos-icon-screen-color = #111111,#222222,#333333
+macos-shortcuts = allow
+"#;
+    assert_eq!(validate_ghostty_config_str(raw), Vec::<String>::new());
+    let mut cfg = Config::default();
+    apply_ghostty_config_str(raw, &mut cfg);
+
+    assert_eq!(
+        cfg.shell_integration_features,
+        vec!["cursor", "sudo", "ssh-env", "path"]
+    );
+    assert!(cfg.command_palette_cleared);
+    assert_eq!(cfg.command_palette_entries.len(), 1);
+    assert_eq!(cfg.command_palette_entries[0].title, "Split Right, Now");
+    assert_eq!(
+        cfg.command_palette_entries[0].description,
+        "Open split:right"
+    );
+    assert_eq!(cfg.command_palette_entries[0].action, "new_split:right");
+    assert_eq!(cfg.osc_color_report_format, "8-bit");
+    assert!(cfg.vt_kam_allowed);
+    assert!(cfg.vt_window_resize_allowed);
+    assert!(cfg.vt_xt_checksum_report);
+    assert_eq!(cfg.vt_xt_checksum_extension, vec!["attributes", "trim", "full"]);
+    assert_eq!(
+        cfg.custom_shader_paths,
+        vec!["shaders/a.glsl", "shaders/b.glsl"]
+    );
+    assert_eq!(cfg.custom_shader_path.as_deref(), Some("shaders/b.glsl"));
+    assert_eq!(cfg.bell_features, vec!["audio", "attention", "border"]);
+    assert_eq!(cfg.bell_audio_path.as_deref(), Some("/tmp/ding.wav"));
+    assert!((cfg.bell_audio_volume - 0.75).abs() < 1e-5);
+    assert_eq!(cfg.app_notifications, vec!["clipboard-copy"]);
+    assert!(!cfg.desktop_notifications);
+    assert!(!cfg.progress_style);
+    assert_eq!(cfg.enquiry_response, "PHANTOM");
+    assert_eq!(cfg.notify_on_command_finish, "unfocused");
+    assert_eq!(cfg.notify_on_command_finish_action, vec!["notify"]);
+    assert_eq!(cfg.notify_on_command_finish_after_ms, 10_000);
+    assert_eq!(cfg.abnormal_command_exit_runtime, 500);
+    assert_eq!(cfg.input, vec!["raw:echo hi\\n"]);
+    assert!(cfg.title_report);
+    assert_eq!(cfg.image_storage_limit, 64_000_000);
+    assert_eq!(cfg.macos_titlebar_proxy_icon, "hidden");
+    assert_eq!(cfg.macos_dock_drop_behavior, "new-window");
+    assert_eq!(cfg.macos_hidden, "always");
+    assert!(!cfg.macos_secure_input_indication);
+    assert_eq!(cfg.macos_icon, "custom-style");
+    assert_eq!(cfg.macos_custom_icon.as_deref(), Some("/tmp/icon.icns"));
+    assert_eq!(cfg.macos_icon_frame, "chrome");
+    assert_eq!(
+        cfg.macos_icon_ghost_color,
+        Some(RgbColor::new(0xab, 0xcd, 0xef))
+    );
+    assert_eq!(
+        cfg.macos_icon_screen_color,
+        vec![
+            RgbColor::new(0x11, 0x11, 0x11),
+            RgbColor::new(0x22, 0x22, 0x22),
+            RgbColor::new(0x33, 0x33, 0x33),
+        ]
+    );
+    assert_eq!(cfg.macos_shortcuts, "allow");
+
+    // Empty custom-shader clears both stacked list and single synced field.
+    apply_ghostty_config_str("custom-shader = \n", &mut cfg);
+    assert!(cfg.custom_shader_paths.is_empty());
+    assert_eq!(cfg.custom_shader_path, None);
+}
+
+#[test]
+fn ghostty_keybinds_sequences_tables_prefixes_remaps_and_actions() {
+    assert_eq!(GHOSTTY_KNOWN_ACTIONS.len(), 88);
+    assert!(is_known_ghostty_action("new_split:right"));
+    assert!(is_known_ghostty_action("activate_key_table:resize"));
+    assert!(is_known_ghostty_action("end_key_sequence"));
+    assert!(!is_known_ghostty_action("definitely_not_an_action"));
+
+    let raw = r#"
+keybind = clear
+keybind = ctrl+a>n=new_tab
+keybind = chain=toggle_fullscreen
+keybind = all:performable:ctrl+c=copy_to_clipboard
+keybind = local:ctrl+l=clear_screen
+keybind = resize/h=resize_split:left,10
+keybind = resize/j=resize_split:down,10
+keybind = super+/=toggle_command_palette
+keybind = super+>=increase_font_size:1
+key-remap = ctrl=super
+key-remap = left_alt=right_ctrl
+"#;
+    assert_eq!(validate_ghostty_config_str(raw), Vec::<String>::new());
+    let mut cfg = Config::default();
+    apply_ghostty_config_str(raw, &mut cfg);
+
+    let seq = cfg
+        .keybind_rules
+        .iter()
+        .find(|r| r.trigger == "ctrl+a>n")
+        .unwrap();
+    assert_eq!(seq.sequence, vec!["ctrl+a", "n"]);
+    assert_eq!(seq.action, "new_tab");
+    assert_eq!(seq.chained_actions, vec!["toggle_fullscreen"]);
+    assert_eq!(seq.key_table, None);
+
+    let all_rule = cfg
+        .keybind_rules
+        .iter()
+        .find(|r| r.trigger == "ctrl+c")
+        .unwrap();
+    assert!(all_rule.all && !all_rule.global && all_rule.performable);
+
+    let local_rule = cfg
+        .keybind_rules
+        .iter()
+        .find(|r| r.trigger == "ctrl+l")
+        .unwrap();
+    assert!(!local_rule.all && !local_rule.global);
+
+    let tbl_rule = cfg
+        .keybind_rules
+        .iter()
+        .find(|r| r.key_table.as_deref() == Some("resize") && r.trigger == "h")
+        .unwrap();
+    assert_eq!(tbl_rule.action, "resize_split:left,10");
+    assert!(!cfg.keybindings.contains_key("h"));
+
+    let slash = cfg
+        .keybind_rules
+        .iter()
+        .find(|r| r.trigger == "super+/")
+        .unwrap();
+    assert_eq!(slash.key_table, None);
+    assert_eq!(slash.action, "toggle_command_palette");
+
+    let gt = cfg
+        .keybind_rules
+        .iter()
+        .find(|r| r.trigger == "super+>")
+        .unwrap();
+    assert_eq!(gt.sequence, vec!["super+>"]);
+
+    assert_eq!(
+        cfg.key_remaps,
+        vec![
+            ("ctrl".into(), "super".into()),
+            ("left_alt".into(), "right_ctrl".into()),
+        ]
+    );
+
+    // Clearing a key table drops only rules in that table.
+    apply_ghostty_config_str("keybind = resize/\n", &mut cfg);
+    assert!(
+        !cfg.keybind_rules
+            .iter()
+            .any(|r| r.key_table.as_deref() == Some("resize"))
+    );
+    assert!(cfg.keybind_rules.iter().any(|r| r.trigger == "ctrl+a>n"));
+
+    // All 93 Ghostty default keybinds parse and validate cleanly.
+    let joined_defaults = GHOSTTY_DEFAULT_KEYBINDS
+        .iter()
+        .map(|kb| format!("keybind = {kb}\n"))
+        .collect::<String>();
+    assert_eq!(GHOSTTY_DEFAULT_KEYBINDS.len(), 93);
+    assert_eq!(
+        validate_ghostty_config_str(&joined_defaults),
+        Vec::<String>::new()
+    );
+    let mut def_kb_cfg = Config::default();
+    apply_ghostty_config_str(&joined_defaults, &mut def_kb_cfg);
+    assert!(def_kb_cfg.keybind_rules.iter().any(|r| {
+        r.trigger == "super+=" && r.action == "increase_font_size:1"
+    }));
+    assert!(def_kb_cfg.keybind_rules.iter().any(|r| {
+        r.trigger == "ctrl+super+=" && r.action == "equalize_splits"
+    }));
+    assert!(def_kb_cfg.keybind_rules.iter().any(|r| {
+        r.trigger == "super++" && r.action == "increase_font_size:1"
+    }));
+}
+
+#[test]
+fn ghostty_cli_args_validation_introspection_and_docs() {
+    // Default config output contains all 211 keys and passes validation cleanly.
+    let defaults = format_ghostty_default_config();
+    assert_eq!(validate_ghostty_config_str(&defaults), Vec::<String>::new());
+    for key in GHOSTTY_KNOWN_KEYS {
+        assert!(
+            defaults.lines().any(|l| l.starts_with(&format!("{key} = "))),
+            "default output missing key '{key}'"
+        );
+        assert!(
+            explain_ghostty_key(key).is_some(),
+            "missing docs for key '{key}'"
+        );
+    }
+    assert!(explain_ghostty_key("scrollback-limit").is_some());
+    assert!(explain_ghostty_key("no-such-key").is_none());
+
+    // Exact parity check against Ghostty 1.4.0 when installed on macOS.
+    let ghostty_bin = std::path::Path::new("/Applications/Ghostty.app/Contents/MacOS/ghostty");
+    if cfg!(target_os = "macos") && ghostty_bin.exists() {
+        let out = std::process::Command::new(ghostty_bin)
+            .args(["+show-config", "--default"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let expected = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(defaults, expected);
+    }
+
+    // format_ghostty_changes_only returns empty for default config and only changed fields otherwise.
+    let def_cfg = Config::default();
+    assert_eq!(def_cfg.format_ghostty_changes_only(), "");
+
+    let mut cfg = Config::default();
+    let args = vec![
+        "+show-config".to_string(),
+        "--font-family=JetBrains Mono".to_string(),
+        "--font-family=Symbols Nerd Font".to_string(),
+        "--font-size=16".to_string(),
+        "--window-padding-x=4,8".to_string(),
+        "--bold-color=bright".to_string(),
+        "--custom-shader=first.glsl".to_string(),
+        "--custom-shader=second.glsl".to_string(),
+    ];
+    apply_ghostty_cli_args(&args, &mut cfg).unwrap();
+    assert_eq!(cfg.font_family, "JetBrains Mono");
+    assert_eq!(cfg.font_family_fallbacks, vec!["Symbols Nerd Font"]);
+    assert_eq!(cfg.font_size, 16.0);
+    assert_eq!(cfg.padding_left, 4.0);
+    assert_eq!(cfg.padding_right, 8.0);
+    assert!(cfg.bold_is_bright);
+    assert_eq!(cfg.custom_shader_paths, vec!["first.glsl", "second.glsl"]);
+    assert_eq!(cfg.custom_shader_path.as_deref(), Some("second.glsl"));
+
+    let changes = cfg.format_ghostty_changes_only();
+    assert!(changes.contains("font-family = JetBrains Mono\n"));
+    assert!(changes.contains("font-family = Symbols Nerd Font\n"));
+    assert!(changes.contains("font-size = 16\n"));
+    assert!(changes.contains("window-padding-x = 4,8\n"));
+    assert!(changes.contains("bold-color = bright\n"));
+    assert!(changes.contains("custom-shader = first.glsl\n"));
+    assert!(changes.contains("custom-shader = second.glsl\n"));
+    assert!(!changes.contains("window-padding-y ="));
+
+    // All 211 keys accepted as `--<key>=` CLI flags.
+    let empty_flags: Vec<String> = GHOSTTY_KNOWN_KEYS
+        .iter()
+        .map(|k| format!("--{k}="))
+        .collect();
+    let mut cfg_all = Config::default();
+    assert!(apply_ghostty_cli_args(&empty_flags, &mut cfg_all).is_ok());
+
+    // Invalid flags/values return errors without mutating existing good fields.
+    let bad_args = vec![
+        "--bogus-option=1".to_string(),
+        "--background=notacolor".to_string(),
+        "--font-size".to_string(),
+    ];
+    let errs = apply_ghostty_cli_args(&bad_args, &mut cfg).unwrap_err();
+    assert_eq!(errs.len(), 3);
+    assert_eq!(cfg.font_size, 16.0);
+
+    // validate_ghostty_config_str catches syntax, unknown key, color, enum, bool, duration, action errors.
+    let bad_cfg = r#"
+missing_equals
+not-a-key = 1
+background = xyz
+cursor-style = triangle
+vt-kam-allowed = maybe
+undo-timeout = 5fortnights
+keybind = ctrl+a=made_up_action
+"#;
+    let val_errs = validate_ghostty_config_str(bad_cfg);
+    assert_eq!(val_errs.len(), 7, "got: {val_errs:?}");
+}
+
+#[test]
+fn validate_config_file_checks_includes_cycles_and_toml() {
+    let dir = std::env::temp_dir().join(format!("phantom-val-file-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+
+    let bad_sub = dir.join("bad_sub.conf");
+    let main = dir.join("config");
+    std::fs::write(
+        &bad_sub,
+        format!("background = #zzzzzz\nconfig-file = {}\n", main.display()),
+    )
+    .unwrap();
+    std::fs::write(
+        &main,
+        "config-file = bad_sub.conf\nconfig-file = ?optional_missing.conf\nconfig-file = required_missing.conf\n",
+    )
+    .unwrap();
+
+    let errs = validate_config_file(&main);
+    assert_eq!(errs.len(), 2, "got: {errs:?}");
+    assert!(errs.iter().any(|e| e.contains("invalid color")));
+    assert!(errs.iter().any(|e| e.contains("required_missing.conf")));
+
+    let good_toml = dir.join("config.toml");
+    std::fs::write(&good_toml, "font_size = 15.0\n").unwrap();
+    assert!(validate_config_file(&good_toml).is_empty());
+
+    let bad_toml = dir.join("broken.toml");
+    std::fs::write(&bad_toml, "font_size = [not a float").unwrap();
+    assert_eq!(validate_config_file(&bad_toml).len(), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn config_default_files_false_and_theme_listing_and_serde_compat() {
+    let dir = std::env::temp_dir().join(format!("phantom-layer-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+
+    let base = dir.join("base");
+    let sub = dir.join("sub");
+    let override_cfg = dir.join("override");
+    std::fs::write(&base, "font-size = 20\nbackground = #112233\n").unwrap();
+    std::fs::write(&sub, "config-default-files = false\n").unwrap();
+    std::fs::write(
+        &override_cfg,
+        format!(
+            "foreground = #abcdef\nconfig-file = {}\n",
+            sub.display()
+        ),
+    )
+    .unwrap();
+
+    let layered = Config::load_from_layered_paths(&[base, override_cfg]);
+    assert!(!layered.config_default_files);
+    assert_eq!(
+        layered.font_size,
+        Config::default().font_size,
+        "lower-precedence base should be discarded when config-default-files = false"
+    );
+    assert_eq!(layered.theme.background, Config::default().theme.background);
+    assert_eq!(layered.theme.foreground, RgbColor::new(0xab, 0xcd, 0xef));
+
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let available = list_available_themes();
+    for builtin in builtin_themes() {
+        assert!(
+            available
+                .iter()
+                .any(|name| name.eq_ignore_ascii_case(&builtin.name)),
+            "missing builtin theme '{}'",
+            builtin.name
+        );
+    }
+    let mut sorted = available.clone();
+    sorted.sort_by_key(|a| a.to_ascii_lowercase());
+    assert_eq!(available, sorted);
+
+    // Backwards-compat TOML deserialization without any new fields.
+    let legacy: Config = toml::from_str("font_size = 14.5\npadding_x = 8.0\n").unwrap();
+    assert_eq!(legacy.font_size, 14.5);
+    assert_eq!(legacy.padding_x, 8.0);
+    assert!(!legacy.bold_is_bright);
+    assert!(legacy.custom_shader_paths.is_empty());
+    assert!(legacy.key_remaps.is_empty());
 }
