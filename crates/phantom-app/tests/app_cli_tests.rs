@@ -388,6 +388,7 @@ fn ghostty_cli_subcommands_and_flags() {
         CliOutcome::Exit { code, stdout, .. } => {
             assert_eq!(code, 0);
             assert_eq!(stdout.lines().count(), 93);
+            assert!(stdout.lines().all(|l| l.starts_with("keybind = ")));
         }
         other => panic!("unexpected outcome: {other:?}"),
     }

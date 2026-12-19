@@ -374,13 +374,10 @@ fn handle_plus_command(
             let plain_mode = sub_args.iter().any(|s| s == "--plain");
             let mut out = String::new();
             if default_mode {
+                let _ = plain_mode;
                 for &line in GHOSTTY_DEFAULT_KEYBINDS {
-                    if plain_mode {
-                        out.push_str(line);
-                    } else {
-                        out.push_str("keybind = ");
-                        out.push_str(line);
-                    }
+                    out.push_str("keybind = ");
+                    out.push_str(line);
                     out.push('\n');
                 }
             } else {
