@@ -328,8 +328,8 @@ pub fn resolve_theme(spec: &str, base_dir: Option<&Path>, prefer_dark: bool) -> 
     }
 
     search_theme_in_dirs(&user_theme_search_dirs(), chosen)
-        .or_else(|| by_name(chosen))
         .or_else(|| search_theme_in_dirs(&system_theme_search_dirs(), chosen))
+        .or_else(|| by_name(chosen))
 }
 
 /// Lists all available theme names across built-in themes, user theme directories,
@@ -418,9 +418,9 @@ pub fn tokyonight_night() -> Theme {
         background: RgbColor::new(0x1a, 0x1b, 0x26),
         foreground: RgbColor::new(0xc0, 0xca, 0xf5),
         cursor: RgbColor::new(0xc0, 0xca, 0xf5),
-        cursor_text: None,
+        cursor_text: Some(RgbColor::new(0x1a, 0x1b, 0x26)),
         selection_bg: RgbColor::new(0x28, 0x34, 0x57),
-        selection_fg: None,
+        selection_fg: Some(RgbColor::new(0xc0, 0xca, 0xf5)),
         bold_color: None,
         ui_surface: RgbColor::new(0x16, 0x16, 0x1e),
         ui_border: RgbColor::new(0x29, 0x2e, 0x42),

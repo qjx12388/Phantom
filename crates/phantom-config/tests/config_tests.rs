@@ -3,7 +3,9 @@ use phantom_config::ghostty::{
     apply_ghostty_config_str, explain_ghostty_key, format_ghostty_default_config,
     is_known_ghostty_action, validate_config_file, validate_ghostty_config_str,
 };
-use phantom_config::themes::{RgbColor, builtin_themes, catppuccin_mocha, list_available_themes};
+use phantom_config::themes::{
+    RgbColor, builtin_themes, catppuccin_mocha, list_available_themes, resolve_theme,
+};
 use phantom_config::{Config, CursorShape};
 
 #[test]
@@ -112,7 +114,19 @@ command = /bin/zsh
 
     let mut cfg2 = Config::default();
     apply_ghostty_config_str("theme = TokyoNight Night\n", &mut cfg2);
-    assert_eq!(cfg2.theme.name, "tokyonight-night");
+    assert_eq!(
+        cfg2.theme.name.to_ascii_lowercase().replace([' ', '_'], "-"),
+        "tokyonight-night"
+    );
+    assert_eq!(cfg2.theme.background, RgbColor::new(0x1a, 0x1b, 0x26));
+    assert_eq!(
+        cfg2.theme.selection_fg,
+        Some(RgbColor::new(0xc0, 0xca, 0xf5))
+    );
+    assert_eq!(
+        cfg2.theme.cursor_text,
+        Some(RgbColor::new(0x1a, 0x1b, 0x26))
+    );
 }
 
 #[test]
@@ -966,4 +980,8 @@ fn config_default_files_false_and_theme_listing_and_serde_compat() {
     assert!(!legacy.bold_is_bright);
     assert!(legacy.custom_shader_paths.is_empty());
     assert!(legacy.key_remaps.is_empty());
+
+    let tn = resolve_theme("TokyoNight Night", None, true).expect("TokyoNight Night theme");
+    assert_eq!(tn.selection_fg, Some(RgbColor::new(0xc0, 0xca, 0xf5)));
+    assert_eq!(tn.cursor_text, Some(RgbColor::new(0x1a, 0x1b, 0x26)));
 }
