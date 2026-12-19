@@ -1293,10 +1293,12 @@ pub fn validate_config_file(path: &Path) -> Vec<String> {
     errors
 }
 
-/// Applies Ghostty `--<key>=<value>` CLI flags onto `cfg`.
+/// Applies Ghostty `--<key>=<value>` CLI flags onto `cfg` atomically.
 /// Non-`--` arguments are skipped so callers may pass raw argv slices.
+/// If any flag fails validation, `cfg` is left unchanged and all errors are returned.
 pub fn apply_ghostty_cli_args(args: &[String], cfg: &mut Config) -> Result<(), Vec<String>> {
     let mut errors = Vec::new();
+    let mut next = cfg.clone();
     let mut visited = HashSet::new();
     let mut saw_font_family = false;
 
@@ -1317,10 +1319,19 @@ pub fn apply_ghostty_cli_args(args: &[String], cfg: &mut Config) -> Result<(), V
             errors.push(format!("--{key}={val}: {msg}"));
             continue;
         }
-        apply_ghostty_entry(key, val, cfg, None, &mut visited, 0, &mut saw_font_family);
+        apply_ghostty_entry(
+            key,
+            val,
+            &mut next,
+            None,
+            &mut visited,
+            0,
+            &mut saw_font_family,
+        );
     }
 
     if errors.is_empty() {
+        *cfg = next;
         Ok(())
     } else {
         Err(errors)

@@ -854,15 +854,17 @@ fn ghostty_cli_args_validation_introspection_and_docs() {
     let mut cfg_all = Config::default();
     assert!(apply_ghostty_cli_args(&empty_flags, &mut cfg_all).is_ok());
 
-    // Invalid flags/values return errors without mutating existing good fields.
+    // Invalid flags/values return errors without partially mutating cfg (even after valid flags).
+    let before = cfg.clone();
     let bad_args = vec![
+        "--font-size=24".to_string(),
         "--bogus-option=1".to_string(),
         "--background=notacolor".to_string(),
         "--font-size".to_string(),
     ];
     let errs = apply_ghostty_cli_args(&bad_args, &mut cfg).unwrap_err();
     assert_eq!(errs.len(), 3);
-    assert_eq!(cfg.font_size, 16.0);
+    assert_eq!(cfg, before);
 
     // validate_ghostty_config_str catches syntax, unknown key, color, enum, bool, duration, action errors.
     let bad_cfg = r#"
