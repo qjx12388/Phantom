@@ -17,6 +17,16 @@ unsafe extern "C" {
     fn DisableSecureEventInput() -> i32;
 }
 
+unsafe extern "C" {
+    fn NSBeep();
+}
+
+pub fn beep() {
+    unsafe {
+        NSBeep();
+    }
+}
+
 declare_class!(
     struct PhantomMenuTarget;
 

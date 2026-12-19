@@ -1,6 +1,10 @@
+mod actions;
+pub mod cli;
+pub mod keybinds;
 #[cfg(target_os = "macos")]
 mod macos_menu;
 pub mod menu;
+pub mod util;
 
 use std::collections::HashMap;
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -11,39 +15,62 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use actions::{
+    apply_quick_terminal_geometry, execute_ghostty_action, is_window_fullscreen,
+    map_fullscreen_enter, map_fullscreen_exit, push_undo,
+};
+use keybinds::{KeybindMatch, KeybindState, format_ghostty_trigger};
 use menu::MenuAction;
-use phantom_config::themes::{builtin_themes, by_name};
+use phantom_config::ghostty::apply_ghostty_cli_args;
+use phantom_config::themes::{builtin_themes, by_name, resolve_theme};
 use phantom_config::watcher::ConfigWatcher;
 use phantom_config::{Config, CursorShape, SshProfile};
-use phantom_gpu::{PaneRenderView, Renderer, UiRectInstance, UiTextRun};
+use phantom_gpu::{
+    BackgroundImageFit, BackgroundImagePosition, PaneRenderExtras, PaneRenderView, Renderer,
+    SearchHighlightRange, UiRectInstance, UiTextRun,
+};
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-use phantom_pty::{LocalPty, SpawnOptions};
+use phantom_pty::{FullSpawnOptions, LocalPty};
 use phantom_ssh::known_hosts::HostKeyPolicy;
 use phantom_ssh::{SshAuthMethod, SshClient, SshShellEvent, SshWriteCmd};
 use phantom_sync::{
     DeviceIdentity, Namespace, PeerTrust, SessionSummary, StateStore, SyncClientConn, SyncMessage,
     connect_quic, connect_ws, smart_connect,
 };
-use phantom_ui::UiState;
 use phantom_ui::anim::Spring;
-use phantom_ui::layout::{FocusDir, PaneId, SplitAxis};
+use phantom_ui::layout::{FocusDir, PaneId, SplitAxis, SplitNode, Tab};
 use phantom_ui::mobile_bar::{MobileBar, MobileKey};
-use phantom_ui::palette::PaletteAction;
+use phantom_ui::palette::{CustomPaletteEntry, PaletteAction, PaletteCommand};
 use phantom_ui::switcher::{SwitcherEntry, SwitcherTarget};
-use phantom_vt::protocols::{KeyEventKind, KeyMods, TermKey, encode_key_event};
-use phantom_vt::{Selection, Terminal};
+use phantom_ui::{
+    ConfirmDialog, ConfirmDialogHit, PaneScrollInfo, ProgressState, ResizeOverlayMode,
+    ResizeOverlayPosition, SearchBarHit, UiState,
+};
+use phantom_vt::protocols::{
+    KeyEventKind, KeyMods, KittyKeyboardFlags, MouseButtonKind, TermKey, encode_key_event_full,
+    encode_mouse_event,
+};
+use phantom_vt::{GraphemeWidthMethod, MouseTrackingMode, ProgressReport, Selection, Terminal};
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{info, warn};
+use util::{
+    base64_decode, base64_encode, build_render_style_options, decode_input_entry, detect_link_at,
+    is_unsafe_paste, map_pointer_shape, open_path_or_url, parse_command_line, parse_osc7_cwd,
+    play_bell_audio, send_desktop_notification, sync_terminal_theme, visible_row_text,
+    word_bounds_at,
+};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::keyboard::{Key, KeyLocation, ModifiersState, NamedKey};
 #[cfg(target_os = "macos")]
 use winit::platform::macos::{OptionAsAlt, WindowAttributesExtMacOS, WindowExtMacOS};
-use winit::window::{Fullscreen, Window, WindowId, WindowLevel};
+use winit::window::{CursorIcon, UserAttentionType, Window, WindowId, WindowLevel};
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 const WINDOW_ICON_RGBA: &[u8] = include_bytes!("../../../assets/icons/window_icon_64.rgba");
+
+const SYNC_OUTPUT_TIMEOUT: Duration = Duration::from_millis(200);
 
 static GLOBAL_MOBILE_INSETS: Mutex<(f32, f32, f32, f32)> = Mutex::new((0.0, 0.0, 0.0, 0.0));
 static GLOBAL_PROXY: OnceLock<Mutex<Option<EventLoopProxy<AppEvent>>>> = OnceLock::new();
@@ -70,7 +97,7 @@ pub(crate) fn dispatch_menu_action(action: MenuAction) {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LaunchOptions {
     pub config_path: Option<PathBuf>,
     pub theme_override: Option<String>,
@@ -86,7 +113,7 @@ pub fn format_effective_config(
 ) -> String {
     let mut cfg = Config::load_or_default(config_path);
     if let Some(name) = theme_override
-        && let Some(t) = phantom_config::themes::resolve_theme(name, None, true)
+        && let Some(t) = resolve_theme(name, None, true)
     {
         cfg.theme = t;
     }
@@ -104,7 +131,7 @@ pub enum AppEvent {
     Redraw,
 }
 
-enum PaneBackend {
+pub(crate) enum PaneBackend {
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
     Local(Arc<LocalPty>),
     Remote {
@@ -114,8 +141,14 @@ enum PaneBackend {
     Disconnected,
 }
 
+impl PaneBackend {
+    fn is_live(&self) -> bool {
+        !matches!(self, PaneBackend::Disconnected)
+    }
+}
+
 #[derive(Clone, Debug)]
-enum UndoEntry {
+pub(crate) enum UndoEntry {
     #[cfg(target_os = "macos")]
     TerminalTitle {
         pane_id: PaneId,
@@ -131,20 +164,84 @@ enum UndoEntry {
     },
 }
 
-struct PaneState {
-    terminal: Terminal,
-    backend: PaneBackend,
-    last_cols: u16,
-    last_rows: u16,
-    readonly: bool,
+pub(crate) struct PaneState {
+    pub(crate) terminal: Terminal,
+    pub(crate) backend: PaneBackend,
+    pub(crate) last_cols: u16,
+    pub(crate) last_rows: u16,
+    pub(crate) readonly: bool,
+    pub(crate) last_bell_count: u64,
+    pub(crate) last_pointer_shape: Option<String>,
+    pub(crate) active_cmd_block_id: Option<u64>,
+    pub(crate) active_cmd_started_at: Option<Instant>,
+    pub(crate) last_notified_cmd_id: u64,
+}
+
+pub(crate) struct WindowState {
+    pub(crate) window: Arc<Window>,
+    pub(crate) renderer: Option<Renderer>,
+    pub(crate) ui: UiState,
+    pub(crate) panes: HashMap<PaneId, PaneState>,
+    pub(crate) window_font_size: f32,
+    pub(crate) window_opacity_override: Option<f32>,
+    pub(crate) decorations_override: Option<bool>,
+    pub(crate) window_title_override: Option<String>,
+    pub(crate) modifiers: ModifiersState,
+    pub(crate) mouse_pos: (f32, f32),
+    pub(crate) selecting: bool,
+    pub(crate) dragging_sash: Option<usize>,
+    pub(crate) dragging_scrollbar: Option<PaneId>,
+    pub(crate) last_click_time: Option<Instant>,
+    pub(crate) last_click_pos: (f32, f32),
+    pub(crate) click_count: u8,
+    pub(crate) hovered_hyperlink_id: Option<u16>,
+    pub(crate) hovered_url: Option<String>,
+    pub(crate) focused: bool,
+    pub(crate) shader_enabled: bool,
+    pub(crate) last_touch_y: Option<f32>,
+    pub(crate) ime_preedit: String,
+    pub(crate) ime_cursor: Option<(usize, usize)>,
+    pub(crate) last_ime_area: Option<(i32, i32, u32, u32)>,
+    pub(crate) float_on_top: bool,
+    pub(crate) quick_terminal: bool,
+    pub(crate) saved_normal_size: Option<(f64, f64)>,
+    pub(crate) saved_normal_pos: Option<(i32, i32)>,
+    pub(crate) default_window_size: (f64, f64),
+    pub(crate) sync_output_deadline: Option<Instant>,
+    pub(crate) pending_close_pane: Option<PaneId>,
+    pub(crate) pending_close_tab: bool,
+    pub(crate) pending_close_window: bool,
+    pub(crate) pending_paste_text: Option<String>,
+    pub(crate) active_mouse_button: Option<MouseButtonKind>,
+    pub(crate) bell_title_marker: bool,
+    pub(crate) undo_stack: Vec<UndoEntry>,
+    pub(crate) redo_stack: Vec<UndoEntry>,
+}
+
+struct PendingMovedTab {
+    tab: Tab,
+    panes: HashMap<PaneId, PaneState>,
+    inherited_font_size: f32,
 }
 
 pub struct PhantomApp {
     opts: LaunchOptions,
-    config: Config,
-    default_font_size: f32,
-    ui: UiState,
-    panes: HashMap<PaneId, PaneState>,
+    ghostty_cli_args: Vec<String>,
+    exec_command: Option<String>,
+    startup_action: Option<String>,
+    pub(crate) config: Config,
+    pub(crate) default_font_size: f32,
+    theme_spec: Option<String>,
+    dark_mode: bool,
+    pub(crate) windows: HashMap<WindowId, WindowState>,
+    pub(crate) window_order: Vec<WindowId>,
+    pub(crate) active_window: Option<WindowId>,
+    pane_to_win: HashMap<PaneId, WindowId>,
+    next_global_pane_id: u64,
+    initial_window_created: bool,
+    quit_deadline: Option<Instant>,
+    pub(crate) keybind_state: KeybindState,
+    pub(crate) mouse_reporting_enabled: bool,
     remote_to_pane: HashMap<u64, PaneId>,
     remote_sessions: Vec<SessionSummary>,
     sync_conn: Option<SyncClientConn>,
@@ -152,29 +249,12 @@ pub struct PhantomApp {
     identity: DeviceIdentity,
     runtime: tokio::runtime::Runtime,
     proxy: EventLoopProxy<AppEvent>,
-    window: Option<Arc<Window>>,
-    renderer: Option<Renderer>,
     _watcher: Option<ConfigWatcher>,
-    modifiers: ModifiersState,
-    mouse_pos: (f32, f32),
-    selecting: bool,
-    focused: bool,
-    shader_enabled: bool,
     start_time: Instant,
     last_frame_time: Instant,
     next_blink_at: Instant,
     cursor_blink_on: bool,
-    last_touch_y: Option<f32>,
-    ime_preedit: String,
-    ime_cursor: Option<(usize, usize)>,
-    last_ime_area: Option<(i32, i32, u32, u32)>,
     secure_input: bool,
-    float_on_top: bool,
-    quick_terminal: bool,
-    saved_normal_size: Option<(f64, f64)>,
-    default_window_size: (f64, f64),
-    undo_stack: Vec<UndoEntry>,
-    redo_stack: Vec<UndoEntry>,
     #[cfg(target_os = "macos")]
     mac_menu: Option<macos_menu::MacMenuState>,
 }
@@ -184,14 +264,49 @@ impl PhantomApp {
         event_loop: EventLoop<AppEvent>,
         opts: LaunchOptions,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        Self::run_with_cli(event_loop, opts, Vec::new(), None, None)
+    }
+
+    pub fn run_with_cli(
+        event_loop: EventLoop<AppEvent>,
+        opts: LaunchOptions,
+        ghostty_cli_args: Vec<String>,
+        exec_command: Option<String>,
+        startup_action: Option<String>,
+    ) -> Result<(), Box<dyn std::error::Error>> {
         let proxy = event_loop.create_proxy();
         let lock = GLOBAL_PROXY.get_or_init(|| Mutex::new(None));
         if let Ok(mut g) = lock.lock() {
             *g = Some(proxy.clone());
         }
         let mut app = Self::new(opts, proxy);
+        app.apply_cli_overrides(ghostty_cli_args, exec_command, startup_action);
         event_loop.run_app(&mut app)?;
         Ok(())
+    }
+
+    pub fn apply_cli_overrides(
+        &mut self,
+        ghostty_args: Vec<String>,
+        exec_command: Option<String>,
+        startup_action: Option<String>,
+    ) {
+        if !ghostty_args.is_empty() {
+            if let Err(errs) = apply_ghostty_cli_args(&ghostty_args, &mut self.config) {
+                warn!("CLI Ghostty override error(s): {}", errs.join("; "));
+            }
+            self.ghostty_cli_args = ghostty_args;
+            self.default_font_size = self.config.font_size;
+            self.theme_spec = self
+                .config
+                .ghostty_options
+                .get("theme")
+                .and_then(|v| v.last().cloned())
+                .or_else(|| self.opts.theme_override.clone());
+            self.keybind_state.rebuild_from_config(&self.config);
+        }
+        self.exec_command = exec_command;
+        self.startup_action = startup_action;
     }
 
     pub fn new(opts: LaunchOptions, proxy: EventLoopProxy<AppEvent>) -> Self {
@@ -202,8 +317,15 @@ impl PhantomApp {
                 config.ghostty_unknown_keys.join(", ")
             );
         }
+        let theme_spec = opts.theme_override.clone().or_else(|| {
+            config
+                .ghostty_options
+                .get("theme")
+                .and_then(|v| v.last().cloned())
+        });
+        let dark_mode = true;
         if let Some(name) = &opts.theme_override
-            && let Some(t) = phantom_config::themes::resolve_theme(name, None, true)
+            && let Some(t) = resolve_theme(name, None, dark_mode)
         {
             config.theme = t;
         }
@@ -238,28 +360,29 @@ impl PhantomApp {
         })
         .ok();
 
-        let ui = UiState::default();
+        let mut keybind_state = KeybindState::default();
+        keybind_state.rebuild_from_config(&config);
         let default_font_size = config.font_size;
-        let init_w = if config.window_width > 0 {
-            (config.window_width as f64 * (config.font_size as f64 * 0.62)
-                + (config.padding_x as f64) * 2.0)
-                .max(360.0)
-        } else {
-            1180.0
-        };
-        let init_h = if config.window_height > 0 {
-            (config.window_height as f64 * (config.font_size as f64 * 1.35)
-                + (config.padding_y as f64) * 2.0)
-                .max(240.0)
-        } else {
-            760.0
-        };
-        let mut app = Self {
+        let mouse_reporting_enabled = config.mouse_reporting;
+
+        let app = Self {
             opts,
+            ghostty_cli_args: Vec::new(),
+            exec_command: None,
+            startup_action: None,
             config,
             default_font_size,
-            ui,
-            panes: HashMap::new(),
+            theme_spec,
+            dark_mode,
+            windows: HashMap::new(),
+            window_order: Vec::new(),
+            active_window: None,
+            pane_to_win: HashMap::new(),
+            next_global_pane_id: 1,
+            initial_window_created: false,
+            quit_deadline: None,
+            keybind_state,
+            mouse_reporting_enabled,
             remote_to_pane: HashMap::new(),
             remote_sessions: Vec::new(),
             sync_conn: None,
@@ -267,45 +390,326 @@ impl PhantomApp {
             identity,
             runtime,
             proxy,
-            window: None,
-            renderer: None,
             _watcher: watcher,
-            modifiers: ModifiersState::empty(),
-            mouse_pos: (0.0, 0.0),
-            selecting: false,
-            focused: true,
-            shader_enabled: false,
             start_time: Instant::now(),
             last_frame_time: Instant::now(),
             next_blink_at: Instant::now() + Duration::from_millis(530),
             cursor_blink_on: true,
-            last_touch_y: None,
-            ime_preedit: String::new(),
-            ime_cursor: None,
-            last_ime_area: None,
             secure_input: false,
-            float_on_top: false,
-            quick_terminal: false,
-            saved_normal_size: None,
-            default_window_size: (init_w, init_h),
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
             #[cfg(target_os = "macos")]
             mac_menu: None,
         };
 
-        let first_pane = app.ui.layout.active_pane();
-        app.spawn_initial_pane(first_pane);
-
         if app.config.sync.enabled {
             app.connect_sync_daemon();
         }
-
         app
     }
 
-    fn spawn_initial_pane(&mut self, pane_id: PaneId) {
-        if let Some(ssh_name) = self.opts.ssh_profile.clone()
+    fn alloc_pane_id(&mut self) -> PaneId {
+        let id = PaneId(self.next_global_pane_id);
+        self.next_global_pane_id += 1;
+        id
+    }
+
+    fn remap_pane_in_layout(layout: &mut phantom_ui::layout::WorkspaceLayout, old_id: PaneId, new_id: PaneId) {
+        fn replace_in_node(node: &mut SplitNode, old_id: PaneId, new_id: PaneId) {
+            match node {
+                SplitNode::Leaf(id) if *id == old_id => *id = new_id,
+                SplitNode::Leaf(_) => {}
+                SplitNode::Split { first, second, .. } => {
+                    replace_in_node(first, old_id, new_id);
+                    replace_in_node(second, old_id, new_id);
+                }
+            }
+        }
+        for tab in &mut layout.tabs {
+            replace_in_node(&mut tab.root, old_id, new_id);
+            if tab.active_pane == old_id {
+                tab.active_pane = new_id;
+            }
+            if tab.zoomed_pane == Some(old_id) {
+                tab.zoomed_pane = Some(new_id);
+            }
+        }
+    }
+
+    fn compute_default_window_size(&self) -> (f64, f64) {
+        let init_w = if self.config.window_width > 0 {
+            (self.config.window_width as f64 * (self.config.font_size as f64 * 0.62)
+                + (self.config.padding_left as f64 + self.config.padding_right as f64))
+                .max(360.0)
+        } else {
+            1180.0
+        };
+        let init_h = if self.config.window_height > 0 {
+            (self.config.window_height as f64 * (self.config.font_size as f64 * 1.35)
+                + (self.config.padding_top as f64 + self.config.padding_bottom as f64))
+                .max(240.0)
+        } else {
+            760.0
+        };
+        (init_w, init_h)
+    }
+
+    fn create_window_internal(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        source_win: Option<WindowId>,
+        moved_tab: Option<PendingMovedTab>,
+    ) -> Option<WindowId> {
+        let inherited_cwd = if self.config.window_inherit_working_directory {
+            source_win.and_then(|sw| self.active_cwd_in(sw))
+        } else {
+            None
+        };
+        let inherited_font = moved_tab
+            .as_ref()
+            .map(|m| m.inherited_font_size)
+            .or_else(|| {
+                if self.config.window_inherit_font_size {
+                    source_win.and_then(|sw| self.windows.get(&sw).map(|w| w.window_font_size))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(self.config.font_size);
+        let default_window_size = self.compute_default_window_size();
+        let init_title = self.config.window_title.as_deref().unwrap_or("Phantom");
+        let transparent = self.config.opacity < 1.0 || self.config.background_blur;
+        #[allow(unused_mut)]
+        let mut attrs = Window::default_attributes()
+            .with_title(init_title)
+            .with_transparent(transparent)
+            .with_blur(self.config.background_blur)
+            .with_decorations(!matches!(
+                self.config.window_decoration.as_str(),
+                "none" | "false"
+            ))
+            .with_maximized(self.config.maximize)
+            .with_inner_size(winit::dpi::LogicalSize::new(
+                default_window_size.0,
+                default_window_size.1,
+            ));
+        if let Some(wt) = map_winit_theme(&self.config.window_theme) {
+            attrs = attrs.with_theme(Some(wt));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            attrs = attrs
+                .with_has_shadow(self.config.macos_window_shadow)
+                .with_option_as_alt(parse_option_as_alt(&self.config.macos_option_as_alt));
+            match self.config.macos_titlebar_style.as_str() {
+                "hidden" => attrs = attrs.with_titlebar_hidden(true),
+                "transparent" | "tabs" => attrs = attrs.with_titlebar_transparent(true),
+                _ => {}
+            }
+            if self.config.macos_window_buttons == "hidden" {
+                attrs = attrs.with_titlebar_buttons_hidden(true);
+            }
+        }
+        #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+        if let Ok(icon) = winit::window::Icon::from_rgba(WINDOW_ICON_RGBA.to_vec(), 64, 64) {
+            attrs = attrs.with_window_icon(Some(icon));
+        }
+
+        let win = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                warn!("failed to create window: {e}");
+                return None;
+            }
+        };
+        win.set_ime_allowed(true);
+        if self.windows.is_empty()
+            && let (Some(px), Some(py)) =
+                (self.config.window_position_x, self.config.window_position_y)
+        {
+            win.set_outer_position(winit::dpi::LogicalPosition::new(px, py));
+        }
+        if let Some(wt) = win.theme() {
+            self.update_system_dark_mode(matches!(wt, winit::window::Theme::Dark));
+        }
+        if self.config.fullscreen {
+            map_fullscreen_enter(&self.config.macos_non_native_fullscreen, &win);
+        }
+
+        let win_id = win.id();
+        let mut ui = UiState::default();
+        ui.palette.show_all_entries = !self.config.command_palette_cleared;
+        if let Some(ref moved) = moved_tab {
+            ui.layout.tabs = vec![moved.tab.clone()];
+            ui.layout.active_tab = 0;
+        } else {
+            let old_id = ui.layout.active_pane();
+            let new_id = self.alloc_pane_id();
+            Self::remap_pane_in_layout(&mut ui.layout, old_id, new_id);
+        }
+
+        let sz = win.inner_size();
+        let scale = win.scale_factor() as f32;
+        let renderer = match Renderer::new(
+            win.clone(),
+            sz.width,
+            sz.height,
+            &self.config.font_family,
+            inherited_font,
+            scale,
+        ) {
+            Ok(r) => Some(r),
+            Err(e) => {
+                warn!("wgpu init failed: {e}");
+                None
+            }
+        };
+
+        let ws = WindowState {
+            window: win,
+            renderer,
+            ui,
+            panes: HashMap::new(),
+            window_font_size: inherited_font,
+            window_opacity_override: None,
+            decorations_override: None,
+            window_title_override: None,
+            modifiers: ModifiersState::empty(),
+            mouse_pos: (0.0, 0.0),
+            selecting: false,
+            dragging_sash: None,
+            dragging_scrollbar: None,
+            last_click_time: None,
+            last_click_pos: (0.0, 0.0),
+            click_count: 0,
+            hovered_hyperlink_id: None,
+            hovered_url: None,
+            focused: true,
+            shader_enabled: false,
+            last_touch_y: None,
+            ime_preedit: String::new(),
+            ime_cursor: None,
+            last_ime_area: None,
+            float_on_top: false,
+            quick_terminal: false,
+            saved_normal_size: None,
+            saved_normal_pos: None,
+            default_window_size,
+            sync_output_deadline: None,
+            pending_close_pane: None,
+            pending_close_tab: false,
+            pending_close_window: false,
+            pending_paste_text: None,
+            active_mouse_button: None,
+            bell_title_marker: false,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        };
+
+        self.quit_deadline = None;
+        self.windows.insert(win_id, ws);
+        self.window_order.push(win_id);
+        self.active_window = Some(win_id);
+
+        if let Some(moved) = moved_tab {
+            let mut moved_ids = Vec::new();
+            moved.tab.root.collect_panes(&mut moved_ids);
+            if let Some(ws_mut) = self.windows.get_mut(&win_id) {
+                ws_mut.panes = moved.panes;
+            }
+            for pid in moved_ids {
+                self.pane_to_win.insert(pid, win_id);
+            }
+        } else {
+            let first_pane = self.windows[&win_id].ui.layout.active_pane();
+            let is_initial = !self.initial_window_created;
+            self.spawn_initial_pane(win_id, first_pane, is_initial, inherited_cwd);
+        }
+
+        self.apply_config_to_window(win_id);
+        if (self.config.window_width > 0 || self.config.window_height > 0)
+            && let Some(ws) = self.windows.get_mut(&win_id)
+            && let Some(r) = &ws.renderer
+        {
+            let m = r.atlas.metrics();
+            let s = ws.window.scale_factor();
+            let target_w = if self.config.window_width > 0 {
+                (self.config.window_width as f64) * (m.cell_w as f64 / s)
+                    + (self.config.padding_left as f64 + self.config.padding_right as f64)
+            } else {
+                ws.default_window_size.0
+            };
+            let target_h = if self.config.window_height > 0 {
+                (self.config.window_height as f64) * (m.cell_h as f64 / s)
+                    + (self.config.padding_top as f64 + self.config.padding_bottom as f64)
+            } else {
+                ws.default_window_size.1
+            };
+            ws.default_window_size = (target_w.max(320.0), target_h.max(200.0));
+            let _ = ws.window.request_inner_size(winit::dpi::LogicalSize::new(
+                ws.default_window_size.0,
+                ws.default_window_size.1,
+            ));
+        }
+
+        self.sync_pane_grid_sizes(win_id);
+        self.request_redraw_win(win_id);
+        Some(win_id)
+    }
+
+    pub(crate) fn request_new_window(
+        &mut self,
+        source_win: Option<WindowId>,
+        moved_tab: Option<PendingMovedTab>,
+        event_loop: &ActiveEventLoop,
+    ) {
+        let _ = self.create_window_internal(event_loop, source_win, moved_tab);
+    }
+
+    pub(crate) fn move_active_tab_to_new_window(
+        &mut self,
+        win_id: WindowId,
+        event_loop: &ActiveEventLoop,
+    ) {
+        let Some(ws) = self.windows.get_mut(&win_id) else {
+            return;
+        };
+        if ws.ui.layout.tabs.len() <= 1 {
+            return;
+        }
+        let tab = ws.ui.layout.tabs.remove(ws.ui.layout.active_tab);
+        if ws.ui.layout.active_tab >= ws.ui.layout.tabs.len() {
+            ws.ui.layout.active_tab = ws.ui.layout.tabs.len() - 1;
+        }
+        let mut ids = Vec::new();
+        tab.root.collect_panes(&mut ids);
+        let mut moved_panes = HashMap::new();
+        for pid in &ids {
+            if let Some(p) = ws.panes.remove(pid) {
+                moved_panes.insert(*pid, p);
+            }
+        }
+        let font = ws.window_font_size;
+        self.sync_pane_grid_sizes(win_id);
+        self.request_redraw_win(win_id);
+        self.request_new_window(
+            Some(win_id),
+            Some(PendingMovedTab {
+                tab,
+                panes: moved_panes,
+                inherited_font_size: font,
+            }),
+            event_loop,
+        );
+    }
+
+    fn spawn_initial_pane(
+        &mut self,
+        win_id: WindowId,
+        pane_id: PaneId,
+        is_first_ever: bool,
+        cwd_override: Option<PathBuf>,
+    ) {
+        if is_first_ever
+            && let Some(ssh_name) = self.opts.ssh_profile.clone()
             && let Some(profile) = self
                 .config
                 .ssh_profiles
@@ -313,29 +717,73 @@ impl PhantomApp {
                 .find(|p| p.name == ssh_name)
                 .cloned()
         {
-            self.spawn_ssh_pane(pane_id, profile);
+            self.spawn_ssh_pane(win_id, pane_id, profile);
             return;
         }
-        self.spawn_local_pane(pane_id);
+        self.spawn_local_pane(win_id, pane_id, is_first_ever, cwd_override);
     }
 
-    fn spawn_local_pane(&mut self, pane_id: PaneId) {
-        let cols = 100;
-        let rows = 30;
-        let mut terminal = Terminal::with_scrollback(
-            cols,
-            rows,
-            self.config.hot_scrollback_lines,
-            self.config.scrollback_lines,
-        );
+    fn create_terminal_instance(&self, cols: u16, rows: u16) -> Terminal {
+        let hot = if self.config.scrollback_compression {
+            self.config.hot_scrollback_lines
+        } else {
+            self.config
+                .scrollback_lines
+                .max(self.config.hot_scrollback_lines)
+        };
+        let mut terminal = Terminal::with_scrollback(cols, rows, hot, self.config.scrollback_lines);
+        self.apply_config_to_terminal(&mut terminal);
+        terminal
+    }
+
+    fn apply_config_to_terminal(&self, terminal: &mut Terminal) {
         terminal.screen_mut().cursor.style = map_cursor_shape(self.config.cursor_style);
+        terminal.title_report_allowed = self.config.title_report;
+        terminal.enquiry_response = self.config.enquiry_response.clone();
+        terminal
+            .graphics
+            .set_max_storage_bytes(self.config.image_storage_limit as usize);
+        terminal.grapheme_width_method =
+            if self.config.grapheme_width_method.eq_ignore_ascii_case("legacy") {
+                GraphemeWidthMethod::Legacy
+            } else {
+                GraphemeWidthMethod::Unicode
+            };
+        terminal.color_scheme_dark = self.dark_mode;
+        sync_terminal_theme(terminal, &self.config);
+    }
+
+    fn spawn_local_pane(
+        &mut self,
+        win_id: WindowId,
+        pane_id: PaneId,
+        use_initial_cmd: bool,
+        cwd_override: Option<PathBuf>,
+    ) {
+        let cols = 100u16;
+        let rows = 30u16;
+        let (cell_w, cell_h) = self
+            .windows
+            .get(&win_id)
+            .and_then(|w| w.renderer.as_ref())
+            .map(|r| {
+                let m = r.atlas.metrics();
+                (m.cell_w.round().max(1.0) as u16, m.cell_h.round().max(1.0) as u16)
+            })
+            .unwrap_or((8, 16));
+        let mut terminal = self.create_terminal_instance(cols, rows);
+        terminal.pixel_size = (
+            (cols as u32) * (cell_w as u32),
+            (rows as u32) * (cell_h as u32),
+        );
+        terminal.cell_pixel_size = (cell_w, cell_h);
 
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
         let backend = {
-            let cmd_spec = if self.panes.is_empty() {
-                self.config
-                    .initial_command
+            let cmd_spec = if use_initial_cmd {
+                self.exec_command
                     .as_deref()
+                    .or(self.config.initial_command.as_deref())
                     .or(self.opts.shell_override.as_deref())
                     .or(self.config.shell.as_deref())
             } else {
@@ -347,12 +795,20 @@ impl PhantomApp {
             let parts = cmd_spec.map(parse_command_line).unwrap_or_default();
             let exe = parts.first().cloned();
             let args: Vec<String> = parts.into_iter().skip(1).collect();
-            let wd = self.resolve_working_dir();
-            let spawn_opts = SpawnOptions {
+            let wd = cwd_override.or_else(|| self.resolve_working_dir());
+            let features_str = if self.config.shell_integration_features.is_empty() {
+                None
+            } else {
+                Some(self.config.shell_integration_features.join(","))
+            };
+            let spawn_opts = FullSpawnOptions {
                 working_directory: wd.as_deref(),
                 term: self.config.term.as_deref(),
+                pixel_width: cols.saturating_mul(cell_w),
+                pixel_height: rows.saturating_mul(cell_h),
+                shell_integration_features: features_str.as_deref(),
             };
-            match LocalPty::spawn_with_options(
+            match LocalPty::spawn_with_full_options(
                 exe.as_deref(),
                 &args,
                 cols,
@@ -362,6 +818,12 @@ impl PhantomApp {
                 spawn_opts,
             ) {
                 Ok((pty, mut reader)) => {
+                    for entry in &self.config.input {
+                        let bytes = decode_input_entry(entry);
+                        if !bytes.is_empty() {
+                            let _ = pty.write_bytes(&bytes);
+                        }
+                    }
                     let pty = Arc::new(pty);
                     let exited_sent = Arc::new(AtomicBool::new(false));
                     let proxy_read = self.proxy.clone();
@@ -414,29 +876,37 @@ impl PhantomApp {
 
         #[cfg(any(target_os = "ios", target_os = "android"))]
         let backend = {
+            let _ = (use_initial_cmd, cwd_override);
             terminal.feed(
                 "\r\nPhantom Mobile — Tap Cmd/Switcher to attach to a paired phantomd host or SSH profile.\r\n".as_bytes(),
             );
             PaneBackend::Disconnected
         };
 
-        self.panes.insert(
-            pane_id,
-            PaneState {
-                terminal,
-                backend,
-                last_cols: cols,
-                last_rows: rows,
-                readonly: false,
-            },
-        );
+        self.pane_to_win.insert(pane_id, win_id);
+        if let Some(ws) = self.windows.get_mut(&win_id) {
+            ws.panes.insert(
+                pane_id,
+                PaneState {
+                    terminal,
+                    backend,
+                    last_cols: cols,
+                    last_rows: rows,
+                    readonly: false,
+                    last_bell_count: 0,
+                    last_pointer_shape: None,
+                    active_cmd_block_id: None,
+                    active_cmd_started_at: None,
+                    last_notified_cmd_id: 0,
+                },
+            );
+        }
     }
 
-    fn spawn_ssh_pane(&mut self, pane_id: PaneId, profile: SshProfile) {
+    fn spawn_ssh_pane(&mut self, win_id: WindowId, pane_id: PaneId, profile: SshProfile) {
         let cols = 100;
         let rows = 30;
-        let mut terminal = Terminal::new(cols, rows);
-        terminal.screen_mut().cursor.style = map_cursor_shape(self.config.cursor_style);
+        let mut terminal = self.create_terminal_instance(cols, rows);
         terminal.feed(
             format!(
                 "Connecting via SSH to {}@{}:{}...\r\n",
@@ -494,16 +964,24 @@ impl PhantomApp {
             }
         });
 
-        self.panes.insert(
-            pane_id,
-            PaneState {
-                terminal,
-                backend: PaneBackend::Ssh(tx_in),
-                last_cols: cols,
-                last_rows: rows,
-                readonly: false,
-            },
-        );
+        self.pane_to_win.insert(pane_id, win_id);
+        if let Some(ws) = self.windows.get_mut(&win_id) {
+            ws.panes.insert(
+                pane_id,
+                PaneState {
+                    terminal,
+                    backend: PaneBackend::Ssh(tx_in),
+                    last_cols: cols,
+                    last_rows: rows,
+                    readonly: false,
+                    last_bell_count: 0,
+                    last_pointer_shape: None,
+                    active_cmd_block_id: None,
+                    active_cmd_started_at: None,
+                    last_notified_cmd_id: 0,
+                },
+            );
+        }
     }
 
     fn connect_sync_daemon(&self) {
@@ -543,17 +1021,20 @@ impl PhantomApp {
         });
     }
 
-    fn attach_remote_session(&mut self, pane_id: PaneId, session_id: u64) {
+    fn attach_remote_session(&mut self, win_id: WindowId, pane_id: PaneId, session_id: u64) {
         let Some(conn) = &self.sync_conn else {
             return;
         };
         let (cols, rows) = self
-            .panes
-            .get(&pane_id)
+            .windows
+            .get(&win_id)
+            .and_then(|w| w.panes.get(&pane_id))
             .map(|p| (p.last_cols, p.last_rows))
             .unwrap_or((100, 30));
         self.remote_to_pane.insert(session_id, pane_id);
-        if let Some(p) = self.panes.get_mut(&pane_id) {
+        if let Some(ws) = self.windows.get_mut(&win_id)
+            && let Some(p) = ws.panes.get_mut(&pane_id)
+        {
             p.backend = PaneBackend::Remote { session_id };
         }
         let _ = conn.send(SyncMessage::AttachSession {
@@ -563,27 +1044,47 @@ impl PhantomApp {
         });
     }
 
-    fn write_to_active_pane(&mut self, bytes: &[u8]) {
+    pub(crate) fn active_pane_in(&self, win_id: WindowId) -> Option<&PaneState> {
+        let ws = self.windows.get(&win_id)?;
+        ws.panes.get(&ws.ui.layout.active_pane())
+    }
+
+    pub(crate) fn active_pane_mut_in(&mut self, win_id: WindowId) -> Option<&mut PaneState> {
+        let ws = self.windows.get_mut(&win_id)?;
+        let pid = ws.ui.layout.active_pane();
+        ws.panes.get_mut(&pid)
+    }
+
+    fn active_cwd_in(&self, win_id: WindowId) -> Option<PathBuf> {
+        let cwd = self.active_pane_in(win_id)?.terminal.cwd.as_deref()?;
+        parse_osc7_cwd(cwd)
+    }
+
+    pub(crate) fn write_to_active_pane(&mut self, win_id: WindowId, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
-        let pane_id = self.ui.layout.active_pane();
-        let Some(pane) = self.panes.get_mut(&pane_id) else {
-            return;
-        };
-        if pane.readonly {
-            return;
-        }
-        if self.config.selection_clear_on_typing {
-            pane.terminal.selection = None;
-        }
-        if self.config.scroll_to_bottom_on_keystroke {
-            pane.terminal.viewport_scroll = 0;
-            if let Some(sp) = self.ui.scroll_springs.get_mut(&pane_id) {
-                sp.snap(0.0);
+        let clear_sel = self.config.selection_clear_on_typing;
+        let scroll_bottom = self.config.scroll_to_bottom_on_keystroke;
+        let sync_conn = self.sync_conn.as_ref();
+        if let Some(ws) = self.windows.get_mut(&win_id) {
+            let pid = ws.ui.layout.active_pane();
+            if let Some(pane) = ws.panes.get_mut(&pid) {
+                if pane.readonly {
+                    return;
+                }
+                if clear_sel {
+                    pane.terminal.selection = None;
+                }
+                if scroll_bottom {
+                    pane.terminal.viewport_scroll = 0;
+                    if let Some(sp) = ws.ui.scroll_springs.get_mut(&pid) {
+                        sp.snap(0.0);
+                    }
+                }
+                Self::send_backend_bytes(&pane.backend, sync_conn, bytes);
             }
         }
-        Self::send_backend_bytes(&pane.backend, self.sync_conn.as_ref(), bytes);
     }
 
     fn send_backend_bytes(backend: &PaneBackend, sync_conn: Option<&SyncClientConn>, bytes: &[u8]) {
@@ -607,78 +1108,144 @@ impl PhantomApp {
         }
     }
 
-    fn sync_pane_grid_sizes(&mut self) {
-        let Some(renderer) = &self.renderer else {
+    fn current_padding(&self) -> (f32, f32, f32, f32) {
+        (
+            self.config.padding_left,
+            self.config.padding_right,
+            self.config.padding_top,
+            self.config.padding_bottom,
+        )
+    }
+
+    pub(crate) fn sync_pane_grid_sizes(&mut self, win_id: WindowId) {
+        let padding = self.current_padding();
+        let padding_balance = self.config.window_padding_balance;
+        let sync_conn = self.sync_conn.as_ref();
+        let Some(ws) = self.windows.get_mut(&win_id) else {
+            return;
+        };
+        let Some(renderer) = &ws.renderer else {
             return;
         };
         let (vp_w, vp_h) = renderer.viewport_size();
         let metrics = renderer.atlas.metrics();
-        let scale = self
-            .window
-            .as_ref()
-            .map(|w| w.scale_factor() as f32)
-            .unwrap_or(1.0);
-        let draw_list = self.ui.build_draw_list(
+        let scale = ws.window.scale_factor() as f32;
+        let cell_size = Some((metrics.cell_w, metrics.cell_h));
+        ws.ui.cell_size = cell_size;
+        ws.ui.asymmetric_padding = Some(padding);
+        ws.ui.padding_balance = padding_balance;
+        let draw_list = ws.ui.build_draw_list_ex(
             vp_w as f32,
             vp_h as f32,
             scale,
             &self.config.theme,
-            self.config.padding_x,
-            self.config.padding_y,
+            padding,
+            cell_size,
+            padding_balance,
         );
+        let cw_px = metrics.cell_w.round().max(1.0) as u16;
+        let ch_px = metrics.cell_h.round().max(1.0) as u16;
+        let mut active_resized: Option<(u16, u16)> = None;
+        let active_pid = ws.ui.layout.active_pane();
 
         for vp in draw_list.pane_viewports {
             let cols = ((vp.w / metrics.cell_w).floor() as u16).max(4);
             let rows = ((vp.h / metrics.cell_h).floor() as u16).max(2);
-            if let Some(pane) = self.panes.get_mut(&vp.pane_id)
-                && (pane.last_cols != cols || pane.last_rows != rows)
-            {
-                pane.last_cols = cols;
-                pane.last_rows = rows;
-                pane.terminal.resize(cols, rows);
-                match &pane.backend {
-                    #[cfg(not(any(target_os = "ios", target_os = "android")))]
-                    PaneBackend::Local(pty) => {
-                        let _ = pty.resize(cols, rows);
+            let pix_w = cols.saturating_mul(cw_px);
+            let pix_h = rows.saturating_mul(ch_px);
+            if let Some(pane) = ws.panes.get_mut(&vp.pane_id) {
+                pane.terminal.pixel_size = (pix_w as u32, pix_h as u32);
+                pane.terminal.cell_pixel_size = (cw_px, ch_px);
+                if pane.last_cols != cols || pane.last_rows != rows {
+                    pane.last_cols = cols;
+                    pane.last_rows = rows;
+                    pane.terminal.resize(cols, rows);
+                    if vp.pane_id == active_pid {
+                        active_resized = Some((cols, rows));
                     }
-                    PaneBackend::Remote { session_id } => {
-                        if let Some(conn) = &self.sync_conn {
-                            let _ = conn.send(SyncMessage::Resize {
-                                session_id: *session_id,
-                                cols,
-                                rows,
-                            });
+                    match &pane.backend {
+                        #[cfg(not(any(target_os = "ios", target_os = "android")))]
+                        PaneBackend::Local(pty) => {
+                            let _ = pty.resize_with_pixels(cols, rows, pix_w, pix_h);
                         }
+                        PaneBackend::Remote { session_id } => {
+                            if let Some(conn) = sync_conn {
+                                let _ = conn.send(SyncMessage::Resize {
+                                    session_id: *session_id,
+                                    cols,
+                                    rows,
+                                });
+                            }
+                        }
+                        PaneBackend::Ssh(tx) => {
+                            let _ = tx.send(SshWriteCmd::Resize { cols, rows });
+                        }
+                        PaneBackend::Disconnected => {}
                     }
-                    PaneBackend::Ssh(tx) => {
-                        let _ = tx.send(SshWriteCmd::Resize { cols, rows });
-                    }
-                    PaneBackend::Disconnected => {}
                 }
             }
         }
+        if let Some((cols, rows)) = active_resized {
+            ws.ui.notify_resize(cols, rows);
+        }
     }
 
-    fn execute_action(&mut self, action: PaletteAction, event_loop: &ActiveEventLoop) {
+    pub(crate) fn new_tab_in(&mut self, win_id: WindowId) {
+        let cwd = if self.config.tab_inherit_working_directory {
+            self.active_cwd_in(win_id)
+        } else {
+            None
+        };
+        let at_current = self.config.window_new_tab_position.trim().eq_ignore_ascii_case("current");
+        let new_id = self.alloc_pane_id();
+        if let Some(ws) = self.windows.get_mut(&win_id) {
+            let raw_id = ws.ui.layout.new_tab_at_position("Shell", at_current);
+            Self::remap_pane_in_layout(&mut ws.ui.layout, raw_id, new_id);
+        } else {
+            return;
+        }
+        self.spawn_local_pane(win_id, new_id, false, cwd);
+        self.sync_pane_grid_sizes(win_id);
+        self.request_redraw_win(win_id);
+    }
+
+    pub(crate) fn split_active_in(
+        &mut self,
+        win_id: WindowId,
+        axis: SplitAxis,
+        insert_first: bool,
+    ) {
+        let cwd = if self.config.split_inherit_working_directory {
+            self.active_cwd_in(win_id)
+        } else {
+            None
+        };
+        let new_id = self.alloc_pane_id();
+        if let Some(ws) = self.windows.get_mut(&win_id) {
+            let raw_id = ws.ui.layout.split_active_dir(axis, insert_first);
+            Self::remap_pane_in_layout(&mut ws.ui.layout, raw_id, new_id);
+        } else {
+            return;
+        }
+        self.spawn_local_pane(win_id, new_id, false, cwd);
+        self.sync_pane_grid_sizes(win_id);
+        self.request_redraw_win(win_id);
+    }
+
+    pub(crate) fn execute_palette_action_in(
+        &mut self,
+        win_id: WindowId,
+        action: PaletteAction,
+        event_loop: &ActiveEventLoop,
+    ) {
         match action {
-            PaletteAction::NewTab => {
-                let new_id = self.ui.layout.new_tab("Shell");
-                self.spawn_local_pane(new_id);
-                self.sync_pane_grid_sizes();
-            }
-            PaletteAction::ClosePane => {
-                let target = self.ui.layout.active_pane();
-                self.close_pane(target, true, event_loop);
-            }
+            PaletteAction::NewTab => self.new_tab_in(win_id),
+            PaletteAction::ClosePane => self.request_close_active_pane(win_id, event_loop),
             PaletteAction::SplitHorizontal => {
-                let new_id = self.ui.layout.split_active(SplitAxis::Horizontal);
-                self.spawn_local_pane(new_id);
-                self.sync_pane_grid_sizes();
+                self.split_active_in(win_id, SplitAxis::Horizontal, false)
             }
             PaletteAction::SplitVertical => {
-                let new_id = self.ui.layout.split_active(SplitAxis::Vertical);
-                self.spawn_local_pane(new_id);
-                self.sync_pane_grid_sizes();
+                self.split_active_in(win_id, SplitAxis::Vertical, false)
             }
             PaletteAction::NextTheme => {
                 let themes = builtin_themes();
@@ -688,6 +1255,8 @@ impl PhantomApp {
                     .unwrap_or(0);
                 let next = themes[(pos + 1) % themes.len()].clone();
                 self.config.theme = next.clone();
+                self.theme_spec = Some(next.name.clone());
+                self.apply_config_to_all_windows();
                 if let Some(conn) = &self.sync_conn {
                     let entry =
                         self.state_store
@@ -698,36 +1267,42 @@ impl PhantomApp {
                 }
             }
             PaletteAction::ReloadConfig => {
-                self.config = Config::load_or_default(self.opts.config_path.as_deref());
-                self.default_font_size = self.config.font_size;
-                self.apply_config_to_ui_and_renderer();
+                self.reload_config_from_disk();
+                self.maybe_toast_app_notification(
+                    win_id,
+                    "config-reload",
+                    "Reloaded configuration",
+                );
             }
             PaletteAction::SearchScrollback => {
-                self.ui.search_bar.open_bar();
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    ws.ui.search_bar.open_bar();
+                }
             }
             PaletteAction::ClearScreen => {
-                let pane_id = self.ui.layout.active_pane();
-                if let Some(pane) = self.panes.get_mut(&pane_id) {
+                if let Some(pane) = self.active_pane_mut_in(win_id) {
                     pane.terminal.feed(b"\x1b[3J\x1b[2J\x1b[H");
                     pane.terminal.viewport_scroll = 0;
                 }
             }
             PaletteAction::SessionSwitcher => {
                 let mut entries = Vec::new();
-                for tab in &self.ui.layout.tabs {
-                    let mut pane_ids = Vec::new();
-                    tab.root.collect_panes(&mut pane_ids);
-                    for pid in pane_ids {
-                        let title = self
-                            .panes
-                            .get(&pid)
-                            .map(|p| p.terminal.title.clone())
-                            .unwrap_or_else(|| "Shell".into());
-                        entries.push(SwitcherEntry {
-                            label: format!("Local Pane #{} ({})", pid.0, title),
-                            subtitle: tab.title.clone(),
-                            target: SwitcherTarget::LocalPane(pid),
-                        });
+                if let Some(ws) = self.windows.get(&win_id) {
+                    for tab in &ws.ui.layout.tabs {
+                        let mut pane_ids = Vec::new();
+                        tab.root.collect_panes(&mut pane_ids);
+                        for pid in pane_ids {
+                            let title = ws
+                                .panes
+                                .get(&pid)
+                                .map(|p| p.terminal.title.clone())
+                                .unwrap_or_else(|| "Shell".into());
+                            entries.push(SwitcherEntry {
+                                label: format!("Local Pane #{} ({})", pid.0, title),
+                                subtitle: tab.title.clone(),
+                                target: SwitcherTarget::LocalPane(pid),
+                            });
+                        }
                     }
                 }
                 for sess in &self.remote_sessions {
@@ -750,45 +1325,41 @@ impl PhantomApp {
                 if let Some(conn) = &self.sync_conn {
                     let _ = conn.send(SyncMessage::ListSessionsReq);
                 }
-                self.ui.switcher.open_with(entries);
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    ws.ui.switcher.open_with(entries);
+                }
             }
             PaletteAction::ToggleCustomShader => {
-                self.shader_enabled = !self.shader_enabled;
-                if let Some(r) = &mut self.renderer {
-                    if let Some(path) = &self.config.custom_shader_path {
-                        if self.shader_enabled {
-                            if let Ok(src) = std::fs::read_to_string(path) {
-                                r.set_custom_shader(Some(&src));
+                let shaders = self.collect_custom_shader_sources();
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    ws.shader_enabled = !ws.shader_enabled;
+                    if let Some(r) = &mut ws.renderer {
+                        if ws.shader_enabled {
+                            if !shaders.is_empty() {
+                                r.set_custom_shaders(&shaders);
                             } else {
                                 r.enable_default_post_shader(true);
                             }
                         } else {
-                            r.set_custom_shader(None);
+                            r.set_custom_shaders(&[]);
                         }
-                    } else {
-                        r.enable_default_post_shader(self.shader_enabled);
                     }
                 }
             }
             PaletteAction::ToggleMobileBar => {
-                self.ui.mobile_bar.visible = !self.ui.mobile_bar.visible;
-                self.sync_pane_grid_sizes();
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    ws.ui.mobile_bar.visible = !ws.ui.mobile_bar.visible;
+                }
+                self.sync_pane_grid_sizes(win_id);
             }
-            PaletteAction::ZoomIn => {
-                self.config.font_size = (self.config.font_size + 1.0).min(48.0);
-                self.apply_font_reconfigure();
-            }
-            PaletteAction::ZoomOut => {
-                self.config.font_size = (self.config.font_size - 1.0).max(7.0);
-                self.apply_font_reconfigure();
-            }
+            PaletteAction::ZoomIn => self.adjust_window_font_size(win_id, 1.0, false),
+            PaletteAction::ZoomOut => self.adjust_window_font_size(win_id, -1.0, false),
             PaletteAction::ResetZoom => {
-                self.config.font_size = self.default_font_size;
-                self.apply_font_reconfigure();
+                let def = self.default_font_size;
+                self.adjust_window_font_size(win_id, def, true);
             }
             PaletteAction::JumpPrevPrompt => {
-                let pane_id = self.ui.layout.active_pane();
-                if let Some(pane) = self.panes.get_mut(&pane_id) {
+                if let Some(pane) = self.active_pane_mut_in(win_id) {
                     let cur_abs = pane
                         .terminal
                         .screen()
@@ -801,8 +1372,7 @@ impl PhantomApp {
                 }
             }
             PaletteAction::JumpNextPrompt => {
-                let pane_id = self.ui.layout.active_pane();
-                if let Some(pane) = self.panes.get_mut(&pane_id) {
+                if let Some(pane) = self.active_pane_mut_in(win_id) {
                     let cur_abs = pane
                         .terminal
                         .screen()
@@ -817,137 +1387,413 @@ impl PhantomApp {
                 }
             }
         }
-        self.request_redraw();
+        self.request_redraw_win(win_id);
     }
 
-    fn apply_font_reconfigure(&mut self) {
-        let scale = self
-            .window
-            .as_ref()
-            .map(|w| w.scale_factor() as f32)
-            .unwrap_or(1.0);
-        if let Some(r) = &mut self.renderer {
-            r.atlas
-                .reconfigure(&self.config.font_family, self.config.font_size, scale);
-        }
-        self.sync_pane_grid_sizes();
-    }
-
-    fn request_redraw(&self) {
-        if let Some(w) = &self.window {
-            w.request_redraw();
-        }
-    }
-
-    fn active_ime_anchor(
-        &self,
-        pane_viewports: Option<&[phantom_ui::layout::PaneViewport]>,
-    ) -> Option<(f32, f32, f32, f32)> {
-        let r = self.renderer.as_ref()?;
-        let (vw, vh) = r.viewport_size();
-        let vw = vw as f32;
-        let vh = vh as f32;
-        let scale = self
-            .window
-            .as_ref()
-            .map(|w| w.scale_factor() as f32)
-            .unwrap_or(1.0);
-        let tab_h = if self.ui.layout.tabs.len() > 1 || self.ui.mobile_bar.visible {
-            32.0 * scale
-        } else {
-            0.0
-        };
-        let content_y = self.ui.safe_insets.top + tab_h + self.config.padding_y * scale;
-
-        if self.ui.palette.open || self.ui.switcher.open {
-            let pw = (540.0 * scale).min(vw * 0.9);
-            let px = (vw - pw) * 0.5;
-            let py = content_y + 28.0 * scale;
-            return Some((
-                px + 14.0 * scale,
-                py + 10.0 * scale,
-                180.0 * scale,
-                22.0 * scale,
-            ));
-        }
-        if self.ui.search_bar.open {
-            let bw = (360.0 * scale).min(vw * 0.85);
-            let bx = vw - self.ui.safe_insets.right - bw - 14.0 * scale;
-            let by = content_y + 8.0 * scale;
-            return Some((
-                bx + 12.0 * scale,
-                by + 10.0 * scale,
-                180.0 * scale,
-                22.0 * scale,
-            ));
-        }
-
-        let metrics = r.atlas.metrics();
-        let compute_owned;
-        let vps = match pane_viewports {
-            Some(existing) => existing,
-            None => {
-                let mobile_h = self.ui.mobile_bar.height_px(scale);
-                let content_x = self.ui.safe_insets.left + self.config.padding_x * scale;
-                let content_w = (vw
-                    - self.ui.safe_insets.left
-                    - self.ui.safe_insets.right
-                    - 2.0 * self.config.padding_x * scale)
-                    .max(1.0);
-                let content_h = (vh
-                    - self.ui.safe_insets.top
-                    - self.ui.safe_insets.bottom
-                    - tab_h
-                    - mobile_h
-                    - 2.0 * self.config.padding_y * scale)
-                    .max(1.0);
-                compute_owned = self
-                    .ui
-                    .layout
-                    .compute_active_layout(content_x, content_y, content_w, content_h, 2.0 * scale)
-                    .0;
-                &compute_owned
-            }
-        };
-        let vp = vps.iter().find(|v| v.focused)?;
-        let pane = self.panes.get(&vp.pane_id)?;
-        let cur = pane.terminal.screen().cursor;
-        let x = vp.x + (cur.col as f32) * metrics.cell_w;
-        let y = vp.y + (cur.row as f32) * metrics.cell_h - self.ui.scroll_offset_for(vp.pane_id);
-        Some((x, y, metrics.cell_w, metrics.cell_h))
-    }
-
-    fn sync_ime_cursor_area(
+    pub(crate) fn adjust_window_font_size(
         &mut self,
-        pane_viewports: Option<&[phantom_ui::layout::PaneViewport]>,
+        win_id: WindowId,
+        val: f32,
+        absolute: bool,
     ) {
-        let Some((x, y, w, h)) = self.active_ime_anchor(pane_viewports) else {
+        let Some(ws) = self.windows.get_mut(&win_id) else {
             return;
         };
-        let Some(win) = &self.window else {
-            return;
-        };
-        let area = (
-            x.round().max(0.0) as i32,
-            y.round().max(0.0) as i32,
-            w.round().max(1.0) as u32,
-            h.round().max(1.0) as u32,
-        );
-        if self.last_ime_area != Some(area) {
-            self.last_ime_area = Some(area);
-            win.set_ime_cursor_area(
-                winit::dpi::PhysicalPosition::new(area.0, area.1),
-                winit::dpi::PhysicalSize::new(area.2, area.3),
-            );
+        let prev = ws.window_font_size;
+        let next = if absolute { val } else { prev + val }.clamp(7.0, 72.0);
+        if (next - prev).abs() > f32::EPSILON {
+            ws.window_font_size = next;
+            push_undo(ws, UndoEntry::FontSize { prev });
+            self.apply_font_reconfigure(win_id);
         }
     }
 
-    fn update_ime_cursor_area(&mut self) {
-        self.sync_ime_cursor_area(None);
+    fn apply_font_reconfigure(&mut self, win_id: WindowId) {
+        let font_family = self.config.font_family.clone();
+        let cfg = self.config.clone();
+        if let Some(ws) = self.windows.get_mut(&win_id) {
+            let scale = ws.window.scale_factor() as f32;
+            let focused = ws.focused;
+            let font_size = ws.window_font_size;
+            let step_resize = cfg.window_step_resize;
+            if let Some(r) = &mut ws.renderer {
+                r.atlas.reconfigure(&font_family, font_size, scale);
+                let cell_h = r.atlas.metrics().cell_h;
+                let opts = build_render_style_options(&cfg, scale, cell_h, focused);
+                r.set_style_options(opts);
+                let m = r.atlas.metrics();
+                if step_resize {
+                    let s = scale.max(0.5) as f64;
+                    ws.window.set_resize_increments(Some(winit::dpi::LogicalSize::new(
+                        (m.cell_w as f64 / s).max(1.0),
+                        (m.cell_h as f64 / s).max(1.0),
+                    )));
+                } else {
+                    ws.window.set_resize_increments(None::<winit::dpi::LogicalSize<f64>>);
+                }
+            }
+        }
+        self.sync_pane_grid_sizes(win_id);
     }
 
-    fn close_pane(&mut self, target: PaneId, kill_process: bool, event_loop: &ActiveEventLoop) {
-        let Some(pane) = self.panes.remove(&target) else {
+    pub(crate) fn request_redraw_win(&self, win_id: WindowId) {
+        if let Some(ws) = self.windows.get(&win_id) {
+            ws.window.request_redraw();
+        }
+    }
+
+    fn collect_custom_shader_sources(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.config.custom_shader_paths.is_empty() {
+            for p in &self.config.custom_shader_paths {
+                let resolved = phantom_config::themes::resolve_path(p, None);
+                if let Ok(src) = std::fs::read_to_string(&resolved) {
+                    out.push(src);
+                } else {
+                    warn!("custom shader unreadable: {}", resolved.display());
+                }
+            }
+        } else if let Some(p) = &self.config.custom_shader_path {
+            let resolved = phantom_config::themes::resolve_path(p, None);
+            if let Ok(src) = std::fs::read_to_string(&resolved) {
+                out.push(src);
+            }
+        }
+        out
+    }
+
+    fn update_system_dark_mode(&mut self, is_dark: bool) {
+        if self.dark_mode == is_dark {
+            return;
+        }
+        self.dark_mode = is_dark;
+        if let Some(spec) = &self.theme_spec
+            && spec.contains("dark:")
+            && let Some(t) = resolve_theme(spec, None, is_dark)
+        {
+            self.config.theme = t;
+        }
+        for ws in self.windows.values_mut() {
+            for pane in ws.panes.values_mut() {
+                pane.terminal.color_scheme_dark = is_dark;
+                sync_terminal_theme(&mut pane.terminal, &self.config);
+            }
+            ws.window.request_redraw();
+        }
+    }
+
+    fn reload_config_from_disk(&mut self) {
+        let mut new_cfg = Config::load_or_default(self.opts.config_path.as_deref());
+        if !self.ghostty_cli_args.is_empty() {
+            let _ = apply_ghostty_cli_args(&self.ghostty_cli_args, &mut new_cfg);
+        }
+        self.apply_reloaded_config(new_cfg);
+    }
+
+    fn apply_reloaded_config(&mut self, mut new_cfg: Config) {
+        self.theme_spec = self.opts.theme_override.clone().or_else(|| {
+            new_cfg
+                .ghostty_options
+                .get("theme")
+                .and_then(|v| v.last().cloned())
+        });
+        if let Some(spec) = &self.theme_spec
+            && let Some(t) = resolve_theme(spec, None, self.dark_mode)
+        {
+            new_cfg.theme = t;
+        }
+        let font_changed = (new_cfg.font_size - self.default_font_size).abs() > f32::EPSILON;
+        self.default_font_size = new_cfg.font_size;
+        self.mouse_reporting_enabled = new_cfg.mouse_reporting;
+        self.config = new_cfg;
+        self.keybind_state.rebuild_from_config(&self.config);
+        if font_changed {
+            for ws in self.windows.values_mut() {
+                ws.window_font_size = self.config.font_size;
+            }
+        }
+        self.apply_config_to_all_windows();
+    }
+
+    fn apply_config_to_all_windows(&mut self) {
+        let ids: Vec<WindowId> = self.window_order.clone();
+        for wid in ids {
+            self.apply_config_to_window(wid);
+        }
+    }
+
+    fn apply_config_to_window(&mut self, win_id: WindowId) {
+        let shaders = self.collect_custom_shader_sources();
+        let padding = self.current_padding();
+        let cfg = self.config.clone();
+        let dark_mode = self.dark_mode;
+        let palette_entries: Vec<CustomPaletteEntry> = cfg
+            .command_palette_entries
+            .iter()
+            .map(|e| CustomPaletteEntry {
+                title: e.title.clone(),
+                description: e.description.clone(),
+                action: e.action.clone(),
+            })
+            .collect();
+
+        if let Some(ws) = self.windows.get_mut(&win_id) {
+            ws.ui.show_tab_bar = cfg.window_show_tab_bar.clone();
+            ws.ui.split_divider_color = cfg.split_divider_color;
+            ws.ui.unfocused_split_opacity = cfg.unfocused_split_opacity;
+            ws.ui.unfocused_split_fill = cfg.unfocused_split_fill;
+            ws.ui.layout.split_preserve_zoom = cfg
+                .split_preserve_zoom
+                .iter()
+                .any(|s| s.eq_ignore_ascii_case("navigation"));
+            ws.ui.set_scrollbar_mode(&cfg.scrollbar);
+            ws.ui.resize_overlay_mode = ResizeOverlayMode::parse(&cfg.resize_overlay);
+            ws.ui.resize_overlay_position =
+                ResizeOverlayPosition::parse(&cfg.resize_overlay_position);
+            ws.ui.resize_overlay_duration_secs = (cfg.resize_overlay_duration_ms as f32) / 1000.0;
+            ws.ui.progress_style = cfg.progress_style;
+            ws.ui.link_previews = !matches!(
+                cfg.link_previews.trim().to_ascii_lowercase().as_str(),
+                "false" | "never"
+            );
+            ws.ui.padding_balance = cfg.window_padding_balance;
+            ws.ui.asymmetric_padding = Some(padding);
+            ws.ui.palette.set_custom_entries(palette_entries);
+            ws.ui.palette.show_all_entries = !cfg.command_palette_cleared;
+
+            let cursor_style = map_cursor_shape(cfg.cursor_style);
+            let gw_method = if cfg.grapheme_width_method.eq_ignore_ascii_case("legacy") {
+                GraphemeWidthMethod::Legacy
+            } else {
+                GraphemeWidthMethod::Unicode
+            };
+            for pane in ws.panes.values_mut() {
+                pane.terminal.screen_mut().cursor.style = cursor_style;
+                pane.terminal.title_report_allowed = cfg.title_report;
+                pane.terminal.enquiry_response = cfg.enquiry_response.clone();
+                pane.terminal
+                    .graphics
+                    .set_max_storage_bytes(cfg.image_storage_limit as usize);
+                pane.terminal.grapheme_width_method = gw_method;
+                pane.terminal.color_scheme_dark = dark_mode;
+                sync_terminal_theme(&mut pane.terminal, &cfg);
+            }
+
+            let transparent = cfg.opacity < 1.0 || cfg.background_blur;
+            ws.window.set_transparent(transparent);
+            ws.window.set_blur(cfg.background_blur);
+            ws.window.set_theme(map_winit_theme(&cfg.window_theme));
+
+            #[cfg(target_os = "macos")]
+            {
+                ws.window.set_has_shadow(cfg.macos_window_shadow);
+                ws.window
+                    .set_option_as_alt(parse_option_as_alt(&cfg.macos_option_as_alt));
+            }
+            if let Some(title) = ws.window_title_override.as_deref().or(cfg.window_title.as_deref())
+            {
+                ws.window.set_title(title);
+            }
+
+            if let Some(r) = &mut ws.renderer {
+                r.set_faint_opacity(cfg.faint_opacity);
+                r.set_vsync(cfg.window_vsync);
+                let _ = r.atlas.set_cell_adjust(
+                    cfg.adjust_cell_width.px,
+                    cfg.adjust_cell_width.percent,
+                    cfg.adjust_cell_height.px,
+                    cfg.adjust_cell_height.percent,
+                    cfg.adjust_font_baseline.px,
+                    cfg.adjust_font_baseline.percent,
+                );
+                let resolved_bg = cfg
+                    .background_image
+                    .as_deref()
+                    .map(|p| phantom_config::themes::resolve_path(p, None))
+                    .and_then(|p| p.to_str().map(str::to_owned));
+                r.set_background_image(
+                    resolved_bg.as_deref(),
+                    cfg.background_image_opacity,
+                    BackgroundImagePosition::from_ghostty_str(&cfg.background_image_position),
+                    BackgroundImageFit::from_ghostty_str(&cfg.background_image_fit),
+                    cfg.background_image_repeat,
+                );
+                if !shaders.is_empty() {
+                    r.set_custom_shaders(&shaders);
+                    ws.shader_enabled = true;
+                } else if !ws.shader_enabled {
+                    r.set_custom_shaders(&[]);
+                }
+            }
+        }
+
+        self.apply_font_reconfigure(win_id);
+        self.sync_menu_checks(win_id);
+        self.request_redraw_win(win_id);
+    }
+
+    pub(crate) fn maybe_toast_app_notification(&mut self, win_id: WindowId, kind: &str, msg: &str) {
+        if self.config.app_notifications.iter().any(|n| n == kind)
+            && let Some(ws) = self.windows.get_mut(&win_id)
+        {
+            ws.ui.show_toast(msg, 1.8);
+            ws.window.request_redraw();
+        }
+    }
+
+    fn should_confirm_close(&self, has_live_process: bool) -> bool {
+        match self.config.confirm_close_surface.trim().to_ascii_lowercase().as_str() {
+            "always" => true,
+            "false" | "never" => false,
+            _ => has_live_process,
+        }
+    }
+
+    pub(crate) fn request_close_active_pane(
+        &mut self,
+        win_id: WindowId,
+        event_loop: &ActiveEventLoop,
+    ) {
+        let (target, is_live) = match self.windows.get(&win_id) {
+            Some(ws) => {
+                let pid = ws.ui.layout.active_pane();
+                let live = ws.panes.get(&pid).is_some_and(|p| p.backend.is_live());
+                (pid, live)
+            }
+            None => return,
+        };
+        if self.should_confirm_close(is_live) {
+            if let Some(ws) = self.windows.get_mut(&win_id) {
+                ws.pending_close_pane = Some(target);
+                ws.pending_close_tab = false;
+                ws.pending_close_window = false;
+                ws.ui.show_confirm_dialog(ConfirmDialog::close_surface());
+                ws.window.request_redraw();
+            }
+            return;
+        }
+        self.close_pane(win_id, target, true, event_loop);
+    }
+
+    pub(crate) fn request_close_active_tab(
+        &mut self,
+        win_id: WindowId,
+        event_loop: &ActiveEventLoop,
+    ) {
+        let is_live = self.windows.get(&win_id).is_some_and(|ws| {
+            let mut ids = Vec::new();
+            ws.ui.layout.active_tab().root.collect_panes(&mut ids);
+            ids.iter()
+                .any(|pid| ws.panes.get(pid).is_some_and(|p| p.backend.is_live()))
+        });
+        if self.should_confirm_close(is_live) {
+            if let Some(ws) = self.windows.get_mut(&win_id) {
+                ws.pending_close_pane = None;
+                ws.pending_close_tab = true;
+                ws.pending_close_window = false;
+                ws.ui.show_confirm_dialog(ConfirmDialog::close_surface());
+                ws.window.request_redraw();
+            }
+            return;
+        }
+        self.close_active_tab_now(win_id, event_loop);
+    }
+
+    pub(crate) fn request_close_window(&mut self, win_id: WindowId, event_loop: &ActiveEventLoop) {
+        let is_live = self
+            .windows
+            .get(&win_id)
+            .is_some_and(|ws| ws.panes.values().any(|p| p.backend.is_live()));
+        if self.should_confirm_close(is_live) {
+            if let Some(ws) = self.windows.get_mut(&win_id) {
+                ws.pending_close_pane = None;
+                ws.pending_close_tab = false;
+                ws.pending_close_window = true;
+                ws.ui.show_confirm_dialog(ConfirmDialog::close_surface());
+                ws.window.request_redraw();
+            }
+            return;
+        }
+        self.close_window_now(win_id, event_loop);
+    }
+
+    fn close_active_tab_now(&mut self, win_id: WindowId, event_loop: &ActiveEventLoop) {
+        let removed = self
+            .windows
+            .get_mut(&win_id)
+            .and_then(|ws| ws.ui.layout.close_active_tab());
+        if let Some(pids) = removed {
+            self.dispose_panes(win_id, &pids);
+            self.sync_pane_grid_sizes(win_id);
+            self.request_redraw_win(win_id);
+        } else {
+            self.close_window_now(win_id, event_loop);
+        }
+    }
+
+    pub(crate) fn close_other_tabs_in(&mut self, win_id: WindowId) {
+        let mut to_dispose = Vec::new();
+        if let Some(ws) = self.windows.get_mut(&win_id) {
+            if ws.ui.layout.tabs.len() <= 1 {
+                return;
+            }
+            let keep = ws.ui.layout.tabs.remove(ws.ui.layout.active_tab);
+            for tab in ws.ui.layout.tabs.drain(..) {
+                tab.root.collect_panes(&mut to_dispose);
+            }
+            ws.ui.layout.tabs.push(keep);
+            ws.ui.layout.active_tab = 0;
+        }
+        self.dispose_panes(win_id, &to_dispose);
+        self.sync_pane_grid_sizes(win_id);
+        self.request_redraw_win(win_id);
+    }
+
+    pub(crate) fn close_tabs_right_in(&mut self, win_id: WindowId) {
+        let mut to_dispose = Vec::new();
+        if let Some(ws) = self.windows.get_mut(&win_id) {
+            let split_at = ws.ui.layout.active_tab + 1;
+            if split_at >= ws.ui.layout.tabs.len() {
+                return;
+            }
+            for tab in ws.ui.layout.tabs.drain(split_at..) {
+                tab.root.collect_panes(&mut to_dispose);
+            }
+        }
+        self.dispose_panes(win_id, &to_dispose);
+        self.sync_pane_grid_sizes(win_id);
+        self.request_redraw_win(win_id);
+    }
+
+    fn dispose_panes(&mut self, win_id: WindowId, pids: &[PaneId]) {
+        for &pid in pids {
+            self.pane_to_win.remove(&pid);
+            self.remote_to_pane.retain(|_, &mut p| p != pid);
+            if let Some(ws) = self.windows.get_mut(&win_id)
+                && let Some(pane) = ws.panes.remove(&pid)
+            {
+                #[cfg(not(any(target_os = "ios", target_os = "android")))]
+                if let PaneBackend::Local(pty) = pane.backend {
+                    let _ = pty.kill();
+                }
+                #[cfg(any(target_os = "ios", target_os = "android"))]
+                let _ = pane;
+            }
+        }
+    }
+
+    fn close_pane(
+        &mut self,
+        win_id: WindowId,
+        target: PaneId,
+        kill_process: bool,
+        event_loop: &ActiveEventLoop,
+    ) {
+        let removed_pane = self
+            .windows
+            .get_mut(&win_id)
+            .and_then(|ws| ws.panes.remove(&target));
+        let Some(pane) = removed_pane else {
             return;
         };
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -956,63 +1802,116 @@ impl PhantomApp {
         }
         #[cfg(any(target_os = "ios", target_os = "android"))]
         let _ = (kill_process, pane);
+        self.pane_to_win.remove(&target);
         self.remote_to_pane.retain(|_, &mut pid| pid != target);
 
-        if self.ui.layout.close_pane(target) {
-            self.sync_pane_grid_sizes();
-            let active = self.ui.layout.active_pane();
-            if let (Some(win), Some(active_pane)) = (&self.window, self.panes.get(&active)) {
-                win.set_title(&format!("Phantom — {}", active_pane.terminal.title));
+        let kept_window = self
+            .windows
+            .get_mut(&win_id)
+            .is_some_and(|ws| ws.ui.layout.close_pane(target));
+        if kept_window {
+            self.sync_pane_grid_sizes(win_id);
+            if self.config.window_title.is_none()
+                && let Some(ws) = self.windows.get(&win_id)
+                && ws.window_title_override.is_none()
+                && let Some(active_pane) = ws.panes.get(&ws.ui.layout.active_pane())
+            {
+                ws.window
+                    .set_title(&format!("Phantom — {}", active_pane.terminal.title));
             }
-            self.sync_menu_checks();
-            self.request_redraw();
+            self.sync_menu_checks(win_id);
+            self.request_redraw_win(win_id);
         } else {
-            self.shutdown_and_exit(event_loop);
+            self.close_window_now(win_id, event_loop);
         }
     }
 
-    fn shutdown_and_exit(&mut self, event_loop: &ActiveEventLoop) {
+    fn close_window_now(&mut self, win_id: WindowId, event_loop: &ActiveEventLoop) {
+        if let Some(mut ws) = self.windows.remove(&win_id) {
+            for (pid, pane) in ws.panes.drain() {
+                self.pane_to_win.remove(&pid);
+                self.remote_to_pane.retain(|_, &mut p| p != pid);
+                #[cfg(not(any(target_os = "ios", target_os = "android")))]
+                if let PaneBackend::Local(pty) = pane.backend {
+                    let _ = pty.kill();
+                }
+                #[cfg(any(target_os = "ios", target_os = "android"))]
+                let _ = pane;
+            }
+            ws.renderer = None;
+        }
+        self.window_order.retain(|&id| id != win_id);
+        if self.active_window == Some(win_id) {
+            self.active_window = self.window_order.last().copied();
+        }
+        if self.windows.is_empty() && self.config.quit_after_last_window_closed {
+            if let Some(delay_ms) = self.config.quit_after_last_window_closed_delay_ms
+                && delay_ms > 0
+            {
+                let deadline = Instant::now() + Duration::from_millis(delay_ms);
+                self.quit_deadline = Some(deadline);
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+            } else {
+                self.shutdown_and_exit(event_loop);
+            }
+        }
+    }
+
+    pub(crate) fn shutdown_and_exit(&mut self, event_loop: &ActiveEventLoop) {
         #[cfg(target_os = "macos")]
         if self.secure_input {
             macos_menu::set_secure_input(false);
             self.secure_input = false;
         }
-        for (_, pane) in self.panes.drain() {
-            #[cfg(not(any(target_os = "ios", target_os = "android")))]
-            if let PaneBackend::Local(pty) = pane.backend {
-                let _ = pty.kill();
+        for (_, mut ws) in self.windows.drain() {
+            for (_, pane) in ws.panes.drain() {
+                #[cfg(not(any(target_os = "ios", target_os = "android")))]
+                if let PaneBackend::Local(pty) = pane.backend {
+                    let _ = pty.kill();
+                }
+                #[cfg(any(target_os = "ios", target_os = "android"))]
+                let _ = pane;
             }
-            #[cfg(any(target_os = "ios", target_os = "android"))]
-            let _ = pane;
+            ws.renderer = None;
         }
+        self.window_order.clear();
+        self.pane_to_win.clear();
         self.remote_to_pane.clear();
-        self.renderer = None;
-        self.window = None;
+        self.active_window = None;
         event_loop.exit();
     }
 
-    fn sync_menu_checks(&self) {
+    pub(crate) fn sync_menu_checks(&self, win_id: WindowId) {
         #[cfg(target_os = "macos")]
-        if let Some(menu) = &self.mac_menu {
-            let active = self.ui.layout.active_pane();
-            let readonly = self.panes.get(&active).is_some_and(|p| p.readonly);
+        if let (Some(menu), Some(ws)) = (&self.mac_menu, self.windows.get(&win_id)) {
+            let active = ws.ui.layout.active_pane();
+            let readonly = ws.panes.get(&active).is_some_and(|p| p.readonly);
             menu.sync_checks(
                 self.secure_input,
                 readonly,
-                self.ui.inspector_open,
-                self.float_on_top,
-                self.ui.layout.is_zoomed(),
+                ws.ui.inspector_open,
+                ws.float_on_top,
+                ws.ui.layout.is_zoomed(),
             );
         }
+        #[cfg(not(target_os = "macos"))]
+        let _ = win_id;
     }
 
-    fn refresh_inspector_lines(&mut self) {
-        if !self.ui.inspector_open {
+    pub(crate) fn refresh_inspector_lines(&mut self, win_id: WindowId) {
+        let sync_online = self.sync_conn.is_some();
+        let theme_name = self.config.theme.name.clone();
+        let sec = self.secure_input;
+        let tbl = self.keybind_state.active_table().unwrap_or("default").to_owned();
+        let Some(ws) = self.windows.get_mut(&win_id) else {
+            return;
+        };
+        if !ws.ui.inspector_open {
             return;
         }
-        let active = self.ui.layout.active_pane();
+        let active = ws.ui.layout.active_pane();
         let mut lines = Vec::new();
-        if let Some(pane) = self.panes.get(&active) {
+        if let Some(pane) = ws.panes.get(&active) {
             let s = pane.terminal.screen();
             let stats = pane.terminal.memory_stats();
             lines.push(format!(
@@ -1020,17 +1919,19 @@ impl PhantomApp {
                 active.0,
                 pane.terminal.cols(),
                 pane.terminal.rows(),
-                self.ui.layout.is_zoomed()
+                ws.ui.layout.is_zoomed()
             ));
             lines.push(format!(
                 "Cursor ({}, {}) | Style {:?} | Readonly: {}",
                 s.cursor.col, s.cursor.row, s.cursor.style, pane.readonly
             ));
             lines.push(format!(
-                "Modes: alt={} bracketed_paste={} app_cursor={}",
+                "Modes: alt={} bp={} app={} sync={} mouse={:?}",
                 pane.terminal.using_alt,
                 pane.terminal.modes.bracketed_paste,
-                pane.terminal.modes.app_cursor_keys
+                pane.terminal.modes.app_cursor_keys,
+                pane.terminal.modes.sync_output,
+                pane.terminal.modes.mouse_mode
             ));
             lines.push(format!(
                 "Scrollback: hot={} cold={} ({} KiB, {:.1}x LZ4)",
@@ -1040,66 +1941,90 @@ impl PhantomApp {
                 stats.compression_ratio
             ));
         }
-        if let Some(r) = &self.renderer {
+        if let Some(r) = &ws.renderer {
             let m = r.atlas.metrics();
             lines.push(format!(
                 "GPU: cell {:.1}x{:.1}px | font {:.1}pt | atlas {}px",
-                m.cell_w, m.cell_h, self.config.font_size, r.atlas.mask_packer.size
+                m.cell_w, m.cell_h, ws.window_font_size, r.atlas.mask_packer.size
             ));
         }
         lines.push(format!(
-            "Theme: {} | Sync: {} | SecureInput: {}",
-            self.config.theme.name,
-            if self.sync_conn.is_some() {
-                "connected"
-            } else {
-                "offline"
-            },
-            self.secure_input
+            "Theme: {theme_name} | Table: {tbl} | Sync: {} | Secure: {sec}",
+            if sync_online { "connected" } else { "offline" }
         ));
-        self.ui.inspector_lines = lines;
+        ws.ui.inspector_lines = lines;
     }
 
-    fn paste_text_into_active(&mut self, txt: &str) {
+    pub(crate) fn paste_text_into_window(&mut self, win_id: WindowId, txt: &str) {
         if txt.is_empty() {
             return;
         }
-        if self.ui.palette.open {
-            self.ui.palette.query.push_str(txt);
-            self.ui.palette.selected = 0;
-            self.request_redraw();
+        let open_overlay = self.windows.get(&win_id).map(|ws| {
+            (
+                ws.ui.palette.open,
+                ws.ui.switcher.open,
+                ws.ui.search_bar.open,
+            )
+        });
+        if let Some((true, _, _)) = open_overlay {
+            if let Some(ws) = self.windows.get_mut(&win_id) {
+                ws.ui.palette.query.push_str(txt);
+                ws.ui.palette.selected = 0;
+                ws.window.request_redraw();
+            }
             return;
         }
-        if self.ui.switcher.open {
-            self.ui.switcher.query.push_str(txt);
-            self.ui.switcher.selected = 0;
-            self.request_redraw();
+        if let Some((_, true, _)) = open_overlay {
+            if let Some(ws) = self.windows.get_mut(&win_id) {
+                ws.ui.switcher.query.push_str(txt);
+                ws.ui.switcher.selected = 0;
+                ws.window.request_redraw();
+            }
             return;
         }
-        if self.ui.search_bar.open {
-            self.ui.search_bar.query.push_str(txt);
-            self.refresh_search_matches();
-            self.request_redraw();
+        if let Some((_, _, true)) = open_overlay {
+            if let Some(ws) = self.windows.get_mut(&win_id) {
+                ws.ui.search_bar.query.push_str(txt);
+            }
+            self.refresh_search_matches(win_id);
             return;
         }
         let bracketed = self
-            .panes
-            .get(&self.ui.layout.active_pane())
+            .active_pane_in(win_id)
             .is_some_and(|p| p.terminal.modes.bracketed_paste);
+        if self.config.clipboard_paste_protection
+            && is_unsafe_paste(txt, bracketed, self.config.clipboard_paste_bracketed_safe)
+            && let Some(ws) = self.windows.get_mut(&win_id)
+        {
+            ws.pending_paste_text = Some(txt.to_owned());
+            let preview: String = txt
+                .chars()
+                .take(80)
+                .map(|c| if c == '\n' || c == '\r' { '↵' } else if c == '\x1b' { '␛' } else { c })
+                .collect();
+            ws.ui
+                .show_confirm_dialog(ConfirmDialog::paste_protection(&preview));
+            ws.window.request_redraw();
+            return;
+        }
+        self.write_paste_raw(win_id, txt, bracketed);
+    }
+
+    fn write_paste_raw(&mut self, win_id: WindowId, txt: &str, bracketed: bool) {
         if bracketed {
-            let mut payload = Vec::with_capacity(txt.len() + 12);
+            let safe = txt.replace("\x1b[201~", "");
+            let mut payload = Vec::with_capacity(safe.len() + 12);
             payload.extend_from_slice(b"\x1b[200~");
-            payload.extend_from_slice(txt.as_bytes());
+            payload.extend_from_slice(safe.as_bytes());
             payload.extend_from_slice(b"\x1b[201~");
-            self.write_to_active_pane(&payload);
+            self.write_to_active_pane(win_id, &payload);
         } else {
-            self.write_to_active_pane(txt.as_bytes());
+            self.write_to_active_pane(win_id, txt.as_bytes());
         }
     }
 
-    fn select_all_active(&mut self) {
-        let active = self.ui.layout.active_pane();
-        if let Some(pane) = self.panes.get_mut(&active) {
+    pub(crate) fn select_all_in(&mut self, win_id: WindowId) {
+        if let Some(pane) = self.active_pane_mut_in(win_id) {
             let rows = pane.terminal.rows() as usize;
             let cols = pane.terminal.cols();
             let base = pane.terminal.screen().viewport_base_abs_row();
@@ -1109,8 +2034,36 @@ impl PhantomApp {
                 end_abs_row: base + rows.saturating_sub(1),
                 end_col: cols.saturating_sub(1),
             });
-            self.request_redraw();
         }
+        self.request_redraw_win(win_id);
+    }
+
+    pub(crate) fn copy_selection_in(&mut self, win_id: WindowId) -> bool {
+        let trim = self.config.clipboard_trim_trailing_spaces;
+        let clear = self.config.selection_clear_on_copy;
+        let Some(p) = self.active_pane_mut_in(win_id) else {
+            return false;
+        };
+        let Some(mut txt) = p.terminal.selected_text() else {
+            return false;
+        };
+        if trim {
+            txt = txt
+                .lines()
+                .map(str::trim_end)
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
+        if txt.is_empty() {
+            return false;
+        }
+        set_clipboard_text(&txt);
+        if clear {
+            p.terminal.selection = None;
+        }
+        self.maybe_toast_app_notification(win_id, "clipboard-copy", "Copied to clipboard");
+        self.request_redraw_win(win_id);
+        true
     }
 
     fn open_config_file(&self) {
@@ -1118,38 +2071,33 @@ impl PhantomApp {
         if !path.exists() {
             let _ = self.config.save_to_path(&path);
         }
-        #[cfg(target_os = "macos")]
-        let _ = std::process::Command::new("open").arg(&path).spawn();
-        #[cfg(target_os = "linux")]
-        let _ = std::process::Command::new("xdg-open").arg(&path).spawn();
-        #[cfg(target_os = "windows")]
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", ""])
-            .arg(&path)
-            .spawn();
+        open_path_or_url(&path.display().to_string());
     }
 
-    fn apply_undo(&mut self, is_redo: bool) {
-        let entry = if is_redo {
-            self.redo_stack.pop()
-        } else {
-            self.undo_stack.pop()
-        };
+    pub(crate) fn apply_undo_in(&mut self, win_id: WindowId, is_redo: bool) {
+        let entry = self.windows.get_mut(&win_id).and_then(|ws| {
+            if is_redo {
+                ws.redo_stack.pop()
+            } else {
+                ws.undo_stack.pop()
+            }
+        });
         let Some(entry) = entry else {
             return;
         };
+        let mut font_reconfig = false;
         let inverse = match entry {
             #[cfg(target_os = "macos")]
             UndoEntry::TerminalTitle { pane_id, prev } => {
                 let mut cur_title = String::new();
-                if let Some(pane) = self.panes.get_mut(&pane_id) {
-                    cur_title = pane.terminal.title.clone();
-                    pane.terminal.title = prev.clone();
-                }
-                if pane_id == self.ui.layout.active_pane()
-                    && let Some(win) = &self.window
-                {
-                    win.set_title(&format!("Phantom — {prev}"));
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    if let Some(pane) = ws.panes.get_mut(&pane_id) {
+                        cur_title = pane.terminal.title.clone();
+                        pane.terminal.title = prev.clone();
+                    }
+                    if pane_id == ws.ui.layout.active_pane() && ws.window_title_override.is_none() {
+                        ws.window.set_title(&format!("Phantom — {prev}"));
+                    }
                 }
                 UndoEntry::TerminalTitle {
                     pane_id,
@@ -1159,7 +2107,9 @@ impl PhantomApp {
             #[cfg(target_os = "macos")]
             UndoEntry::TabTitle { tab_idx, prev } => {
                 let mut cur_title = String::new();
-                if let Some(tab) = self.ui.layout.tabs.get_mut(tab_idx) {
+                if let Some(ws) = self.windows.get_mut(&win_id)
+                    && let Some(tab) = ws.ui.layout.tabs.get_mut(tab_idx)
+                {
                     cur_title = tab.title.clone();
                     tab.title = prev;
                 }
@@ -1169,21 +2119,81 @@ impl PhantomApp {
                 }
             }
             UndoEntry::FontSize { prev } => {
-                let cur = self.config.font_size;
-                self.config.font_size = prev;
-                self.apply_font_reconfigure();
+                let cur = self
+                    .windows
+                    .get(&win_id)
+                    .map(|w| w.window_font_size)
+                    .unwrap_or(self.default_font_size);
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    ws.window_font_size = prev;
+                }
+                font_reconfig = true;
                 UndoEntry::FontSize { prev: cur }
             }
         };
-        if is_redo {
-            self.undo_stack.push(inverse);
-        } else {
-            self.redo_stack.push(inverse);
+        if let Some(ws) = self.windows.get_mut(&win_id) {
+            if is_redo {
+                ws.undo_stack.push(inverse);
+            } else {
+                ws.redo_stack.push(inverse);
+            }
         }
-        self.request_redraw();
+        if font_reconfig {
+            self.apply_font_reconfigure(win_id);
+        }
+        self.request_redraw_win(win_id);
     }
 
-    fn execute_menu_action(&mut self, action: MenuAction, event_loop: &ActiveEventLoop) {
+    pub(crate) fn toggle_fullscreen_in(&mut self, win_id: WindowId) {
+        let non_native = self.config.macos_non_native_fullscreen.clone();
+        if let Some(ws) = self.windows.get(&win_id) {
+            if is_window_fullscreen(&ws.window) {
+                map_fullscreen_exit(&ws.window);
+            } else {
+                map_fullscreen_enter(&non_native, &ws.window);
+            }
+        }
+    }
+
+    pub(crate) fn toggle_quick_terminal_in(&mut self, win_id: WindowId) {
+        let pos = self.config.quick_terminal_position.clone();
+        if let Some(ws) = self.windows.get_mut(&win_id) {
+            ws.quick_terminal = !ws.quick_terminal;
+            let scale = ws.window.scale_factor();
+            if ws.quick_terminal {
+                let sz = ws.window.inner_size().to_logical::<f64>(scale);
+                ws.saved_normal_size = Some((sz.width, sz.height));
+                if let Ok(p) = ws.window.outer_position() {
+                    let lp = p.to_logical::<i32>(scale);
+                    ws.saved_normal_pos = Some((lp.x, lp.y));
+                }
+                ws.window.set_visible(true);
+                apply_quick_terminal_geometry(&ws.window, &pos);
+                ws.window.focus_window();
+            } else {
+                if let Some((w, h)) = ws.saved_normal_size.take() {
+                    let _ = ws
+                        .window
+                        .request_inner_size(winit::dpi::LogicalSize::new(w, h));
+                }
+                if let Some((x, y)) = ws.saved_normal_pos.take() {
+                    ws.window
+                        .set_outer_position(winit::dpi::LogicalPosition::new(x, y));
+                }
+                if !ws.float_on_top {
+                    ws.window.set_window_level(WindowLevel::Normal);
+                }
+            }
+            ws.window.request_redraw();
+        }
+    }
+
+    pub(crate) fn execute_menu_action_in(
+        &mut self,
+        win_id: WindowId,
+        action: MenuAction,
+        event_loop: &ActiveEventLoop,
+    ) {
         match action {
             MenuAction::About => {
                 #[cfg(target_os = "macos")]
@@ -1201,14 +2211,24 @@ impl PhantomApp {
             }
             MenuAction::OpenConfig => self.open_config_file(),
             MenuAction::ReloadConfig => {
-                self.execute_action(PaletteAction::ReloadConfig, event_loop)
+                self.execute_palette_action_in(win_id, PaletteAction::ReloadConfig, event_loop);
             }
             MenuAction::ToggleSecureInput => {
                 self.secure_input = !self.secure_input;
                 #[cfg(target_os = "macos")]
                 macos_menu::set_secure_input(self.secure_input);
-                self.sync_menu_checks();
-                self.request_redraw();
+                if self.config.macos_secure_input_indication
+                    && let Some(ws) = self.windows.get_mut(&win_id)
+                {
+                    let msg = if self.secure_input {
+                        "Secure keyboard entry enabled"
+                    } else {
+                        "Secure keyboard entry disabled"
+                    };
+                    ws.ui.show_toast(msg, 1.8);
+                }
+                self.sync_menu_checks(win_id);
+                self.request_redraw_win(win_id);
             }
             MenuAction::MakeDefaultTerminal => {
                 #[cfg(target_os = "macos")]
@@ -1218,107 +2238,76 @@ impl PhantomApp {
                 );
             }
             MenuAction::Quit => self.shutdown_and_exit(event_loop),
-
-            MenuAction::NewWindow => {
-                if let Ok(exe) = std::env::current_exe() {
-                    let _ = std::process::Command::new(exe).spawn();
-                }
-            }
-            MenuAction::NewTab => self.execute_action(PaletteAction::NewTab, event_loop),
-            MenuAction::SplitRight => {
-                let new_id = self
-                    .ui
-                    .layout
-                    .split_active_dir(SplitAxis::Horizontal, false);
-                self.spawn_local_pane(new_id);
-                self.sync_pane_grid_sizes();
-            }
-            MenuAction::SplitLeft => {
-                let new_id = self.ui.layout.split_active_dir(SplitAxis::Horizontal, true);
-                self.spawn_local_pane(new_id);
-                self.sync_pane_grid_sizes();
-            }
-            MenuAction::SplitDown => {
-                let new_id = self.ui.layout.split_active_dir(SplitAxis::Vertical, false);
-                self.spawn_local_pane(new_id);
-                self.sync_pane_grid_sizes();
-            }
-            MenuAction::SplitUp => {
-                let new_id = self.ui.layout.split_active_dir(SplitAxis::Vertical, true);
-                self.spawn_local_pane(new_id);
-                self.sync_pane_grid_sizes();
-            }
-            MenuAction::Close => self.execute_action(PaletteAction::ClosePane, event_loop),
-            MenuAction::CloseTab => {
-                if let Some(removed) = self.ui.layout.close_active_tab() {
-                    for pid in removed {
-                        self.remote_to_pane.retain(|_, &mut p| p != pid);
-                        if let Some(pane) = self.panes.remove(&pid) {
-                            #[cfg(not(any(target_os = "ios", target_os = "android")))]
-                            if let PaneBackend::Local(pty) = pane.backend {
-                                let _ = pty.kill();
-                            }
-                            #[cfg(any(target_os = "ios", target_os = "android"))]
-                            let _ = pane;
-                        }
-                    }
-                    self.sync_pane_grid_sizes();
-                } else {
-                    self.shutdown_and_exit(event_loop);
-                    return;
-                }
-            }
-            MenuAction::CloseWindow | MenuAction::CloseAllWindows => {
+            MenuAction::NewWindow => self.request_new_window(Some(win_id), None, event_loop),
+            MenuAction::NewTab => self.new_tab_in(win_id),
+            MenuAction::SplitRight => self.split_active_in(win_id, SplitAxis::Horizontal, false),
+            MenuAction::SplitLeft => self.split_active_in(win_id, SplitAxis::Horizontal, true),
+            MenuAction::SplitDown => self.split_active_in(win_id, SplitAxis::Vertical, false),
+            MenuAction::SplitUp => self.split_active_in(win_id, SplitAxis::Vertical, true),
+            MenuAction::Close => self.request_close_active_pane(win_id, event_loop),
+            MenuAction::CloseTab => self.request_close_active_tab(win_id, event_loop),
+            MenuAction::CloseWindow => self.request_close_window(win_id, event_loop),
+            MenuAction::CloseAllWindows => {
                 self.shutdown_and_exit(event_loop);
                 return;
             }
-
-            MenuAction::Undo => self.apply_undo(false),
-            MenuAction::Redo => self.apply_undo(true),
+            MenuAction::Undo => self.apply_undo_in(win_id, false),
+            MenuAction::Redo => self.apply_undo_in(win_id, true),
             MenuAction::Copy => {
-                self.copy_selection_from_active();
+                let _ = self.copy_selection_in(win_id);
             }
             MenuAction::Paste | MenuAction::PasteSelection => {
                 if let Some(txt) = get_clipboard_text() {
-                    self.paste_text_into_active(&txt);
+                    self.paste_text_into_window(win_id, &txt);
                 }
             }
-            MenuAction::SelectAll => self.select_all_active(),
-            MenuAction::Find => self.ui.search_bar.open_bar(),
+            MenuAction::SelectAll => self.select_all_in(win_id),
+            MenuAction::Find => {
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    ws.ui.search_bar.open_bar();
+                }
+            }
             MenuAction::FindNext => {
-                if let Some(m) = self.ui.search_bar.step_next().cloned() {
-                    let pid = self.ui.layout.active_pane();
-                    if let Some(p) = self.panes.get_mut(&pid) {
+                if let Some(ws) = self.windows.get_mut(&win_id)
+                    && let Some(m) = ws.ui.search_bar.step_next().cloned()
+                {
+                    let pid = ws.ui.layout.active_pane();
+                    if let Some(p) = ws.panes.get_mut(&pid) {
                         let base = p.terminal.screen().viewport_base_abs_row();
                         p.terminal.viewport_scroll = base.saturating_sub(m.abs_row);
                     }
                 }
             }
             MenuAction::FindPrevious => {
-                if let Some(m) = self.ui.search_bar.step_prev().cloned() {
-                    let pid = self.ui.layout.active_pane();
-                    if let Some(p) = self.panes.get_mut(&pid) {
+                if let Some(ws) = self.windows.get_mut(&win_id)
+                    && let Some(m) = ws.ui.search_bar.step_prev().cloned()
+                {
+                    let pid = ws.ui.layout.active_pane();
+                    if let Some(p) = ws.panes.get_mut(&pid) {
                         let base = p.terminal.screen().viewport_base_abs_row();
                         p.terminal.viewport_scroll = base.saturating_sub(m.abs_row);
                     }
                 }
             }
-            MenuAction::HideFindBar => self.ui.search_bar.close_bar(),
+            MenuAction::HideFindBar => {
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    ws.ui.search_bar.close_bar();
+                }
+            }
             MenuAction::UseSelectionForFind => {
-                let pid = self.ui.layout.active_pane();
-                if let Some(txt) = self
-                    .panes
-                    .get_mut(&pid)
-                    .and_then(|p| p.terminal.selected_text())
+                let sel = self
+                    .active_pane_mut_in(win_id)
+                    .and_then(|p| p.terminal.selected_text());
+                if let Some(txt) = sel
+                    && let Some(ws) = self.windows.get_mut(&win_id)
                 {
-                    self.ui.search_bar.open_bar();
-                    self.ui.search_bar.query = txt;
-                    self.refresh_search_matches();
+                    ws.ui.search_bar.open_bar();
+                    ws.ui.search_bar.query = txt;
+                    self.refresh_search_matches(win_id);
                 }
             }
             MenuAction::JumpToSelection => {
-                let pid = self.ui.layout.active_pane();
-                if let Some(p) = self.panes.get_mut(&pid)
+                if let Some(p) = self.active_pane_mut_in(win_id)
                     && let Some(sel) = p.terminal.selection
                 {
                     let ((r0, _), _) = sel.normalized();
@@ -1326,144 +2315,101 @@ impl PhantomApp {
                     p.terminal.viewport_scroll = base.saturating_sub(r0);
                 }
             }
-            MenuAction::ClearScreen => self.execute_action(PaletteAction::ClearScreen, event_loop),
-
-            MenuAction::CommandPalette => self.ui.palette.toggle(),
+            MenuAction::ClearScreen => {
+                self.execute_palette_action_in(win_id, PaletteAction::ClearScreen, event_loop);
+            }
+            MenuAction::CommandPalette => {
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    ws.ui.palette.toggle();
+                }
+            }
             MenuAction::SessionSwitcher => {
-                self.execute_action(PaletteAction::SessionSwitcher, event_loop);
+                self.execute_palette_action_in(win_id, PaletteAction::SessionSwitcher, event_loop);
             }
-            MenuAction::QuickTerminal => {
-                self.quick_terminal = !self.quick_terminal;
-                if let Some(win) = &self.window {
-                    let scale = win.scale_factor();
-                    if self.quick_terminal {
-                        let sz = win.inner_size().to_logical::<f64>(scale);
-                        self.saved_normal_size = Some((sz.width, sz.height));
-                        let _ = win.request_inner_size(winit::dpi::LogicalSize::new(
-                            sz.width.max(1180.0),
-                            420.0,
-                        ));
-                        win.set_window_level(WindowLevel::AlwaysOnTop);
-                    } else {
-                        if let Some((w, h)) = self.saved_normal_size.take() {
-                            let _ = win.request_inner_size(winit::dpi::LogicalSize::new(w, h));
-                        }
-                        if !self.float_on_top {
-                            win.set_window_level(WindowLevel::Normal);
-                        }
-                    }
-                }
-            }
-            MenuAction::IncreaseFontSize => {
-                let prev = self.config.font_size;
-                self.execute_action(PaletteAction::ZoomIn, event_loop);
-                if (self.config.font_size - prev).abs() > f32::EPSILON {
-                    self.undo_stack.push(UndoEntry::FontSize { prev });
-                    self.redo_stack.clear();
-                }
-            }
-            MenuAction::DecreaseFontSize => {
-                let prev = self.config.font_size;
-                self.execute_action(PaletteAction::ZoomOut, event_loop);
-                if (self.config.font_size - prev).abs() > f32::EPSILON {
-                    self.undo_stack.push(UndoEntry::FontSize { prev });
-                    self.redo_stack.clear();
-                }
-            }
+            MenuAction::QuickTerminal => self.toggle_quick_terminal_in(win_id),
+            MenuAction::IncreaseFontSize => self.adjust_window_font_size(win_id, 1.0, false),
+            MenuAction::DecreaseFontSize => self.adjust_window_font_size(win_id, -1.0, false),
             MenuAction::ResetFontSize => {
-                let prev = self.config.font_size;
-                self.execute_action(PaletteAction::ResetZoom, event_loop);
-                if (self.config.font_size - prev).abs() > f32::EPSILON {
-                    self.undo_stack.push(UndoEntry::FontSize { prev });
-                    self.redo_stack.clear();
-                }
+                let def = self.default_font_size;
+                self.adjust_window_font_size(win_id, def, true);
             }
             MenuAction::ChangeTerminalTitle => {
-                let pid = self.ui.layout.active_pane();
-                let current = self
-                    .panes
-                    .get(&pid)
-                    .map(|p| p.terminal.title.clone())
-                    .unwrap_or_default();
                 #[cfg(target_os = "macos")]
-                if let Some(next) = macos_menu::prompt_text_dialog(
-                    "Change Terminal Title",
-                    "Enter a new title for the active terminal:",
-                    &current,
-                ) {
-                    if let Some(p) = self.panes.get_mut(&pid) {
-                        self.undo_stack.push(UndoEntry::TerminalTitle {
-                            pane_id: pid,
-                            prev: p.terminal.title.clone(),
-                        });
-                        self.redo_stack.clear();
-                        p.terminal.title = next.clone();
-                    }
-                    if let Some(win) = &self.window {
-                        win.set_title(&format!("Phantom — {next}"));
+                if let Some(ws) = self.windows.get(&win_id) {
+                    let pid = ws.ui.layout.active_pane();
+                    let current = ws
+                        .panes
+                        .get(&pid)
+                        .map(|p| p.terminal.title.clone())
+                        .unwrap_or_default();
+                    if let Some(next) = macos_menu::prompt_text_dialog(
+                        "Change Terminal Title",
+                        "Enter a new title for the active terminal:",
+                        &current,
+                    ) && let Some(ws) = self.windows.get_mut(&win_id)
+                    {
+                        if let Some(p) = ws.panes.get_mut(&pid) {
+                            let prev = p.terminal.title.clone();
+                            p.terminal.title = next.clone();
+                            push_undo(ws, UndoEntry::TerminalTitle { pane_id: pid, prev });
+                        }
+                        if ws.window_title_override.is_none() && self.config.window_title.is_none() {
+                            ws.window.set_title(&format!("Phantom — {next}"));
+                        }
                     }
                 }
-                #[cfg(not(target_os = "macos"))]
-                let _ = current;
             }
             MenuAction::ChangeTabTitle => {
-                let tab_idx = self.ui.layout.active_tab;
-                let current = self.ui.layout.active_tab().title.clone();
                 #[cfg(target_os = "macos")]
-                if let Some(next) = macos_menu::prompt_text_dialog(
-                    "Change Tab Title",
-                    "Enter a new title for the active tab:",
-                    &current,
-                ) && let Some(tab) = self.ui.layout.tabs.get_mut(tab_idx)
-                {
-                    self.undo_stack.push(UndoEntry::TabTitle {
-                        tab_idx,
-                        prev: tab.title.clone(),
-                    });
-                    self.redo_stack.clear();
-                    tab.title = next;
+                if let Some(ws) = self.windows.get(&win_id) {
+                    let tab_idx = ws.ui.layout.active_tab;
+                    let current = ws.ui.layout.active_tab().title.clone();
+                    if let Some(next) = macos_menu::prompt_text_dialog(
+                        "Change Tab Title",
+                        "Enter a new title for the active tab:",
+                        &current,
+                    ) && let Some(ws) = self.windows.get_mut(&win_id)
+                        && let Some(tab) = ws.ui.layout.tabs.get_mut(tab_idx)
+                    {
+                        let prev = tab.title.clone();
+                        tab.title = next;
+                        push_undo(ws, UndoEntry::TabTitle { tab_idx, prev });
+                    }
                 }
-                #[cfg(not(target_os = "macos"))]
-                let _ = (tab_idx, current);
             }
             MenuAction::ToggleReadonly => {
-                let pid = self.ui.layout.active_pane();
-                if let Some(p) = self.panes.get_mut(&pid) {
+                if let Some(p) = self.active_pane_mut_in(win_id) {
                     p.readonly = !p.readonly;
                 }
             }
             MenuAction::ToggleInspector => {
-                self.ui.inspector_open = !self.ui.inspector_open;
-                self.refresh_inspector_lines();
-            }
-            MenuAction::ToggleFullScreen => {
-                if let Some(win) = &self.window {
-                    if win.fullscreen().is_some() {
-                        win.set_fullscreen(None);
-                    } else {
-                        win.set_fullscreen(Some(Fullscreen::Borderless(None)));
-                    }
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    ws.ui.inspector_open = !ws.ui.inspector_open;
                 }
+                self.refresh_inspector_lines(win_id);
             }
-
+            MenuAction::ToggleFullScreen => self.toggle_fullscreen_in(win_id),
             MenuAction::ReturnToDefaultSize => {
-                if let Some(win) = &self.window {
-                    let _ = win.request_inner_size(winit::dpi::LogicalSize::new(
-                        self.default_window_size.0,
-                        self.default_window_size.1,
+                if let Some(ws) = self.windows.get(&win_id) {
+                    let _ = ws.window.request_inner_size(winit::dpi::LogicalSize::new(
+                        ws.default_window_size.0,
+                        ws.default_window_size.1,
                     ));
                 }
             }
             MenuAction::UseAsDefault => {
-                if let Some(win) = &self.window {
-                    let sz = win.inner_size().to_logical::<f64>(win.scale_factor());
-                    self.default_window_size = (sz.width.max(320.0), sz.height.max(200.0));
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    let sz = ws
+                        .window
+                        .inner_size()
+                        .to_logical::<f64>(ws.window.scale_factor());
+                    ws.default_window_size = (sz.width.max(320.0), sz.height.max(200.0));
                 }
             }
             MenuAction::ToggleFloatOnTop => {
-                self.float_on_top = !self.float_on_top;
-                if let Some(win) = &self.window {
-                    win.set_window_level(if self.float_on_top {
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    ws.float_on_top = !ws.float_on_top;
+                    ws.window.set_window_level(if ws.float_on_top {
                         WindowLevel::AlwaysOnTop
                     } else {
                         WindowLevel::Normal
@@ -1475,34 +2421,48 @@ impl PhantomApp {
                 macos_menu::toggle_visibility();
             }
             MenuAction::PreviousTab => {
-                self.ui.layout.prev_tab();
-                self.sync_pane_grid_sizes();
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    ws.ui.layout.prev_tab();
+                }
+                self.sync_pane_grid_sizes(win_id);
             }
             MenuAction::NextTab => {
-                self.ui.layout.next_tab();
-                self.sync_pane_grid_sizes();
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    ws.ui.layout.next_tab();
+                }
+                self.sync_pane_grid_sizes(win_id);
             }
             MenuAction::ZoomSplit => {
-                self.ui.layout.toggle_zoom_split();
-                self.sync_pane_grid_sizes();
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    ws.ui.layout.toggle_zoom_split();
+                }
+                self.sync_pane_grid_sizes(win_id);
             }
             MenuAction::EqualizeSplits => {
-                self.ui.layout.equalize_splits();
-                self.sync_pane_grid_sizes();
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    ws.ui.layout.equalize_splits();
+                }
+                self.sync_pane_grid_sizes(win_id);
             }
             MenuAction::SelectPrevSplit => {
-                self.ui.layout.focus_cycle_split(-1);
-                self.sync_pane_grid_sizes();
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    ws.ui.layout.focus_cycle_split(-1);
+                }
+                self.sync_pane_grid_sizes(win_id);
             }
             MenuAction::SelectNextSplit => {
-                self.ui.layout.focus_cycle_split(1);
-                self.sync_pane_grid_sizes();
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    ws.ui.layout.focus_cycle_split(1);
+                }
+                self.sync_pane_grid_sizes(win_id);
             }
             MenuAction::SelectSplitAbove
             | MenuAction::SelectSplitBelow
             | MenuAction::SelectSplitLeft
             | MenuAction::SelectSplitRight => {
-                if let Some(r) = &self.renderer {
+                if let Some(ws) = self.windows.get_mut(&win_id)
+                    && let Some(r) = &ws.renderer
+                {
                     let (vw, vh) = r.viewport_size();
                     let dir = match action {
                         MenuAction::SelectSplitAbove => FocusDir::Up,
@@ -1510,9 +2470,9 @@ impl PhantomApp {
                         MenuAction::SelectSplitLeft => FocusDir::Left,
                         _ => FocusDir::Right,
                     };
-                    self.ui.layout.focus_direction(dir, vw as f32, vh as f32);
-                    self.sync_pane_grid_sizes();
+                    ws.ui.layout.focus_direction(dir, vw as f32, vh as f32);
                 }
+                self.sync_pane_grid_sizes(win_id);
             }
             MenuAction::ResizeSplitUp
             | MenuAction::ResizeSplitDown
@@ -1524,8 +2484,10 @@ impl PhantomApp {
                     MenuAction::ResizeSplitLeft => FocusDir::Left,
                     _ => FocusDir::Right,
                 };
-                self.ui.layout.resize_active_split(dir, 0.05);
-                self.sync_pane_grid_sizes();
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    ws.ui.layout.resize_active_split(dir, 0.05);
+                }
+                self.sync_pane_grid_sizes(win_id);
             }
             MenuAction::Help => {
                 #[cfg(target_os = "macos")]
@@ -1538,320 +2500,634 @@ impl PhantomApp {
                 );
             }
         }
-        let active = self.ui.layout.active_pane();
         if self.config.window_title.is_none()
-            && let (Some(win), Some(active_pane)) = (&self.window, self.panes.get(&active))
+            && let Some(ws) = self.windows.get(&win_id)
+            && ws.window_title_override.is_none()
+            && let Some(p) = ws.panes.get(&ws.ui.layout.active_pane())
         {
-            win.set_title(&format!("Phantom — {}", active_pane.terminal.title));
+            ws.window
+                .set_title(&format!("Phantom — {}", p.terminal.title));
         }
-        self.refresh_inspector_lines();
-        self.sync_menu_checks();
-        self.request_redraw();
+        self.refresh_inspector_lines(win_id);
+        self.sync_menu_checks(win_id);
+        self.request_redraw_win(win_id);
     }
 
-    fn refresh_search_matches(&mut self) {
-        let pane_id = self.ui.layout.active_pane();
-        let Some(pane) = self.panes.get_mut(&pane_id) else {
+    pub(crate) fn refresh_search_matches(&mut self, win_id: WindowId) {
+        if let Some(ws) = self.windows.get_mut(&win_id) {
+            let pid = ws.ui.layout.active_pane();
+            if let Some(pane) = ws.panes.get_mut(&pid) {
+                let res = pane.terminal.search(
+                    &ws.ui.search_bar.query,
+                    ws.ui.search_bar.use_regex,
+                    ws.ui.search_bar.case_insensitive,
+                    1000,
+                );
+                ws.ui.search_bar.set_matches(res);
+                if let Some(m) = ws.ui.search_bar.current_match().cloned() {
+                    let base = pane.terminal.screen().viewport_base_abs_row();
+                    pane.terminal.viewport_scroll = base.saturating_sub(m.abs_row);
+                }
+            }
+            ws.window.request_redraw();
+        }
+    }
+
+    fn execute_confirm_dialog_result(
+        &mut self,
+        win_id: WindowId,
+        hit: ConfirmDialogHit,
+        event_loop: &ActiveEventLoop,
+    ) {
+        let (pending_pane, pending_tab, pending_win, pending_paste) =
+            match self.windows.get_mut(&win_id) {
+                Some(ws) => (
+                    ws.pending_close_pane.take(),
+                    std::mem::take(&mut ws.pending_close_tab),
+                    std::mem::take(&mut ws.pending_close_window),
+                    ws.pending_paste_text.take(),
+                ),
+                None => return,
+            };
+        if hit != ConfirmDialogHit::Confirm {
+            self.request_redraw_win(win_id);
             return;
-        };
-        let res = pane.terminal.search(
-            &self.ui.search_bar.query,
-            self.ui.search_bar.use_regex,
-            self.ui.search_bar.case_insensitive,
-            1000,
-        );
-        self.ui.search_bar.set_matches(res);
-        if let Some(m) = self.ui.search_bar.current_match().cloned() {
-            let base = pane.terminal.screen().viewport_base_abs_row();
-            pane.terminal.viewport_scroll = base.saturating_sub(m.abs_row);
-            pane.terminal.selection = Some(Selection {
-                start_abs_row: m.abs_row,
-                start_col: m.start_col,
-                end_abs_row: m.abs_row,
-                end_col: m.end_col.saturating_sub(1),
-            });
+        }
+        if let Some(txt) = pending_paste {
+            let bracketed = self
+                .active_pane_in(win_id)
+                .is_some_and(|p| p.terminal.modes.bracketed_paste);
+            self.write_paste_raw(win_id, &txt, bracketed);
+        } else if pending_win {
+            self.close_window_now(win_id, event_loop);
+        } else if pending_tab {
+            self.close_active_tab_now(win_id, event_loop);
+        } else if let Some(pid) = pending_pane {
+            self.close_pane(win_id, pid, true, event_loop);
         }
     }
 
     fn handle_overlay_key(
         &mut self,
+        win_id: WindowId,
         event: &winit::event::KeyEvent,
         event_loop: &ActiveEventLoop,
     ) -> bool {
-        if self.ui.palette.open {
+        let (has_confirm, has_overview, has_palette, has_switcher, has_search) =
+            match self.windows.get(&win_id) {
+                Some(ws) => (
+                    ws.ui.confirm_dialog.is_some(),
+                    ws.ui.tab_overview.open,
+                    ws.ui.palette.open,
+                    ws.ui.switcher.open,
+                    ws.ui.search_bar.open,
+                ),
+                None => return false,
+            };
+
+        if has_confirm {
             match &event.logical_key {
                 Key::Named(NamedKey::Escape) => {
-                    self.ui.palette.open = false;
-                }
-                Key::Named(NamedKey::ArrowUp) => self.ui.palette.move_selection(-1),
-                Key::Named(NamedKey::ArrowDown) => self.ui.palette.move_selection(1),
-                Key::Named(NamedKey::Enter) => {
-                    if let Some(action) = self.ui.palette.accept() {
-                        self.execute_action(action, event_loop);
+                    if let Some(ws) = self.windows.get_mut(&win_id) {
+                        let _ = ws.ui.confirm_dialog_escape();
                     }
+                    self.execute_confirm_dialog_result(win_id, ConfirmDialogHit::Cancel, event_loop);
                 }
-                Key::Named(NamedKey::Backspace) => {
-                    self.ui.palette.query.pop();
-                    self.ui.palette.selected = 0;
+                Key::Named(NamedKey::Enter) => {
+                    let hit = self
+                        .windows
+                        .get_mut(&win_id)
+                        .and_then(|ws| ws.ui.confirm_dialog_enter())
+                        .map(|(h, _)| h)
+                        .unwrap_or(ConfirmDialogHit::Cancel);
+                    self.execute_confirm_dialog_result(win_id, hit, event_loop);
                 }
-                Key::Character(s) => {
-                    self.ui.palette.query.push_str(s);
-                    self.ui.palette.selected = 0;
+                Key::Named(NamedKey::Tab | NamedKey::ArrowLeft | NamedKey::ArrowRight) => {
+                    if let Some(ws) = self.windows.get_mut(&win_id)
+                        && let Some(d) = &mut ws.ui.confirm_dialog
+                    {
+                        d.toggle_selection();
+                    }
+                    self.request_redraw_win(win_id);
                 }
                 _ => {}
             }
-            self.request_redraw();
             return true;
         }
 
-        if self.ui.switcher.open {
+        if has_overview {
             match &event.logical_key {
                 Key::Named(NamedKey::Escape) => {
-                    self.ui.switcher.open = false;
+                    if let Some(ws) = self.windows.get_mut(&win_id) {
+                        ws.ui.tab_overview.open = false;
+                    }
                 }
-                Key::Named(NamedKey::ArrowUp) => self.ui.switcher.move_selection(-1),
-                Key::Named(NamedKey::ArrowDown) => self.ui.switcher.move_selection(1),
+                Key::Named(NamedKey::ArrowUp | NamedKey::ArrowLeft) => {
+                    if let Some(ws) = self.windows.get_mut(&win_id) {
+                        ws.ui.tab_overview_move(-1);
+                    }
+                }
+                Key::Named(NamedKey::ArrowDown | NamedKey::ArrowRight) => {
+                    if let Some(ws) = self.windows.get_mut(&win_id) {
+                        ws.ui.tab_overview_move(1);
+                    }
+                }
                 Key::Named(NamedKey::Enter) => {
-                    if let Some(target) = self.ui.switcher.accept() {
-                        match target {
-                            SwitcherTarget::LocalPane(pid) => {
-                                for (tidx, tab) in self.ui.layout.tabs.iter_mut().enumerate() {
-                                    let mut ids = Vec::new();
-                                    tab.root.collect_panes(&mut ids);
-                                    if ids.contains(&pid) {
-                                        tab.active_pane = pid;
-                                        self.ui.layout.active_tab = tidx;
-                                        break;
-                                    }
+                    if let Some(ws) = self.windows.get_mut(&win_id) {
+                        let _ = ws.ui.tab_overview_accept();
+                    }
+                    self.sync_pane_grid_sizes(win_id);
+                }
+                _ => {}
+            }
+            self.request_redraw_win(win_id);
+            return true;
+        }
+
+        if has_palette {
+            let mut accepted_cmd: Option<PaletteCommand> = None;
+            if let Some(ws) = self.windows.get_mut(&win_id) {
+                let unified =
+                    ws.ui.palette.show_all_entries || !ws.ui.palette.custom_entries.is_empty();
+                match &event.logical_key {
+                    Key::Named(NamedKey::Escape) => ws.ui.palette.open = false,
+                    Key::Named(NamedKey::ArrowUp) => {
+                        if unified {
+                            ws.ui.palette.move_selection_items(-1);
+                        } else {
+                            ws.ui.palette.move_selection(-1);
+                        }
+                    }
+                    Key::Named(NamedKey::ArrowDown) => {
+                        if unified {
+                            ws.ui.palette.move_selection_items(1);
+                        } else {
+                            ws.ui.palette.move_selection(1);
+                        }
+                    }
+                    Key::Named(NamedKey::Enter) => {
+                        accepted_cmd = if unified {
+                            ws.ui.palette.accept_command()
+                        } else {
+                            ws.ui.palette.accept().map(PaletteCommand::Builtin)
+                        };
+                    }
+                    Key::Named(NamedKey::Backspace) => {
+                        ws.ui.palette.query.pop();
+                        ws.ui.palette.selected = 0;
+                    }
+                    Key::Character(s) => {
+                        ws.ui.palette.query.push_str(s);
+                        ws.ui.palette.selected = 0;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(cmd) = accepted_cmd {
+                match cmd {
+                    PaletteCommand::Builtin(a) => {
+                        self.execute_palette_action_in(win_id, a, event_loop)
+                    }
+                    PaletteCommand::Ghostty { action, .. } => {
+                        let _ = execute_ghostty_action(self, win_id, action, event_loop);
+                    }
+                    PaletteCommand::Custom(entry) => {
+                        let _ = execute_ghostty_action(self, win_id, &entry.action, event_loop);
+                    }
+                }
+            }
+            self.request_redraw_win(win_id);
+            return true;
+        }
+
+        if has_switcher {
+            let mut accepted: Option<SwitcherTarget> = None;
+            if let Some(ws) = self.windows.get_mut(&win_id) {
+                match &event.logical_key {
+                    Key::Named(NamedKey::Escape) => ws.ui.switcher.open = false,
+                    Key::Named(NamedKey::ArrowUp) => ws.ui.switcher.move_selection(-1),
+                    Key::Named(NamedKey::ArrowDown) => ws.ui.switcher.move_selection(1),
+                    Key::Named(NamedKey::Enter) => accepted = ws.ui.switcher.accept(),
+                    Key::Named(NamedKey::Backspace) => {
+                        ws.ui.switcher.query.pop();
+                        ws.ui.switcher.selected = 0;
+                    }
+                    Key::Character(s) => {
+                        ws.ui.switcher.query.push_str(s);
+                        ws.ui.switcher.selected = 0;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(target) = accepted {
+                match target {
+                    SwitcherTarget::LocalPane(pid) => {
+                        if let Some(ws) = self.windows.get_mut(&win_id) {
+                            for (tidx, tab) in ws.ui.layout.tabs.iter_mut().enumerate() {
+                                let mut ids = Vec::new();
+                                tab.root.collect_panes(&mut ids);
+                                if ids.contains(&pid) {
+                                    tab.active_pane = pid;
+                                    ws.ui.layout.active_tab = tidx;
+                                    break;
                                 }
                             }
-                            SwitcherTarget::RemoteSession(sess) => {
-                                let pid = self.ui.layout.new_tab(&sess.name);
-                                self.spawn_local_pane(pid);
-                                self.attach_remote_session(pid, sess.session_id);
-                            }
-                            SwitcherTarget::SshHost(prof) => {
-                                let pid = self.ui.layout.new_tab(&prof.name);
-                                self.spawn_ssh_pane(pid, prof);
-                            }
                         }
-                        self.sync_pane_grid_sizes();
+                    }
+                    SwitcherTarget::RemoteSession(sess) => {
+                        let pid = self.alloc_pane_id();
+                        if let Some(ws) = self.windows.get_mut(&win_id) {
+                            let raw = ws.ui.layout.new_tab(&sess.name);
+                            Self::remap_pane_in_layout(&mut ws.ui.layout, raw, pid);
+                        }
+                        self.spawn_local_pane(win_id, pid, false, None);
+                        self.attach_remote_session(win_id, pid, sess.session_id);
+                    }
+                    SwitcherTarget::SshHost(prof) => {
+                        let pid = self.alloc_pane_id();
+                        if let Some(ws) = self.windows.get_mut(&win_id) {
+                            let raw = ws.ui.layout.new_tab(&prof.name);
+                            Self::remap_pane_in_layout(&mut ws.ui.layout, raw, pid);
+                        }
+                        self.spawn_ssh_pane(win_id, pid, prof);
                     }
                 }
-                Key::Named(NamedKey::Backspace) => {
-                    self.ui.switcher.query.pop();
-                    self.ui.switcher.selected = 0;
-                }
-                Key::Character(s) => {
-                    self.ui.switcher.query.push_str(s);
-                    self.ui.switcher.selected = 0;
-                }
-                _ => {}
+                self.sync_pane_grid_sizes(win_id);
             }
-            self.request_redraw();
+            self.request_redraw_win(win_id);
             return true;
         }
 
-        if self.ui.search_bar.open {
-            match &event.logical_key {
-                Key::Named(NamedKey::Escape) => {
-                    self.ui.search_bar.close_bar();
-                }
-                Key::Named(NamedKey::Enter) => {
-                    let step = if self.modifiers.shift_key() {
-                        self.ui.search_bar.step_prev().cloned()
-                    } else {
-                        self.ui.search_bar.step_next().cloned()
-                    };
-                    if let Some(m) = step {
-                        let pid = self.ui.layout.active_pane();
-                        if let Some(p) = self.panes.get_mut(&pid) {
-                            let base = p.terminal.screen().viewport_base_abs_row();
-                            p.terminal.viewport_scroll = base.saturating_sub(m.abs_row);
+        if has_search {
+            let mut need_refresh = false;
+            if let Some(ws) = self.windows.get_mut(&win_id) {
+                match &event.logical_key {
+                    Key::Named(NamedKey::Escape) => ws.ui.search_bar.close_bar(),
+                    Key::Named(NamedKey::Enter) => {
+                        let step = if ws.modifiers.shift_key() {
+                            ws.ui.search_bar.step_prev().cloned()
+                        } else {
+                            ws.ui.search_bar.step_next().cloned()
+                        };
+                        if let Some(m) = step {
+                            let pid = ws.ui.layout.active_pane();
+                            if let Some(p) = ws.panes.get_mut(&pid) {
+                                let base = p.terminal.screen().viewport_base_abs_row();
+                                p.terminal.viewport_scroll = base.saturating_sub(m.abs_row);
+                            }
                         }
                     }
+                    Key::Named(NamedKey::Backspace) => {
+                        ws.ui.search_bar.query.pop();
+                        need_refresh = true;
+                    }
+                    Key::Character(s) => {
+                        ws.ui.search_bar.query.push_str(s);
+                        need_refresh = true;
+                    }
+                    _ => {}
                 }
-                Key::Named(NamedKey::Backspace) => {
-                    self.ui.search_bar.query.pop();
-                    self.refresh_search_matches();
-                }
-                Key::Character(s) => {
-                    self.ui.search_bar.query.push_str(s);
-                    self.refresh_search_matches();
-                }
-                _ => {}
             }
-            self.request_redraw();
+            if need_refresh {
+                self.refresh_search_matches(win_id);
+            } else {
+                self.request_redraw_win(win_id);
+            }
             return true;
         }
 
         false
     }
+
+    fn process_terminal_side_effects(&mut self, win_id: WindowId, pane_id: PaneId) {
+        let mut osc52_write: Option<Vec<u8>> = None;
+        let mut osc52_read_sel: Option<u8> = None;
+        let mut notifications: Vec<(String, String)> = Vec::new();
+        let mut bell_fired = false;
+        let mut progress_update: Option<Option<ProgressState>> = None;
+        let mut pointer_update: Option<Option<String>> = None;
+        let mut cmd_finish_msg: Option<(String, bool)> = None;
+        let mut sync_active = false;
+        let custom_title = self.config.window_title.is_some();
+        let mut active_title_update: Option<String> = None;
+        let now = Instant::now();
+        let finish_after = Duration::from_millis(self.config.notify_on_command_finish_after_ms);
+        let abnormal_after = Duration::from_millis(self.config.abnormal_command_exit_runtime);
+
+        if let Some(ws) = self.windows.get_mut(&win_id)
+            && let Some(pane) = ws.panes.get_mut(&pane_id)
+        {
+            if self.config.scroll_to_bottom_on_output {
+                pane.terminal.viewport_scroll = 0;
+            }
+            if let Some((_, bytes)) = pane.terminal.pending_clipboard.take() {
+                osc52_write = Some(bytes);
+            }
+            if let Some(sel) = pane.terminal.pending_clipboard_read.take() {
+                osc52_read_sel = Some(sel);
+            }
+            if !pane.terminal.pending_notifications.is_empty() {
+                notifications = std::mem::take(&mut pane.terminal.pending_notifications);
+            }
+            if pane.terminal.bell_count != pane.last_bell_count {
+                pane.last_bell_count = pane.terminal.bell_count;
+                bell_fired = true;
+            }
+            if pane.terminal.pointer_shape != pane.last_pointer_shape {
+                pane.last_pointer_shape = pane.terminal.pointer_shape.clone();
+                pointer_update = Some(pane.terminal.pointer_shape.clone());
+            }
+            if self.config.progress_style {
+                let mapped = pane.terminal.progress.and_then(|p| match p {
+                    ProgressReport::Hidden => None,
+                    ProgressReport::Normal(v) => Some(ProgressState::Normal(v)),
+                    ProgressReport::Error(v) => Some(ProgressState::Error(v)),
+                    ProgressReport::Indeterminate => Some(ProgressState::Indeterminate),
+                    ProgressReport::Paused(v) => Some(ProgressState::Paused(v)),
+                });
+                progress_update = Some(mapped);
+            }
+            if let Some(last_block) = pane.terminal.prompts.blocks().last() {
+                if last_block.output_start_row.is_some() && last_block.end_row.is_none() {
+                    if pane.active_cmd_block_id != Some(last_block.id) {
+                        pane.active_cmd_block_id = Some(last_block.id);
+                        pane.active_cmd_started_at = Some(now);
+                    }
+                } else if last_block.end_row.is_some()
+                    && last_block.id != pane.last_notified_cmd_id
+                    && pane.active_cmd_block_id == Some(last_block.id)
+                {
+                    let elapsed = pane
+                        .active_cmd_started_at
+                        .map(|t| now.saturating_duration_since(t))
+                        .unwrap_or_default();
+                    pane.active_cmd_block_id = None;
+                    pane.active_cmd_started_at = None;
+                    pane.last_notified_cmd_id = last_block.id;
+                    let exit = last_block.exit_code.unwrap_or(0);
+                    if elapsed >= finish_after {
+                        let abnormal = exit != 0 && elapsed >= abnormal_after;
+                        let body = if abnormal {
+                            format!("Command exited with status {exit} ({:.1}s)", elapsed.as_secs_f32())
+                        } else {
+                            format!("Command finished ({:.1}s)", elapsed.as_secs_f32())
+                        };
+                        cmd_finish_msg = Some((body, abnormal));
+                    }
+                }
+            }
+            sync_active = pane.terminal.modes.sync_output;
+            if !custom_title
+                && pane_id == ws.ui.layout.active_pane()
+                && ws.window_title_override.is_none()
+            {
+                active_title_update = Some(pane.terminal.title.clone());
+            }
+        }
+
+        // Enforce OSC 52 clipboard write policy & byte limit.
+        if let Some(raw_bytes) = osc52_write {
+            let allow_write = matches!(
+                self.config.clipboard_write.trim().to_ascii_lowercase().as_str(),
+                "allow" | "true" | "ask"
+            );
+            if allow_write {
+                let decoded = base64_decode(&raw_bytes).unwrap_or(raw_bytes);
+                if decoded.len() <= self.config.clipboard_write_limit_bytes
+                    && let Ok(text) = String::from_utf8(decoded)
+                {
+                    set_clipboard_text(&text);
+                }
+            }
+        }
+
+        // Enforce OSC 52 clipboard read policy.
+        if let Some(sel) = osc52_read_sel {
+            let allow_read = matches!(
+                self.config.clipboard_read.trim().to_ascii_lowercase().as_str(),
+                "allow" | "true"
+            );
+            if allow_read
+                && let Some(text) = get_clipboard_text()
+            {
+                let b64 = base64_encode(text.as_bytes());
+                let reply = format!("\x1b]52;{};{b64}\x1b\\", sel as char);
+                let sync_conn = self.sync_conn.as_ref();
+                if let Some(ws) = self.windows.get(&win_id)
+                    && let Some(pane) = ws.panes.get(&pane_id)
+                {
+                    Self::send_backend_bytes(&pane.backend, sync_conn, reply.as_bytes());
+                }
+            }
+        }
+
+        // OSC 9 / 777 desktop notifications.
+        if !notifications.is_empty() && self.config.desktop_notifications {
+            for (title, body) in notifications {
+                let t = if title.is_empty() { "Phantom" } else { &title };
+                send_desktop_notification(t, &body);
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    ws.ui.show_toast(format!("{t}: {body}"), 3.0);
+                }
+            }
+        }
+
+        if bell_fired {
+            self.trigger_bell(win_id);
+        }
+
+        if let Some((body, _abnormal)) = cmd_finish_msg {
+            let mode = self
+                .config
+                .notify_on_command_finish
+                .trim()
+                .to_ascii_lowercase();
+            let unfocused = self.windows.get(&win_id).is_some_and(|w| !w.focused);
+            let should_notify = mode == "always" || (mode == "unfocused" && unfocused);
+            if should_notify {
+                for act in &self.config.notify_on_command_finish_action.clone() {
+                    if act == "bell" {
+                        self.trigger_bell(win_id);
+                    } else if act == "notify" {
+                        if self.config.desktop_notifications {
+                            send_desktop_notification("Phantom", &body);
+                        }
+                        if let Some(ws) = self.windows.get_mut(&win_id) {
+                            ws.ui.show_toast(body.clone(), 3.0);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(ws) = self.windows.get_mut(&win_id) {
+            if let Some(prog) = progress_update {
+                ws.ui.progress = prog;
+            }
+            if let Some(ptr) = pointer_update {
+                let icon = ptr
+                    .as_deref()
+                    .map(map_pointer_shape)
+                    .unwrap_or(CursorIcon::Text);
+                ws.window.set_cursor(icon);
+            }
+            if let Some(title) = active_title_update {
+                let prefix = if ws.bell_title_marker { "🔔 " } else { "" };
+                ws.window.set_title(&format!("{prefix}Phantom — {title}"));
+            }
+            if sync_active {
+                if ws.sync_output_deadline.is_none() {
+                    ws.sync_output_deadline = Some(now + SYNC_OUTPUT_TIMEOUT);
+                }
+            } else {
+                ws.sync_output_deadline = None;
+                ws.window.request_redraw();
+            }
+        }
+    }
+
+    fn trigger_bell(&mut self, win_id: WindowId) {
+        let features = self.config.bell_features.clone();
+        if features.iter().any(|f| f == "system") {
+            #[cfg(target_os = "macos")]
+            macos_menu::beep();
+        }
+        if features.iter().any(|f| f == "audio") {
+            play_bell_audio(
+                self.config.bell_audio_path.as_deref(),
+                self.config.bell_audio_volume,
+            );
+        }
+        if let Some(ws) = self.windows.get_mut(&win_id) {
+            if features.iter().any(|f| f == "attention") {
+                ws.window
+                    .request_user_attention(Some(UserAttentionType::Informational));
+            }
+            if features.iter().any(|f| f == "title") {
+                ws.bell_title_marker = true;
+            }
+            if features.iter().any(|f| f == "border") {
+                ws.ui.show_toast("Bell", 0.9);
+            }
+        }
+    }
 }
 
 impl ApplicationHandler<AppEvent> for PhantomApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
-        if self.window.is_none() {
-            let init_title = self.config.window_title.as_deref().unwrap_or("Phantom");
-            #[allow(unused_mut)]
-            let mut attrs = Window::default_attributes()
-                .with_title(init_title)
-                .with_decorations(!matches!(
-                    self.config.window_decoration.as_str(),
-                    "none" | "false"
-                ))
-                .with_maximized(self.config.maximize)
-                .with_inner_size(winit::dpi::LogicalSize::new(
-                    self.default_window_size.0,
-                    self.default_window_size.1,
-                ));
-            #[cfg(target_os = "macos")]
-            {
-                attrs = attrs
-                    .with_has_shadow(self.config.macos_window_shadow)
-                    .with_option_as_alt(parse_option_as_alt(&self.config.macos_option_as_alt));
-                match self.config.macos_titlebar_style.as_str() {
-                    "hidden" => attrs = attrs.with_titlebar_hidden(true),
-                    "transparent" | "tabs" => attrs = attrs.with_titlebar_transparent(true),
-                    _ => {}
-                }
-                if self.config.macos_window_buttons == "hidden" {
-                    attrs = attrs.with_titlebar_buttons_hidden(true);
-                }
-            }
-            #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-            if let Ok(icon) = winit::window::Icon::from_rgba(WINDOW_ICON_RGBA.to_vec(), 64, 64) {
-                attrs = attrs.with_window_icon(Some(icon));
-            }
-            if let Ok(win) = event_loop.create_window(attrs) {
-                win.set_ime_allowed(true);
-                if let (Some(px), Some(py)) =
-                    (self.config.window_position_x, self.config.window_position_y)
-                {
-                    win.set_outer_position(winit::dpi::LogicalPosition::new(px, py));
-                }
-                if self.config.fullscreen {
-                    win.set_fullscreen(Some(Fullscreen::Borderless(None)));
-                }
-                let win = Arc::new(win);
-                self.window = Some(win.clone());
-            }
-        }
         #[cfg(target_os = "macos")]
         if self.mac_menu.is_none() {
             self.mac_menu = macos_menu::install_menu_bar();
-            self.sync_menu_checks();
         }
-        if self.renderer.is_none()
-            && let Some(win) = self.window.clone()
-        {
-            let sz = win.inner_size();
-            let scale = win.scale_factor() as f32;
-            match Renderer::new(
-                win.clone(),
-                sz.width,
-                sz.height,
-                &self.config.font_family,
-                self.config.font_size,
-                scale,
-            ) {
-                Ok(mut r) => {
-                    if self.shader_enabled {
-                        r.enable_default_post_shader(true);
-                    }
-                    self.renderer = Some(r);
-                    self.apply_config_to_ui_and_renderer();
-                    if (self.config.window_width > 0 || self.config.window_height > 0)
-                        && let Some(renderer) = &self.renderer
-                    {
-                        let m = renderer.atlas.metrics();
-                        let s = win.scale_factor();
-                        let target_w = if self.config.window_width > 0 {
-                            (self.config.window_width as f64) * (m.cell_w as f64 / s)
-                                + (self.config.padding_x as f64) * 2.0
-                        } else {
-                            self.default_window_size.0
-                        };
-                        let target_h = if self.config.window_height > 0 {
-                            (self.config.window_height as f64) * (m.cell_h as f64 / s)
-                                + (self.config.padding_y as f64) * 2.0
-                        } else {
-                            self.default_window_size.1
-                        };
-                        self.default_window_size = (target_w.max(320.0), target_h.max(200.0));
-                        let _ = win.request_inner_size(winit::dpi::LogicalSize::new(
-                            self.default_window_size.0,
-                            self.default_window_size.1,
-                        ));
-                    }
-                    self.sync_pane_grid_sizes();
-                    win.request_redraw();
+
+        if !self.initial_window_created {
+            self.initial_window_created = true;
+            let force_open = matches!(
+                self.startup_action.as_deref(),
+                Some("new_window" | "new_tab" | "toggle_quick_terminal")
+            );
+            if self.config.initial_window || force_open {
+                let wid = self.create_window_internal(event_loop, None, None);
+                if let (Some(wid), Some(action)) = (wid, self.startup_action.take())
+                    && action == "toggle_quick_terminal"
+                {
+                    self.toggle_quick_terminal_in(wid);
                 }
-                Err(e) => {
-                    warn!("wgpu init failed: {e}");
+            }
+        } else {
+            // Mobile resume: recreate GPU surfaces if dropped in `suspended`.
+            let ids: Vec<WindowId> = self.window_order.clone();
+            for wid in ids {
+                let needs_renderer = self
+                    .windows
+                    .get(&wid)
+                    .is_some_and(|ws| ws.renderer.is_none());
+                if needs_renderer && let Some(ws) = self.windows.get_mut(&wid) {
+                    let sz = ws.window.inner_size();
+                    let scale = ws.window.scale_factor() as f32;
+                    if let Ok(r) = Renderer::new(
+                        ws.window.clone(),
+                        sz.width,
+                        sz.height,
+                        &self.config.font_family,
+                        ws.window_font_size,
+                        scale,
+                    ) {
+                        ws.renderer = Some(r);
+                    }
+                    self.apply_config_to_window(wid);
                 }
             }
         }
     }
 
     fn suspended(&mut self, _event_loop: &ActiveEventLoop) {
-        // Release GPU surface on mobile background transition while keeping terminal & sync state alive.
-        self.renderer = None;
+        for ws in self.windows.values_mut() {
+            ws.renderer = None;
+        }
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::PtyData { pane_id, bytes } => {
-                let custom_title = self.config.window_title.is_some();
-                let scroll_output = self.config.scroll_to_bottom_on_output;
-                if let Some(pane) = self.panes.get_mut(&pane_id) {
+                let Some(&win_id) = self.pane_to_win.get(&pane_id) else {
+                    return;
+                };
+                let sync_conn = self.sync_conn.as_ref();
+                if let Some(ws) = self.windows.get_mut(&win_id)
+                    && let Some(pane) = ws.panes.get_mut(&pane_id)
+                {
                     pane.terminal.feed(&bytes);
                     let replies = std::mem::take(&mut pane.terminal.pending_replies);
                     for reply in replies {
-                        Self::send_backend_bytes(&pane.backend, self.sync_conn.as_ref(), &reply);
+                        Self::send_backend_bytes(&pane.backend, sync_conn, &reply);
                     }
-                    if scroll_output {
-                        pane.terminal.viewport_scroll = 0;
-                    }
-                    if !custom_title && let Some(win) = &self.window {
-                        let active = self.ui.layout.active_pane();
-                        if pane_id == active {
-                            win.set_title(&format!("Phantom — {}", pane.terminal.title));
-                        }
-                    }
-                    self.request_redraw();
                 }
+                self.process_terminal_side_effects(win_id, pane_id);
             }
             AppEvent::PtyExited { pane_id } => {
+                let Some(&win_id) = self.pane_to_win.get(&pane_id) else {
+                    return;
+                };
                 if self.config.wait_after_command {
-                    if let Some(pane) = self.panes.get_mut(&pane_id) {
+                    if let Some(ws) = self.windows.get_mut(&win_id)
+                        && let Some(pane) = ws.panes.get_mut(&pane_id)
+                    {
                         pane.backend = PaneBackend::Disconnected;
                         pane.terminal
                             .feed(b"\r\n[Process exited -- close pane to dismiss]\r\n");
-                        self.request_redraw();
+                        ws.window.request_redraw();
                     }
                 } else {
-                    self.close_pane(pane_id, false, event_loop);
+                    self.close_pane(win_id, pane_id, false, event_loop);
                 }
             }
             AppEvent::ConfigReloaded(new_cfg) => {
-                self.default_font_size = new_cfg.font_size;
-                self.config = *new_cfg;
-                self.apply_config_to_ui_and_renderer();
-                self.request_redraw();
+                self.apply_reloaded_config(*new_cfg);
+                if let Some(wid) = self.active_window {
+                    self.maybe_toast_app_notification(
+                        wid,
+                        "config-reload",
+                        "Reloaded configuration",
+                    );
+                }
             }
             AppEvent::SyncConnected { conn } => {
                 info!("Connected to phantomd sync daemon");
                 self.sync_conn = Some(conn);
-                if let Some(sid) = self.opts.attach_session {
-                    let active = self.ui.layout.active_pane();
-                    self.attach_remote_session(active, sid);
+                if let (Some(sid), Some(wid)) = (self.opts.attach_session, self.active_window)
+                    && let Some(pid) = self.windows.get(&wid).map(|w| w.ui.layout.active_pane())
+                {
+                    self.attach_remote_session(wid, pid, sid);
                 }
-                self.request_redraw();
+                for ws in self.windows.values() {
+                    ws.window.request_redraw();
+                }
             }
             AppEvent::SyncIncoming(msg) => match msg {
                 SyncMessage::StateSync { entries } => {
                     let applied = self.state_store.merge(entries);
+                    let mut theme_changed = false;
                     for entry in applied {
                         if entry.namespace == Namespace::Theme
                             && entry.key == "active"
@@ -1860,41 +3136,49 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
                             && let Some(theme) = by_name(&name)
                         {
                             self.config.theme = theme;
+                            theme_changed = true;
                         }
                     }
-                    self.request_redraw();
+                    if theme_changed {
+                        self.apply_config_to_all_windows();
+                    }
                 }
                 SyncMessage::ListSessionsResp { sessions } => {
                     self.remote_sessions = sessions;
-                    self.request_redraw();
                 }
                 SyncMessage::SessionSnapshot {
                     session_id,
                     lz4_vt_snapshot,
                 } => {
                     if let Some(&pid) = self.remote_to_pane.get(&session_id)
-                        && let Some(pane) = self.panes.get_mut(&pid)
+                        && let Some(&wid) = self.pane_to_win.get(&pid)
+                        && let Some(ws) = self.windows.get_mut(&wid)
+                        && let Some(pane) = ws.panes.get_mut(&pid)
                     {
                         let _ = pane.terminal.apply_snapshot(&lz4_vt_snapshot);
-                        self.request_redraw();
+                        ws.window.request_redraw();
                     }
                 }
                 SyncMessage::PtyOutput {
                     session_id, bytes, ..
                 } => {
                     if let Some(&pid) = self.remote_to_pane.get(&session_id)
-                        && let Some(pane) = self.panes.get_mut(&pid)
+                        && let Some(&wid) = self.pane_to_win.get(&pid)
+                        && let Some(ws) = self.windows.get_mut(&wid)
+                        && let Some(pane) = ws.panes.get_mut(&pid)
                     {
                         pane.terminal.feed(&bytes);
-                        self.request_redraw();
+                        ws.window.request_redraw();
                     }
                 }
                 SyncMessage::SessionClosed { session_id, .. } => {
                     if let Some(&pid) = self.remote_to_pane.get(&session_id)
-                        && let Some(pane) = self.panes.get_mut(&pid)
+                        && let Some(&wid) = self.pane_to_win.get(&pid)
+                        && let Some(ws) = self.windows.get_mut(&wid)
+                        && let Some(pane) = ws.panes.get_mut(&pid)
                     {
                         pane.terminal.feed(b"\r\n[remote session exited]\r\n");
-                        self.request_redraw();
+                        ws.window.request_redraw();
                     }
                 }
                 _ => {}
@@ -1904,10 +3188,19 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
                 self.sync_conn = None;
             }
             AppEvent::MenuAction(action) => {
-                self.execute_menu_action(action, event_loop);
+                if let Some(wid) = self.active_window.or_else(|| self.window_order.last().copied())
+                {
+                    self.execute_menu_action_in(wid, action, event_loop);
+                } else if matches!(action, MenuAction::NewWindow) {
+                    self.request_new_window(None, None, event_loop);
+                } else if matches!(action, MenuAction::Quit) {
+                    self.shutdown_and_exit(event_loop);
+                }
             }
             AppEvent::Redraw => {
-                self.request_redraw();
+                for ws in self.windows.values() {
+                    ws.window.request_redraw();
+                }
             }
         }
     }
@@ -1915,553 +3208,96 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
     fn window_event(
         &mut self,
         event_loop: &ActiveEventLoop,
-        _window_id: WindowId,
+        window_id: WindowId,
         event: WindowEvent,
     ) {
+        if !self.windows.contains_key(&window_id) {
+            return;
+        }
         match event {
-            WindowEvent::CloseRequested => self.shutdown_and_exit(event_loop),
+            WindowEvent::CloseRequested => self.request_close_window(window_id, event_loop),
             WindowEvent::Focused(f) => {
-                self.focused = f;
-                self.cursor_blink_on = true;
-                if f {
-                    self.update_ime_cursor_area();
-                }
-                self.request_redraw();
-            }
-            WindowEvent::Occluded(false) => {
-                self.request_redraw();
-            }
-            WindowEvent::Resized(size) => {
-                if let Some(r) = &mut self.renderer {
-                    r.resize(size.width, size.height);
-                }
-                self.sync_pane_grid_sizes();
-                self.request_redraw();
-            }
-            WindowEvent::ScaleFactorChanged { .. } => {
-                self.apply_font_reconfigure();
-                self.request_redraw();
-            }
-            WindowEvent::ModifiersChanged(m) => {
-                self.modifiers = m.state();
-            }
-            WindowEvent::Ime(ime) => match ime {
-                Ime::Enabled => {
-                    self.ime_preedit.clear();
-                    self.ime_cursor = None;
-                }
-                Ime::Preedit(text, cursor) => {
-                    self.ime_preedit = text;
-                    self.ime_cursor = cursor;
-                    self.update_ime_cursor_area();
-                    self.request_redraw();
-                }
-                Ime::Commit(text) => {
-                    self.ime_preedit.clear();
-                    self.ime_cursor = None;
-                    if self.ui.palette.open {
-                        self.ui.palette.query.push_str(&text);
-                        self.ui.palette.selected = 0;
-                    } else if self.ui.switcher.open {
-                        self.ui.switcher.query.push_str(&text);
-                        self.ui.switcher.selected = 0;
-                    } else if self.ui.search_bar.open {
-                        self.ui.search_bar.query.push_str(&text);
-                        self.refresh_search_matches();
-                    } else {
-                        self.write_to_active_pane(text.as_bytes());
+                let mut hide_quick = false;
+                let sync_conn = self.sync_conn.as_ref();
+                if let Some(ws) = self.windows.get_mut(&window_id) {
+                    let changed = ws.focused != f;
+                    ws.focused = f;
+                    if f {
+                        self.active_window = Some(window_id);
+                        ws.bell_title_marker = false;
                     }
-                    self.update_ime_cursor_area();
-                    self.request_redraw();
-                }
-                Ime::Disabled => {
-                    self.ime_preedit.clear();
-                    self.ime_cursor = None;
-                    self.request_redraw();
-                }
-            },
-            WindowEvent::KeyboardInput { event, .. } => {
-                let kind = match event.state {
-                    ElementState::Pressed => {
-                        if event.repeat {
-                            KeyEventKind::Repeat
-                        } else {
-                            KeyEventKind::Press
-                        }
-                    }
-                    ElementState::Released => KeyEventKind::Release,
-                };
-
-                if kind == KeyEventKind::Press {
-                    if self.config.mouse_hide_while_typing
-                        && let Some(win) = &self.window
-                    {
-                        win.set_cursor_visible(false);
-                    }
-
-                    if self.try_dispatch_config_keybind(&event, event_loop) {
-                        return;
-                    }
-
-                    let cmd = if cfg!(target_os = "macos") {
-                        self.modifiers.super_key()
-                    } else {
-                        self.modifiers.control_key() && self.modifiers.shift_key()
-                    };
-
-                    if cmd && !self.config.keybinds_cleared {
-                        #[cfg(not(target_os = "macos"))]
-                        if let Key::Character(c) = &event.logical_key {
-                            let low = c.to_ascii_lowercase();
-                            match low.as_str() {
-                                "t" => {
-                                    self.execute_action(PaletteAction::NewTab, event_loop);
-                                    return;
-                                }
-                                "w" => {
-                                    self.execute_action(PaletteAction::ClosePane, event_loop);
-                                    return;
-                                }
-                                "d" => {
-                                    let act = if self.modifiers.shift_key() {
-                                        PaletteAction::SplitVertical
-                                    } else {
-                                        PaletteAction::SplitHorizontal
-                                    };
-                                    self.execute_action(act, event_loop);
-                                    return;
-                                }
-                                "p" if self.modifiers.shift_key() => {
-                                    self.ui.palette.toggle();
-                                    self.request_redraw();
-                                    return;
-                                }
-                                "f" => {
-                                    self.ui.search_bar.open_bar();
-                                    self.request_redraw();
-                                    return;
-                                }
-                                "k" => {
-                                    let act = if self.modifiers.shift_key() {
-                                        PaletteAction::SessionSwitcher
-                                    } else {
-                                        PaletteAction::ClearScreen
-                                    };
-                                    self.execute_action(act, event_loop);
-                                    return;
-                                }
-                                "," | "<" if self.modifiers.shift_key() => {
-                                    self.execute_action(PaletteAction::ReloadConfig, event_loop);
-                                    return;
-                                }
-                                "q" => {
-                                    self.shutdown_and_exit(event_loop);
-                                    return;
-                                }
-                                "c" => {
-                                    self.copy_selection_from_active();
-                                    return;
-                                }
-                                "v" => {
-                                    if let Some(txt) = get_clipboard_text() {
-                                        self.paste_text_into_active(&txt);
-                                    }
-                                    return;
-                                }
-                                "=" | "+" => {
-                                    self.execute_action(PaletteAction::ZoomIn, event_loop);
-                                    return;
-                                }
-                                "-" => {
-                                    self.execute_action(PaletteAction::ZoomOut, event_loop);
-                                    return;
-                                }
-                                "0" => {
-                                    self.execute_action(PaletteAction::ResetZoom, event_loop);
-                                    return;
-                                }
-                                _ => {}
+                    if changed {
+                        let seq = if f { b"\x1b[I" } else { b"\x1b[O" };
+                        for pane in ws.panes.values() {
+                            if pane.terminal.modes.focus_events {
+                                Self::send_backend_bytes(&pane.backend, sync_conn, seq);
                             }
                         }
-                        if let Key::Character(c) = &event.logical_key {
-                            match c.as_str() {
-                                "+" => {
-                                    self.execute_action(PaletteAction::ZoomIn, event_loop);
-                                    return;
-                                }
-                                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" => {
-                                    if let Ok(n) = c.parse::<usize>() {
-                                        self.ui.layout.select_tab(n - 1);
-                                        self.sync_pane_grid_sizes();
-                                        self.sync_menu_checks();
-                                        self.request_redraw();
-                                        return;
-                                    }
-                                }
-                                "9" => {
-                                    let last = self.ui.layout.tabs.len().saturating_sub(1);
-                                    self.ui.layout.select_tab(last);
-                                    self.sync_pane_grid_sizes();
-                                    self.sync_menu_checks();
-                                    self.request_redraw();
-                                    return;
-                                }
-                                _ => {}
-                            }
-                        } else if matches!(event.logical_key, Key::Named(NamedKey::ArrowUp))
-                            && !self.modifiers.alt_key()
-                            && !self.modifiers.control_key()
-                        {
-                            self.execute_action(PaletteAction::JumpPrevPrompt, event_loop);
-                            return;
-                        } else if matches!(event.logical_key, Key::Named(NamedKey::ArrowDown))
-                            && !self.modifiers.alt_key()
-                            && !self.modifiers.control_key()
-                        {
-                            self.execute_action(PaletteAction::JumpNextPrompt, event_loop);
-                            return;
-                        } else if matches!(event.logical_key, Key::Named(NamedKey::Enter))
-                            && !self.modifiers.shift_key()
-                        {
-                            self.execute_menu_action(MenuAction::ToggleFullScreen, event_loop);
-                            return;
-                        }
                     }
-
-                    if !self.ime_preedit.is_empty() && !cmd {
-                        return;
-                    }
-
-                    if self.handle_overlay_key(&event, event_loop) {
-                        return;
+                    if !f && ws.quick_terminal && self.config.quick_terminal_autohide {
+                        hide_quick = true;
                     }
                 }
-
-                if !self.ime_preedit.is_empty() && kind != KeyEventKind::Release {
-                    return;
+                #[cfg(target_os = "macos")]
+                if self.config.macos_auto_secure_input && self.secure_input != f {
+                    self.secure_input = f;
+                    macos_menu::set_secure_input(f);
                 }
-
-                if kind != KeyEventKind::Release
-                    && let Key::Character(s) = &event.logical_key
-                    && s.chars().count() > 1
-                    && !self.modifiers.control_key()
-                    && !self.modifiers.alt_key()
-                    && !self.modifiers.super_key()
-                    && !self.ui.mobile_bar.ctrl_armed
-                    && !self.ui.mobile_bar.alt_armed
-                {
-                    let kitty_forces_csi_u = self
-                        .panes
-                        .get(&self.ui.layout.active_pane())
-                        .is_some_and(|p| {
-                            p.terminal.kitty_keyboard_flags().contains(
-                                phantom_vt::protocols::KittyKeyboardFlags::REPORT_ALL_KEYS,
-                            )
-                        });
-                    if !kitty_forces_csi_u {
-                        self.write_to_active_pane(s.as_bytes());
-                        return;
-                    }
-                }
-
-                if let Some(term_key) = winit_to_term_key(&event.logical_key) {
-                    let mut mods = winit_mods_to_term_mods(self.modifiers);
-                    if self.ui.mobile_bar.ctrl_armed {
-                        mods.insert(KeyMods::CTRL);
-                        if kind == KeyEventKind::Press {
-                            self.ui.mobile_bar.ctrl_armed = false;
-                        }
-                    }
-                    if self.ui.mobile_bar.alt_armed {
-                        mods.insert(KeyMods::ALT);
-                        if kind == KeyEventKind::Press {
-                            self.ui.mobile_bar.alt_armed = false;
-                        }
-                    }
-
-                    let (kitty_flags, app_cursor) = self
-                        .panes
-                        .get(&self.ui.layout.active_pane())
-                        .map(|p| {
-                            (
-                                p.terminal.kitty_keyboard_flags(),
-                                p.terminal.modes.app_cursor_keys,
-                            )
-                        })
-                        .unwrap_or_default();
-                    if let Some(bytes) =
-                        encode_key_event(term_key, mods, kind, kitty_flags, app_cursor)
-                    {
-                        self.write_to_active_pane(&bytes);
-                    }
-                }
-            }
-            WindowEvent::CursorMoved { position, .. } => {
-                self.mouse_pos = (position.x as f32, position.y as f32);
-                if self.config.mouse_hide_while_typing
-                    && let Some(win) = &self.window
-                {
-                    win.set_cursor_visible(true);
-                }
-                if !self.selecting && self.config.focus_follows_mouse {
-                    let prev_pane = self.ui.layout.active_pane();
-                    self.focus_pane_at(self.mouse_pos.0, self.mouse_pos.1);
-                    if self.ui.layout.active_pane() != prev_pane {
-                        self.request_redraw();
-                    }
-                }
-                if self.selecting
-                    && let Some((col, row, abs_row)) =
-                        self.hit_test_cell(self.mouse_pos.0, self.mouse_pos.1)
-                {
-                    let pid = self.ui.layout.active_pane();
-                    if let Some(pane) = self.panes.get_mut(&pid) {
-                        let _ = row;
-                        if let Some(sel) = &mut pane.terminal.selection {
-                            sel.end_abs_row = abs_row;
-                            sel.end_col = col;
-                            self.request_redraw();
-                        }
-                    }
-                }
-            }
-            WindowEvent::MouseInput {
-                state,
-                button: MouseButton::Left,
-                ..
-            } => {
-                if state == ElementState::Pressed {
-                    let (mx, my) = self.mouse_pos;
-                    // Check MobileBar tap if visible
-                    if self.ui.mobile_bar.visible
-                        && let Some(r) = &self.renderer
-                    {
-                        let (vw, vh) = r.viewport_size();
-                        let scale = self
-                            .window
-                            .as_ref()
-                            .map(|w| w.scale_factor() as f32)
-                            .unwrap_or(1.0);
-                        let dl = self.ui.build_draw_list(
-                            vw as f32,
-                            vh as f32,
-                            scale,
-                            &self.config.theme,
-                            self.config.padding_x,
-                            self.config.padding_y,
-                        );
-                        if let Some(k) =
-                            self.ui
-                                .mobile_bar
-                                .hit_test(mx, my, vw as f32, dl.mobile_bar_y, scale)
-                        {
-                            match k {
-                                MobileKey::CtrlToggle => {
-                                    self.ui.mobile_bar.ctrl_armed = !self.ui.mobile_bar.ctrl_armed
-                                }
-                                MobileKey::AltToggle => {
-                                    self.ui.mobile_bar.alt_armed = !self.ui.mobile_bar.alt_armed
-                                }
-                                MobileKey::Paste => {
-                                    if let Some(txt) = get_clipboard_text() {
-                                        self.write_to_active_pane(txt.as_bytes());
-                                    }
-                                }
-                                other => {
-                                    if let Some(bytes) = MobileBar::key_bytes(other) {
-                                        self.write_to_active_pane(bytes);
-                                    }
-                                }
-                            }
-                            self.request_redraw();
-                            return;
-                        }
-                    }
-
-                    // Focus clicked pane & start text selection
-                    self.focus_pane_at(mx, my);
-                    if let Some((col, _, abs_row)) = self.hit_test_cell(mx, my) {
-                        let pid = self.ui.layout.active_pane();
-                        if let Some(pane) = self.panes.get_mut(&pid) {
-                            pane.terminal.selection = Some(Selection {
-                                start_abs_row: abs_row,
-                                start_col: col,
-                                end_abs_row: abs_row,
-                                end_col: col,
-                            });
-                            self.selecting = true;
-                            self.request_redraw();
-                        }
+                if hide_quick {
+                    if let Some(ws) = self.windows.get_mut(&window_id) {
+                        ws.quick_terminal = false;
+                        ws.window.set_visible(false);
                     }
                 } else {
-                    self.selecting = false;
-                    if matches!(self.config.copy_on_select.as_str(), "true" | "clipboard") {
-                        self.copy_selection_from_active();
+                    self.cursor_blink_on = true;
+                    self.apply_font_reconfigure(window_id);
+                    if f {
+                        self.update_ime_cursor_area(window_id);
                     }
+                    self.sync_menu_checks(window_id);
+                    self.request_redraw_win(window_id);
                 }
+            }
+            WindowEvent::ThemeChanged(theme) => {
+                self.update_system_dark_mode(matches!(theme, winit::window::Theme::Dark));
+            }
+            WindowEvent::Occluded(false) => self.request_redraw_win(window_id),
+            WindowEvent::Resized(size) => {
+                if let Some(ws) = self.windows.get_mut(&window_id)
+                    && let Some(r) = &mut ws.renderer
+                {
+                    r.resize(size.width, size.height);
+                }
+                self.sync_pane_grid_sizes(window_id);
+                self.request_redraw_win(window_id);
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                self.apply_font_reconfigure(window_id);
+                self.request_redraw_win(window_id);
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                if let Some(ws) = self.windows.get_mut(&window_id) {
+                    ws.modifiers = m.state();
+                }
+            }
+            WindowEvent::Ime(ime) => self.handle_ime_event(window_id, ime),
+            WindowEvent::KeyboardInput { event, .. } => {
+                self.handle_keyboard_input(window_id, &event, event_loop);
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.handle_cursor_moved(window_id, position.x as f32, position.y as f32);
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                self.handle_mouse_input(window_id, state, button, event_loop);
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let mult = self.config.mouse_scroll_multiplier.clamp(0.1, 20.0);
-                let lines = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => (y * mult).round() as isize,
-                    MouseScrollDelta::PixelDelta(pos) => {
-                        ((pos.y as f32 / 14.0) * (mult / 3.0)).round() as isize
-                    }
-                };
-                if lines != 0 {
-                    let pid = self.ui.layout.active_pane();
-                    if let Some(pane) = self.panes.get_mut(&pid) {
-                        pane.terminal.scroll_viewport(lines);
-                        let sp = self
-                            .ui
-                            .scroll_springs
-                            .entry(pid)
-                            .or_insert_with(|| Spring::new(0.0, 28.0));
-                        if self.config.smooth_scroll {
-                            sp.value += (lines as f32) * 8.0;
-                            sp.set_target(0.0);
-                        }
-                        self.request_redraw();
-                    }
-                }
+                self.handle_mouse_wheel(window_id, delta);
             }
-            WindowEvent::Touch(touch) => match touch.phase {
-                TouchPhase::Started => {
-                    self.last_touch_y = Some(touch.location.y as f32);
-                    if let Some(win) = &self.window {
-                        win.set_ime_allowed(true);
-                    }
-                }
-                TouchPhase::Moved => {
-                    let cur_y = touch.location.y as f32;
-                    if let Some(prev) = self.last_touch_y {
-                        let dy = cur_y - prev;
-                        let lines = (dy / 22.0) as isize;
-                        if lines != 0 {
-                            let pid = self.ui.layout.active_pane();
-                            if let Some(pane) = self.panes.get_mut(&pid) {
-                                pane.terminal.scroll_viewport(lines);
-                                self.last_touch_y = Some(cur_y);
-                                self.request_redraw();
-                            }
-                        }
-                    }
-                }
-                TouchPhase::Ended | TouchPhase::Cancelled => {
-                    self.last_touch_y = None;
-                }
-            },
+            WindowEvent::Touch(touch) => {
+                self.handle_touch(window_id, touch);
+            }
             WindowEvent::RedrawRequested => {
-                self.refresh_inspector_lines();
-                if let Ok(insets) = GLOBAL_MOBILE_INSETS.lock() {
-                    self.ui.safe_insets = phantom_ui::SafeInsets {
-                        top: insets.0,
-                        bottom: insets.1,
-                        left: insets.2,
-                        right: insets.3,
-                    };
-                }
-                let now = Instant::now();
-                let dt = (now - self.last_frame_time).as_secs_f32();
-                self.last_frame_time = now;
-                let _anim = self.ui.step_animations(dt);
-
-                let scale = self
-                    .window
-                    .as_ref()
-                    .map(|w| w.scale_factor() as f32)
-                    .unwrap_or(1.0);
-                let Some((vw, vh)) = self.renderer.as_ref().map(|r| r.viewport_size()) else {
-                    return;
-                };
-                let mut draw_list = self.ui.build_draw_list(
-                    vw as f32,
-                    vh as f32,
-                    scale,
-                    &self.config.theme,
-                    self.config.padding_x,
-                    self.config.padding_y,
-                );
-                let ime_anchor = self.active_ime_anchor(Some(&draw_list.pane_viewports));
-                if self.focused {
-                    self.sync_ime_cursor_area(Some(&draw_list.pane_viewports));
-                }
-                let Some(renderer) = &mut self.renderer else {
-                    return;
-                };
-                if !self.ime_preedit.is_empty()
-                    && let Some((ax, ay, _aw, ah)) = ime_anchor
-                {
-                    let is_overlay =
-                        self.ui.palette.open || self.ui.switcher.open || self.ui.search_bar.open;
-                    let px_size = if is_overlay {
-                        13.0 * scale
-                    } else {
-                        (self.config.font_size * scale).max(8.0)
-                    };
-                    let pad_x = 4.0 * scale;
-                    let mut text_w = 0.0f32;
-                    for ch in self.ime_preedit.chars() {
-                        text_w += renderer.atlas.measure_advance(ch, px_size);
-                    }
-                    let box_w = (text_w + pad_x * 2.0).max(20.0 * scale);
-                    let box_h = ah.max(px_size * 1.35);
-                    let box_y = if is_overlay { ay + 24.0 * scale } else { ay };
-                    let box_x = ax.min(((vw as f32) - box_w - 4.0 * scale).max(0.0));
-                    draw_list.rects.push(UiRectInstance {
-                        rect: [box_x, box_y, box_w, box_h],
-                        fill_rgba: self.config.theme.ui_surface.to_rgba_u32(250),
-                        border_rgba: self.config.theme.ui_border.to_rgba_u32(255),
-                        radius_px: 4.0 * scale,
-                        border_width: 1.0,
-                    });
-                    draw_list.rects.push(UiRectInstance {
-                        rect: [box_x, box_y + box_h - 2.0 * scale, box_w, 2.0 * scale],
-                        fill_rgba: self.config.theme.accent.to_rgba_u32(255),
-                        border_rgba: 0,
-                        radius_px: 0.0,
-                        border_width: 0.0,
-                    });
-                    draw_list.text_runs.push(UiTextRun {
-                        x: box_x + pad_x,
-                        y: box_y + (box_h - px_size) * 0.35,
-                        text: self.ime_preedit.clone(),
-                        px_size,
-                        rgba: self.config.theme.foreground.to_rgba_u32(255),
-                    });
-                }
-
-                let mut views: Vec<PaneRenderView<'_>> =
-                    Vec::with_capacity(draw_list.pane_viewports.len());
-                // Collect pane pointers safely via mutable disjoint map extraction or single active lookup.
-                let mut pane_list: Vec<(PaneId, PaneState)> = self.panes.drain().collect();
-                for (id, ps) in &mut pane_list {
-                    if let Some(vp) = draw_list.pane_viewports.iter().find(|v| v.pane_id == *id) {
-                        let scroll_px = self.ui.scroll_offset_for(vp.pane_id);
-                        views.push(PaneRenderView {
-                            x: vp.x,
-                            y: vp.y,
-                            w: vp.w,
-                            h: vp.h,
-                            terminal: &mut ps.terminal,
-                            scroll_pixel_offset: scroll_px,
-                        });
-                    }
-                }
-                let time_secs = self.start_time.elapsed().as_secs_f32();
-                renderer.render_frame(
-                    &mut views,
-                    &draw_list.rects,
-                    &draw_list.text_runs,
-                    &self.config.theme,
-                    self.config.opacity,
-                    time_secs,
-                    !self.config.cursor_blink || self.cursor_blink_on || !self.focused,
-                );
-                drop(views);
-                for (id, ps) in pane_list {
-                    self.panes.insert(id, ps);
-                }
+                self.render_window(window_id);
             }
             _ => {}
         }
@@ -2469,88 +3305,1097 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        if let Some(deadline) = self.quit_deadline {
+            if now >= deadline && self.windows.is_empty() {
+                self.shutdown_and_exit(event_loop);
+                return;
+            }
+            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+            return;
+        }
+
         let dt = (now - self.last_frame_time).as_secs_f32();
-        if self.ui.step_animations(dt) {
-            self.request_redraw();
+        let mut animating = false;
+        let mut earliest_deadline: Option<Instant> = None;
+        for ws in self.windows.values_mut() {
+            if ws.ui.step_animations(dt) {
+                ws.window.request_redraw();
+                animating = true;
+            }
+            if let Some(sync_dl) = ws.sync_output_deadline {
+                if now >= sync_dl {
+                    ws.sync_output_deadline = None;
+                    ws.window.request_redraw();
+                } else {
+                    earliest_deadline = Some(
+                        earliest_deadline
+                            .map(|d| d.min(sync_dl))
+                            .unwrap_or(sync_dl),
+                    );
+                }
+            }
+        }
+        if animating {
             event_loop.set_control_flow(ControlFlow::Poll);
             return;
         }
 
-        if self.config.cursor_blink && self.focused {
+        let any_focused = self.windows.values().any(|w| w.focused);
+        if self.config.cursor_blink && any_focused {
             if now >= self.next_blink_at {
                 self.cursor_blink_on = !self.cursor_blink_on;
                 self.next_blink_at = now + Duration::from_millis(530);
-                self.request_redraw();
+                for ws in self.windows.values() {
+                    if ws.focused {
+                        ws.window.request_redraw();
+                    }
+                }
             }
-            event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_blink_at));
+            earliest_deadline = Some(
+                earliest_deadline
+                    .map(|d| d.min(self.next_blink_at))
+                    .unwrap_or(self.next_blink_at),
+            );
+        }
+
+        if let Some(dl) = earliest_deadline {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(dl));
         } else {
-            // Strict 0.0% CPU sleep when quiescent.
             event_loop.set_control_flow(ControlFlow::Wait);
         }
     }
 }
 
 impl PhantomApp {
-    fn focus_pane_at(&mut self, x: f32, y: f32) {
-        let Some(r) = &self.renderer else {
-            return;
-        };
-        let (vw, vh) = r.viewport_size();
-        let scale = self
-            .window
-            .as_ref()
-            .map(|w| w.scale_factor() as f32)
-            .unwrap_or(1.0);
-        let dl = self.ui.build_draw_list(
-            vw as f32,
-            vh as f32,
-            scale,
-            &self.config.theme,
-            self.config.padding_x,
-            self.config.padding_y,
-        );
-        if let Some(vp) = dl
-            .pane_viewports
-            .iter()
-            .find(|p| x >= p.x && x <= p.x + p.w && y >= p.y && y <= p.y + p.h)
-        {
-            self.ui.layout.active_tab_mut().active_pane = vp.pane_id;
+    fn handle_ime_event(&mut self, win_id: WindowId, ime: Ime) {
+        match ime {
+            Ime::Enabled => {
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    ws.ime_preedit.clear();
+                    ws.ime_cursor = None;
+                }
+            }
+            Ime::Preedit(text, cursor) => {
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    ws.ime_preedit = text;
+                    ws.ime_cursor = cursor;
+                }
+                self.update_ime_cursor_area(win_id);
+                self.request_redraw_win(win_id);
+            }
+            Ime::Commit(text) => {
+                let target = self.windows.get_mut(&win_id).map(|ws| {
+                    ws.ime_preedit.clear();
+                    ws.ime_cursor = None;
+                    if ws.ui.palette.open {
+                        ws.ui.palette.query.push_str(&text);
+                        ws.ui.palette.selected = 0;
+                        1
+                    } else if ws.ui.switcher.open {
+                        ws.ui.switcher.query.push_str(&text);
+                        ws.ui.switcher.selected = 0;
+                        1
+                    } else if ws.ui.search_bar.open {
+                        ws.ui.search_bar.query.push_str(&text);
+                        2
+                    } else {
+                        0
+                    }
+                });
+                match target {
+                    Some(0) => self.write_to_active_pane(win_id, text.as_bytes()),
+                    Some(2) => self.refresh_search_matches(win_id),
+                    _ => {}
+                }
+                self.update_ime_cursor_area(win_id);
+                self.request_redraw_win(win_id);
+            }
+            Ime::Disabled => {
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    ws.ime_preedit.clear();
+                    ws.ime_cursor = None;
+                }
+                self.request_redraw_win(win_id);
+            }
         }
     }
 
-    fn hit_test_cell(&self, x: f32, y: f32) -> Option<(u16, u16, usize)> {
-        let r = self.renderer.as_ref()?;
+    fn handle_keyboard_input(
+        &mut self,
+        win_id: WindowId,
+        event: &winit::event::KeyEvent,
+        event_loop: &ActiveEventLoop,
+    ) {
+        let kind = match event.state {
+            ElementState::Pressed => {
+                if event.repeat {
+                    KeyEventKind::Repeat
+                } else {
+                    KeyEventKind::Press
+                }
+            }
+            ElementState::Released => KeyEventKind::Release,
+        };
+        let (raw_mods, ime_active, has_overlay) = match self.windows.get(&win_id) {
+            Some(ws) => (
+                ws.modifiers,
+                !ws.ime_preedit.is_empty(),
+                ws.ui.confirm_dialog.is_some()
+                    || ws.ui.tab_overview.open
+                    || ws.ui.palette.open
+                    || ws.ui.switcher.open
+                    || ws.ui.search_bar.open,
+            ),
+            None => return,
+        };
+        let mods = self.keybind_state.apply_remaps(raw_mods);
+
+        if kind == KeyEventKind::Press {
+            if self.config.mouse_hide_while_typing
+                && let Some(ws) = self.windows.get(&win_id)
+            {
+                ws.window.set_cursor_visible(false);
+            }
+            if has_overlay && self.handle_overlay_key(win_id, event, event_loop) {
+                return;
+            }
+            if self.try_dispatch_config_keybind(win_id, mods, event, event_loop) {
+                return;
+            }
+            if !cfg!(target_os = "macos")
+                && !self.config.keybinds_cleared
+                && mods.control_key()
+                && mods.shift_key()
+                && let Key::Character(c) = &event.logical_key
+            {
+                let low = c.to_ascii_lowercase();
+                let handled = match low.as_str() {
+                    "t" => {
+                        self.new_tab_in(win_id);
+                        true
+                    }
+                    "w" => {
+                        self.request_close_active_pane(win_id, event_loop);
+                        true
+                    }
+                    "d" => {
+                        self.split_active_in(win_id, SplitAxis::Vertical, false);
+                        true
+                    }
+                    "p" => {
+                        self.execute_menu_action_in(win_id, MenuAction::CommandPalette, event_loop);
+                        true
+                    }
+                    "f" => {
+                        self.execute_menu_action_in(win_id, MenuAction::Find, event_loop);
+                        true
+                    }
+                    "k" => {
+                        self.execute_palette_action_in(
+                            win_id,
+                            PaletteAction::SessionSwitcher,
+                            event_loop,
+                        );
+                        true
+                    }
+                    "," | "<" => {
+                        self.execute_palette_action_in(
+                            win_id,
+                            PaletteAction::ReloadConfig,
+                            event_loop,
+                        );
+                        true
+                    }
+                    "q" => {
+                        self.shutdown_and_exit(event_loop);
+                        true
+                    }
+                    "c" => {
+                        let _ = self.copy_selection_in(win_id);
+                        true
+                    }
+                    "v" => {
+                        if let Some(txt) = get_clipboard_text() {
+                            self.paste_text_into_window(win_id, &txt);
+                        }
+                        true
+                    }
+                    "=" | "+" => {
+                        self.adjust_window_font_size(win_id, 1.0, false);
+                        true
+                    }
+                    "-" => {
+                        self.adjust_window_font_size(win_id, -1.0, false);
+                        true
+                    }
+                    "0" => {
+                        let def = self.default_font_size;
+                        self.adjust_window_font_size(win_id, def, true);
+                        true
+                    }
+                    _ => false,
+                };
+                if handled {
+                    return;
+                }
+            }
+        }
+
+        if ime_active && kind != KeyEventKind::Release {
+            return;
+        }
+
+        // Determine macOS Option-as-Alt behavior for character input.
+        let opt_as_alt = self.option_as_alt_applies(event.location);
+        let alt_active = mods.alt_key() && opt_as_alt;
+
+        if kind != KeyEventKind::Release
+            && let Key::Character(s) = &event.logical_key
+            && s.chars().count() > 1
+            && !mods.control_key()
+            && !alt_active
+            && !mods.super_key()
+        {
+            let kitty_all = self.active_pane_in(win_id).is_some_and(|p| {
+                p.terminal
+                    .kitty_keyboard_flags()
+                    .contains(KittyKeyboardFlags::REPORT_ALL_KEYS)
+            });
+            if !kitty_all {
+                self.write_to_active_pane(win_id, s.as_bytes());
+                return;
+            }
+        }
+
+        if let Some(term_key) = winit_to_term_key(&event.logical_key) {
+            let mut term_mods = winit_mods_to_term_mods(mods);
+            if !opt_as_alt {
+                term_mods.remove(KeyMods::ALT);
+            }
+            if let Some(ws) = self.windows.get_mut(&win_id) {
+                if ws.ui.mobile_bar.ctrl_armed {
+                    term_mods.insert(KeyMods::CTRL);
+                    if kind == KeyEventKind::Press {
+                        ws.ui.mobile_bar.ctrl_armed = false;
+                    }
+                }
+                if ws.ui.mobile_bar.alt_armed {
+                    term_mods.insert(KeyMods::ALT);
+                    if kind == KeyEventKind::Press {
+                        ws.ui.mobile_bar.alt_armed = false;
+                    }
+                }
+            }
+            let (kitty_flags, app_cursor) = self
+                .active_pane_in(win_id)
+                .map(|p| {
+                    (
+                        p.terminal.kitty_keyboard_flags(),
+                        p.terminal.modes.app_cursor_keys,
+                    )
+                })
+                .unwrap_or_default();
+            let shifted_key = if term_mods.contains(KeyMods::SHIFT) {
+                match &event.logical_key {
+                    Key::Character(s) => s.chars().next(),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let base_layout_key = match &event.logical_key {
+                Key::Character(s) => s.chars().next().and_then(|c| c.to_lowercase().next()),
+                _ => None,
+            };
+            let text_opt = event.text.as_deref();
+            if let Some(bytes) = encode_key_event_full(
+                term_key,
+                term_mods,
+                kind,
+                kitty_flags,
+                app_cursor,
+                shifted_key,
+                base_layout_key,
+                text_opt,
+            ) {
+                self.write_to_active_pane(win_id, &bytes);
+            }
+        }
+    }
+
+    fn option_as_alt_applies(&self, location: KeyLocation) -> bool {
+        if !cfg!(target_os = "macos") {
+            return true;
+        }
+        match self.config.macos_option_as_alt.trim().to_ascii_lowercase().as_str() {
+            "true" | "both" => true,
+            "left" => location == KeyLocation::Left,
+            "right" => location == KeyLocation::Right,
+            _ => false,
+        }
+    }
+
+    fn try_dispatch_config_keybind(
+        &mut self,
+        win_id: WindowId,
+        mods: ModifiersState,
+        event: &winit::event::KeyEvent,
+        event_loop: &ActiveEventLoop,
+    ) -> bool {
+        let Some(trigger) = format_ghostty_trigger(mods, &event.logical_key) else {
+            return false;
+        };
+        let rule = match self.keybind_state.match_trigger(&trigger) {
+            KeybindMatch::PendingSequence => return true,
+            KeybindMatch::Rule(r) => r,
+            KeybindMatch::None => return false,
+        };
+        if matches!(rule.action.as_str(), "unbind" | "ignore") {
+            return !rule.unconsumed;
+        }
+        let handled = execute_ghostty_action(self, win_id, &rule.action, event_loop);
+        if handled {
+            for extra in &rule.chained_actions {
+                let _ = execute_ghostty_action(self, win_id, extra, event_loop);
+            }
+        }
+        if rule.performable && !handled {
+            return false;
+        }
+        handled && !rule.unconsumed
+    }
+
+    fn should_report_mouse(&self, win_id: WindowId, mods: ModifiersState) -> Option<(MouseTrackingMode, bool)> {
+        if !self.config.mouse_reporting || !self.mouse_reporting_enabled {
+            return None;
+        }
+        let pane = self.active_pane_in(win_id)?;
+        let mode = pane.terminal.modes.mouse_mode;
+        if mode == MouseTrackingMode::None {
+            return None;
+        }
+        if mods.shift_key() {
+            let capture = matches!(
+                self.config.mouse_shift_capture.trim().to_ascii_lowercase().as_str(),
+                "true" | "always"
+            );
+            if !capture {
+                return None;
+            }
+        }
+        Some((mode, pane.terminal.modes.mouse_sgr))
+    }
+
+    fn handle_cursor_moved(&mut self, win_id: WindowId, mx: f32, my: f32) {
+        let (prev_sash, prev_sb, selecting, mods, active_btn) = match self.windows.get_mut(&win_id) {
+            Some(ws) => {
+                ws.mouse_pos = (mx, my);
+                if self.config.mouse_hide_while_typing {
+                    ws.window.set_cursor_visible(true);
+                }
+                (
+                    ws.dragging_sash,
+                    ws.dragging_scrollbar,
+                    ws.selecting,
+                    ws.modifiers,
+                    ws.active_mouse_button,
+                )
+            }
+            None => return,
+        };
+
+        if let Some(sash_idx) = prev_sash {
+            if let Some(ws) = self.windows.get_mut(&win_id) {
+                ws.ui.layout.set_split_ratio_at_sash(sash_idx, mx, my);
+            }
+            self.sync_pane_grid_sizes(win_id);
+            self.request_redraw_win(win_id);
+            return;
+        }
+
+        if let Some(sb_pid) = prev_sb {
+            if let Some(ws) = self.windows.get_mut(&win_id)
+                && let Some(hit) = ws.ui.hit_test_scrollbar(mx, my)
+                && hit.pane_id == sb_pid
+                && let Some(pane) = ws.panes.get_mut(&sb_pid)
+            {
+                pane.terminal.viewport_scroll = hit.target_viewport_scroll;
+                ws.window.request_redraw();
+            }
+            return;
+        }
+
+        if !selecting && self.config.focus_follows_mouse {
+            let prev = self.windows.get(&win_id).map(|w| w.ui.layout.active_pane());
+            self.focus_pane_at(win_id, mx, my);
+            if self.windows.get(&win_id).map(|w| w.ui.layout.active_pane()) != prev {
+                self.request_redraw_win(win_id);
+            }
+        }
+
+        if let Some((mode, sgr)) = self.should_report_mouse(win_id, mods) {
+            let send_motion = match mode {
+                MouseTrackingMode::AnyEvent => true,
+                MouseTrackingMode::ButtonEvent => active_btn.is_some(),
+                _ => false,
+            };
+            if send_motion
+                && let Some((col, row, _)) = self.hit_test_cell(win_id, mx, my)
+            {
+                let btn = active_btn.unwrap_or(MouseButtonKind::None);
+                if let Some(bytes) = encode_mouse_event(
+                    btn,
+                    col,
+                    row,
+                    active_btn.is_some(),
+                    true,
+                    winit_mods_to_term_mods(mods),
+                    mode,
+                    sgr,
+                ) {
+                    self.write_to_active_pane(win_id, &bytes);
+                    return;
+                }
+            }
+        }
+
+        if selecting {
+            if let Some((col, _, abs_row)) = self.hit_test_cell(win_id, mx, my)
+                && let Some(pane) = self.active_pane_mut_in(win_id)
+                && let Some(sel) = &mut pane.terminal.selection
+            {
+                sel.end_abs_row = abs_row;
+                sel.end_col = col;
+                self.request_redraw_win(win_id);
+            }
+            return;
+        }
+
+        // Hover link detection (OSC 8 + plain URLs).
+        let allow_osc8 = self.config.link_osc8;
+        let allow_url = self.config.link_url;
+        let cell_opt = self.hit_test_cell(win_id, mx, my);
+        let (new_hid, new_url) = if let Some((col, row, _)) = cell_opt
+            && (allow_osc8 || allow_url)
+            && let Some(pane) = self.active_pane_mut_in(win_id)
+        {
+            detect_link_at(&mut pane.terminal, col, row, allow_osc8, allow_url)
+        } else {
+            (None, None)
+        };
+        if let Some(ws) = self.windows.get_mut(&win_id)
+            && (ws.hovered_hyperlink_id != new_hid || ws.hovered_url != new_url)
+        {
+            ws.hovered_hyperlink_id = new_hid;
+            ws.hovered_url = new_url.clone();
+            ws.ui.hovered_url = new_url.clone();
+            if new_url.is_some() {
+                ws.window.set_cursor(CursorIcon::Pointer);
+            } else {
+                ws.window.set_cursor(CursorIcon::Text);
+            }
+            ws.window.request_redraw();
+        }
+    }
+
+    fn handle_mouse_input(
+        &mut self,
+        win_id: WindowId,
+        state: ElementState,
+        button: MouseButton,
+        event_loop: &ActiveEventLoop,
+    ) {
+        let (mx, my, mods) = match self.windows.get(&win_id) {
+            Some(ws) => (ws.mouse_pos.0, ws.mouse_pos.1, ws.modifiers),
+            None => return,
+        };
+
+        if state == ElementState::Released {
+            let was_selecting = self.windows.get_mut(&win_id).is_some_and(|ws| {
+                ws.dragging_sash = None;
+                ws.dragging_scrollbar = None;
+                ws.active_mouse_button = None;
+                std::mem::replace(&mut ws.selecting, false)
+            });
+            if let Some((mode, sgr)) = self.should_report_mouse(win_id, mods)
+                && let Some((col, row, _)) = self.hit_test_cell(win_id, mx, my)
+                && let Some(btn) = map_mouse_button(button)
+                && let Some(bytes) = encode_mouse_event(
+                    btn,
+                    col,
+                    row,
+                    false,
+                    false,
+                    winit_mods_to_term_mods(mods),
+                    mode,
+                    sgr,
+                )
+            {
+                self.write_to_active_pane(win_id, &bytes);
+                return;
+            }
+            if was_selecting && matches!(self.config.copy_on_select.as_str(), "true" | "clipboard") {
+                let _ = self.copy_selection_in(win_id);
+            }
+            return;
+        }
+
+        // Confirm dialog clicks (do NOT dismiss on Outside per #10).
+        if let Some(hit) = self
+            .windows
+            .get(&win_id)
+            .and_then(|ws| ws.ui.hit_test_confirm_dialog(mx, my))
+        {
+            match hit {
+                ConfirmDialogHit::Confirm => {
+                    if let Some(ws) = self.windows.get_mut(&win_id) {
+                        ws.ui.confirm_dialog = None;
+                    }
+                    self.execute_confirm_dialog_result(
+                        win_id,
+                        ConfirmDialogHit::Confirm,
+                        event_loop,
+                    );
+                }
+                ConfirmDialogHit::Cancel => {
+                    if let Some(ws) = self.windows.get_mut(&win_id) {
+                        ws.ui.confirm_dialog = None;
+                    }
+                    self.execute_confirm_dialog_result(
+                        win_id,
+                        ConfirmDialogHit::Cancel,
+                        event_loop,
+                    );
+                }
+                ConfirmDialogHit::Outside => {}
+            }
+            self.request_redraw_win(win_id);
+            return;
+        }
+
+        if button == MouseButton::Left {
+            // Tab overview click.
+            if let Some(idx) = self
+                .windows
+                .get(&win_id)
+                .and_then(|ws| ws.ui.hit_test_tab_overview(mx, my))
+            {
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    ws.ui.layout.select_tab(idx);
+                    ws.ui.tab_overview.open = false;
+                }
+                self.sync_pane_grid_sizes(win_id);
+                self.request_redraw_win(win_id);
+                return;
+            }
+            // Search bar pill clicks.
+            if let Some(hit) = self
+                .windows
+                .get(&win_id)
+                .and_then(|ws| ws.ui.hit_test_search_bar(mx, my))
+            {
+                match hit {
+                    SearchBarHit::ToggleRegex => {
+                        if let Some(ws) = self.windows.get_mut(&win_id) {
+                            ws.ui.search_bar.toggle_regex();
+                        }
+                        self.refresh_search_matches(win_id);
+                    }
+                    SearchBarHit::ToggleCaseSensitive => {
+                        if let Some(ws) = self.windows.get_mut(&win_id) {
+                            ws.ui.search_bar.toggle_case_sensitive();
+                        }
+                        self.refresh_search_matches(win_id);
+                    }
+                    SearchBarHit::Input => {}
+                }
+                return;
+            }
+            // Tab bar click.
+            if let Some(tab_idx) = self
+                .windows
+                .get(&win_id)
+                .and_then(|ws| ws.ui.hit_test_tab(mx, my))
+            {
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    ws.ui.layout.select_tab(tab_idx);
+                }
+                self.sync_pane_grid_sizes(win_id);
+                self.request_redraw_win(win_id);
+                return;
+            }
+            // Draggable split sash.
+            if let Some(sash_idx) = self
+                .windows
+                .get(&win_id)
+                .and_then(|ws| ws.ui.hit_test_sash(mx, my))
+            {
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    ws.dragging_sash = Some(sash_idx);
+                }
+                return;
+            }
+            // Draggable scrollbar.
+            if let Some(sb_hit) = self
+                .windows
+                .get(&win_id)
+                .and_then(|ws| ws.ui.hit_test_scrollbar(mx, my))
+            {
+                if let Some(ws) = self.windows.get_mut(&win_id)
+                    && let Some(pane) = ws.panes.get_mut(&sb_hit.pane_id)
+                {
+                    pane.terminal.viewport_scroll = sb_hit.target_viewport_scroll;
+                    ws.dragging_scrollbar = Some(sb_hit.pane_id);
+                    ws.window.request_redraw();
+                }
+                return;
+            }
+            // MobileBar click.
+            if self.try_handle_mobile_bar_click(win_id, mx, my) {
+                return;
+            }
+        }
+
+        // Mouse protocol reporting to PTY.
+        if let Some((mode, sgr)) = self.should_report_mouse(win_id, mods)
+            && let Some((col, row, _)) = self.hit_test_cell(win_id, mx, my)
+            && let Some(btn) = map_mouse_button(button)
+            && let Some(bytes) = encode_mouse_event(
+                btn,
+                col,
+                row,
+                true,
+                false,
+                winit_mods_to_term_mods(mods),
+                mode,
+                sgr,
+            )
+        {
+            if let Some(ws) = self.windows.get_mut(&win_id) {
+                ws.active_mouse_button = Some(btn);
+            }
+            self.write_to_active_pane(win_id, &bytes);
+            return;
+        }
+
+        // Middle / Right click actions.
+        if button == MouseButton::Middle {
+            self.execute_click_action(win_id, &self.config.middle_click_action.clone());
+            return;
+        }
+        if button == MouseButton::Right {
+            self.execute_click_action(win_id, &self.config.right_click_action.clone());
+            return;
+        }
+
+        // Left click: open hovered URL on Cmd/Ctrl, Alt-click cursor_click_to_move, or selection.
+        let open_mod = if cfg!(target_os = "macos") {
+            mods.super_key()
+        } else {
+            mods.control_key()
+        };
+        if open_mod
+            && let Some(url) = self.windows.get(&win_id).and_then(|w| w.hovered_url.clone())
+        {
+            open_path_or_url(&url);
+            return;
+        }
+
+        self.focus_pane_at(win_id, mx, my);
+        let Some((col, row, abs_row)) = self.hit_test_cell(win_id, mx, my) else {
+            return;
+        };
+
+        if mods.alt_key() && self.config.cursor_click_to_move {
+            let cur_col = self
+                .active_pane_in(win_id)
+                .map(|p| p.terminal.screen().cursor.col)
+                .unwrap_or(col);
+            let diff = col as isize - cur_col as isize;
+            if diff != 0 {
+                let seq = if diff > 0 { "\x1b[C" } else { "\x1b[D" };
+                let payload = seq.repeat(diff.unsigned_abs());
+                self.write_to_active_pane(win_id, payload.as_bytes());
+            }
+            return;
+        }
+
+        let interval_ms = if self.config.click_repeat_interval == 0 {
+            500
+        } else {
+            self.config.click_repeat_interval as u64
+        };
+        let now = Instant::now();
+        let click_count = if let Some(ws) = self.windows.get_mut(&win_id) {
+            let near = (ws.last_click_pos.0 - mx).abs() < 6.0
+                && (ws.last_click_pos.1 - my).abs() < 6.0;
+            let within = ws
+                .last_click_time
+                .is_some_and(|t| now.duration_since(t) <= Duration::from_millis(interval_ms));
+            ws.click_count = if near && within {
+                (ws.click_count % 3) + 1
+            } else {
+                1
+            };
+            ws.last_click_time = Some(now);
+            ws.last_click_pos = (mx, my);
+            ws.click_count
+        } else {
+            1
+        };
+
+        let word_chars = self.config.selection_word_chars.clone();
+        if let Some(pane) = self.active_pane_mut_in(win_id) {
+            let sel = match click_count {
+                2 => {
+                    let line = visible_row_text(&mut pane.terminal, row);
+                    let (s_col, e_col) = word_bounds_at(&line, col as usize, &word_chars);
+                    Selection {
+                        start_abs_row: abs_row,
+                        start_col: s_col,
+                        end_abs_row: abs_row,
+                        end_col: e_col,
+                    }
+                }
+                3 => Selection {
+                    start_abs_row: abs_row,
+                    start_col: 0,
+                    end_abs_row: abs_row,
+                    end_col: pane.terminal.cols().saturating_sub(1),
+                },
+                _ => Selection {
+                    start_abs_row: abs_row,
+                    start_col: col,
+                    end_abs_row: abs_row,
+                    end_col: col,
+                },
+            };
+            pane.terminal.selection = Some(sel);
+        }
+        if let Some(ws) = self.windows.get_mut(&win_id) {
+            ws.selecting = click_count == 1;
+        }
+        self.request_redraw_win(win_id);
+    }
+
+    fn execute_click_action(&mut self, win_id: WindowId, action: &str) {
+        match action.trim().to_ascii_lowercase().as_str() {
+            "paste" | "paste-from-clipboard" => {
+                if let Some(txt) = get_clipboard_text() {
+                    self.paste_text_into_window(win_id, &txt);
+                }
+            }
+            "paste-from-selection" => {
+                if let Some(txt) = get_clipboard_text() {
+                    self.paste_text_into_window(win_id, &txt);
+                }
+            }
+            "copy" => {
+                let _ = self.copy_selection_in(win_id);
+            }
+            "copy-or-paste" => {
+                if !self.copy_selection_in(win_id)
+                    && let Some(txt) = get_clipboard_text()
+                {
+                    self.paste_text_into_window(win_id, &txt);
+                }
+            }
+            "ignore" => {}
+            _ => {}
+        }
+    }
+
+    fn try_handle_mobile_bar_click(&mut self, win_id: WindowId, mx: f32, my: f32) -> bool {
+        let padding = self.current_padding();
+        let padding_balance = self.config.window_padding_balance;
+        let hit = if let Some(ws) = self.windows.get(&win_id)
+            && ws.ui.mobile_bar.visible
+            && let Some(r) = &ws.renderer
+        {
+            let (vw, vh) = r.viewport_size();
+            let scale = ws.window.scale_factor() as f32;
+            let m = r.atlas.metrics();
+            let dl = ws.ui.build_draw_list_ex(
+                vw as f32,
+                vh as f32,
+                scale,
+                &self.config.theme,
+                padding,
+                Some((m.cell_w, m.cell_h)),
+                padding_balance,
+            );
+            ws.ui
+                .mobile_bar
+                .hit_test(mx, my, vw as f32, dl.mobile_bar_y, scale)
+        } else {
+            return false;
+        };
+        let Some(k) = hit else {
+            return false;
+        };
+        match k {
+            MobileKey::CtrlToggle => {
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    ws.ui.mobile_bar.ctrl_armed = !ws.ui.mobile_bar.ctrl_armed;
+                }
+            }
+            MobileKey::AltToggle => {
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    ws.ui.mobile_bar.alt_armed = !ws.ui.mobile_bar.alt_armed;
+                }
+            }
+            MobileKey::Paste => {
+                if let Some(txt) = get_clipboard_text() {
+                    self.write_to_active_pane(win_id, txt.as_bytes());
+                }
+            }
+            other => {
+                if let Some(bytes) = MobileBar::key_bytes(other) {
+                    self.write_to_active_pane(win_id, bytes);
+                }
+            }
+        }
+        self.request_redraw_win(win_id);
+        true
+    }
+
+    fn handle_mouse_wheel(&mut self, win_id: WindowId, delta: MouseScrollDelta) {
+        let (mx, my, mods) = match self.windows.get(&win_id) {
+            Some(ws) => (ws.mouse_pos.0, ws.mouse_pos.1, ws.modifiers),
+            None => return,
+        };
+        let mult = self.config.mouse_scroll_multiplier.clamp(0.1, 20.0);
+        let lines = match delta {
+            MouseScrollDelta::LineDelta(_, y) => (y * mult).round() as isize,
+            MouseScrollDelta::PixelDelta(pos) => {
+                ((pos.y as f32 / 14.0) * (mult / 3.0)).round() as isize
+            }
+        };
+        if lines == 0 {
+            return;
+        }
+        if let Some((mode, sgr)) = self.should_report_mouse(win_id, mods)
+            && let Some((col, row, _)) = self.hit_test_cell(win_id, mx, my)
+        {
+            let btn = if lines > 0 {
+                MouseButtonKind::WheelUp
+            } else {
+                MouseButtonKind::WheelDown
+            };
+            if let Some(bytes) = encode_mouse_event(
+                btn,
+                col,
+                row,
+                true,
+                false,
+                winit_mods_to_term_mods(mods),
+                mode,
+                sgr,
+            ) {
+                for _ in 0..lines.unsigned_abs().min(5) {
+                    self.write_to_active_pane(win_id, &bytes);
+                }
+                return;
+            }
+        }
+        if let Some(ws) = self.windows.get_mut(&win_id) {
+            let pid = ws.ui.layout.active_pane();
+            if let Some(pane) = ws.panes.get_mut(&pid) {
+                pane.terminal.scroll_viewport(lines);
+                let sp = ws
+                    .ui
+                    .scroll_springs
+                    .entry(pid)
+                    .or_insert_with(|| Spring::new(0.0, 28.0));
+                if self.config.smooth_scroll {
+                    sp.value += (lines as f32) * 8.0;
+                    sp.set_target(0.0);
+                }
+                ws.window.request_redraw();
+            }
+        }
+    }
+
+    fn handle_touch(&mut self, win_id: WindowId, touch: winit::event::Touch) {
+        let Some(ws) = self.windows.get_mut(&win_id) else {
+            return;
+        };
+        match touch.phase {
+            TouchPhase::Started => {
+                ws.last_touch_y = Some(touch.location.y as f32);
+                ws.window.set_ime_allowed(true);
+            }
+            TouchPhase::Moved => {
+                let cur_y = touch.location.y as f32;
+                if let Some(prev) = ws.last_touch_y {
+                    let lines = ((cur_y - prev) / 22.0) as isize;
+                    if lines != 0 {
+                        let pid = ws.ui.layout.active_pane();
+                        if let Some(pane) = ws.panes.get_mut(&pid) {
+                            pane.terminal.scroll_viewport(lines);
+                            ws.last_touch_y = Some(cur_y);
+                            ws.window.request_redraw();
+                        }
+                    }
+                }
+            }
+            TouchPhase::Ended | TouchPhase::Cancelled => ws.last_touch_y = None,
+        }
+    }
+
+    fn active_ime_anchor(
+        &self,
+        win_id: WindowId,
+        pane_viewports: Option<&[phantom_ui::layout::PaneViewport]>,
+    ) -> Option<(f32, f32, f32, f32)> {
+        let ws = self.windows.get(&win_id)?;
+        let r = ws.renderer.as_ref()?;
         let (vw, vh) = r.viewport_size();
-        let scale = self
-            .window
-            .as_ref()
-            .map(|w| w.scale_factor() as f32)
-            .unwrap_or(1.0);
+        let vw = vw as f32;
+        let vh = vh as f32;
+        let scale = ws.window.scale_factor() as f32;
+        let tab_h = if ws.ui.layout.tabs.len() > 1 || ws.ui.mobile_bar.visible {
+            32.0 * scale
+        } else {
+            0.0
+        };
+        let content_y = ws.ui.safe_insets.top + tab_h + self.config.padding_top * scale;
+        if ws.ui.palette.open || ws.ui.switcher.open {
+            let pw = (540.0 * scale).min(vw * 0.9);
+            let px = (vw - pw) * 0.5;
+            return Some((
+                px + 14.0 * scale,
+                content_y + 38.0 * scale,
+                180.0 * scale,
+                22.0 * scale,
+            ));
+        }
+        if ws.ui.search_bar.open {
+            let bw = (360.0 * scale).min(vw * 0.85);
+            let bx = vw - ws.ui.safe_insets.right - bw - 14.0 * scale;
+            return Some((
+                bx + 12.0 * scale,
+                content_y + 18.0 * scale,
+                180.0 * scale,
+                22.0 * scale,
+            ));
+        }
         let metrics = r.atlas.metrics();
-        let dl = self.ui.build_draw_list(
+        let owned;
+        let vps = match pane_viewports {
+            Some(v) => v,
+            None => {
+                let mobile_h = ws.ui.mobile_bar.height_px(scale);
+                let cx = ws.ui.safe_insets.left + self.config.padding_left * scale;
+                let cw = (vw
+                    - ws.ui.safe_insets.left
+                    - ws.ui.safe_insets.right
+                    - (self.config.padding_left + self.config.padding_right) * scale)
+                    .max(1.0);
+                let ch = (vh
+                    - ws.ui.safe_insets.top
+                    - ws.ui.safe_insets.bottom
+                    - tab_h
+                    - mobile_h
+                    - (self.config.padding_top + self.config.padding_bottom) * scale)
+                    .max(1.0);
+                owned = ws
+                    .ui
+                    .layout
+                    .compute_active_layout(cx, content_y, cw, ch, 2.0 * scale)
+                    .0;
+                &owned
+            }
+        };
+        let vp = vps.iter().find(|v| v.focused)?;
+        let pane = ws.panes.get(&vp.pane_id)?;
+        let cur = pane.terminal.screen().cursor;
+        Some((
+            vp.x + (cur.col as f32) * metrics.cell_w,
+            vp.y + (cur.row as f32) * metrics.cell_h - ws.ui.scroll_offset_for(vp.pane_id),
+            metrics.cell_w,
+            metrics.cell_h,
+        ))
+    }
+
+    fn sync_ime_cursor_area(
+        &mut self,
+        win_id: WindowId,
+        pane_viewports: Option<&[phantom_ui::layout::PaneViewport]>,
+    ) {
+        let Some((x, y, w, h)) = self.active_ime_anchor(win_id, pane_viewports) else {
+            return;
+        };
+        if let Some(ws) = self.windows.get_mut(&win_id) {
+            let area = (
+                x.round().max(0.0) as i32,
+                y.round().max(0.0) as i32,
+                w.round().max(1.0) as u32,
+                h.round().max(1.0) as u32,
+            );
+            if ws.last_ime_area != Some(area) {
+                ws.last_ime_area = Some(area);
+                ws.window.set_ime_cursor_area(
+                    winit::dpi::PhysicalPosition::new(area.0, area.1),
+                    winit::dpi::PhysicalSize::new(area.2, area.3),
+                );
+            }
+        }
+    }
+
+    fn update_ime_cursor_area(&mut self, win_id: WindowId) {
+        self.sync_ime_cursor_area(win_id, None);
+    }
+
+    fn focus_pane_at(&mut self, win_id: WindowId, x: f32, y: f32) {
+        let padding = self.current_padding();
+        let padding_balance = self.config.window_padding_balance;
+        if let Some(ws) = self.windows.get_mut(&win_id)
+            && let Some(r) = &ws.renderer
+        {
+            let (vw, vh) = r.viewport_size();
+            let scale = ws.window.scale_factor() as f32;
+            let m = r.atlas.metrics();
+            let dl = ws.ui.build_draw_list_ex(
+                vw as f32,
+                vh as f32,
+                scale,
+                &self.config.theme,
+                padding,
+                Some((m.cell_w, m.cell_h)),
+                padding_balance,
+            );
+            if let Some(vp) = dl
+                .pane_viewports
+                .iter()
+                .find(|p| x >= p.x && x <= p.x + p.w && y >= p.y && y <= p.y + p.h)
+            {
+                ws.ui.layout.active_tab_mut().active_pane = vp.pane_id;
+            }
+        }
+    }
+
+    fn hit_test_cell(&self, win_id: WindowId, x: f32, y: f32) -> Option<(u16, u16, usize)> {
+        let ws = self.windows.get(&win_id)?;
+        let r = ws.renderer.as_ref()?;
+        let (vw, vh) = r.viewport_size();
+        let scale = ws.window.scale_factor() as f32;
+        let metrics = r.atlas.metrics();
+        let dl = ws.ui.build_draw_list_ex(
             vw as f32,
             vh as f32,
             scale,
             &self.config.theme,
-            self.config.padding_x,
-            self.config.padding_y,
+            self.current_padding(),
+            Some((metrics.cell_w, metrics.cell_h)),
+            self.config.window_padding_balance,
         );
         let vp = dl.pane_viewports.iter().find(|p| p.focused)?;
-        let col = (((x - vp.x).max(0.0) / metrics.cell_w).floor() as u16).min(
-            self.panes
-                .get(&vp.pane_id)?
-                .terminal
-                .cols()
-                .saturating_sub(1),
-        );
-        let row = (((y - vp.y).max(0.0) / metrics.cell_h).floor() as u16).min(
-            self.panes
-                .get(&vp.pane_id)?
-                .terminal
-                .rows()
-                .saturating_sub(1),
-        );
-        let pane = self.panes.get(&vp.pane_id)?;
+        let pane = ws.panes.get(&vp.pane_id)?;
+        let col = (((x - vp.x).max(0.0) / metrics.cell_w).floor() as u16)
+            .min(pane.terminal.cols().saturating_sub(1));
+        let row = (((y - vp.y).max(0.0) / metrics.cell_h).floor() as u16)
+            .min(pane.terminal.rows().saturating_sub(1));
         let base = pane
             .terminal
             .screen()
@@ -2572,282 +4417,196 @@ impl PhantomApp {
         path.is_dir().then_some(path)
     }
 
-    fn copy_selection_from_active(&mut self) {
-        let trim = self.config.clipboard_trim_trailing_spaces;
-        let clear = self.config.selection_clear_on_copy;
-        let pid = self.ui.layout.active_pane();
-        let Some(p) = self.panes.get_mut(&pid) else {
-            return;
-        };
-        let Some(mut txt) = p.terminal.selected_text() else {
-            return;
-        };
-        if trim {
-            txt = txt
-                .lines()
-                .map(str::trim_end)
-                .collect::<Vec<_>>()
-                .join("\n");
-        }
-        if !txt.is_empty() {
-            set_clipboard_text(&txt);
-        }
-        if clear {
-            p.terminal.selection = None;
-            self.request_redraw();
-        }
-    }
+    fn render_window(&mut self, win_id: WindowId) {
+        self.refresh_inspector_lines(win_id);
+        let padding = self.current_padding();
+        let padding_balance = self.config.window_padding_balance;
+        let cfg_opacity = self.config.opacity;
+        let theme = self.config.theme.clone();
+        let cursor_blink = self.config.cursor_blink;
+        let cursor_blink_on = self.cursor_blink_on;
+        let time_secs = self.start_time.elapsed().as_secs_f32();
+        let now = Instant::now();
+        let dt = (now - self.last_frame_time).as_secs_f32();
+        self.last_frame_time = now;
 
-    fn apply_config_to_ui_and_renderer(&mut self) {
-        self.ui.show_tab_bar = self.config.window_show_tab_bar.clone();
-        self.ui.split_divider_color = self.config.split_divider_color;
-        self.ui.unfocused_split_opacity = self.config.unfocused_split_opacity;
-        self.ui.unfocused_split_fill = self.config.unfocused_split_fill;
-
-        let cursor_style = map_cursor_shape(self.config.cursor_style);
-        for pane in self.panes.values_mut() {
-            pane.terminal.screen_mut().cursor.style = cursor_style;
-        }
-
-        #[cfg(target_os = "macos")]
-        if let Some(win) = &self.window {
-            win.set_has_shadow(self.config.macos_window_shadow);
-            win.set_option_as_alt(parse_option_as_alt(&self.config.macos_option_as_alt));
-        }
-
-        if let Some(title) = &self.config.window_title
-            && let Some(win) = &self.window
+        // Defer rendering while DEC 2026 synchronized output is active (within 200ms timeout).
+        if let Some(ws) = self.windows.get(&win_id)
+            && let Some(dl) = ws.sync_output_deadline
+            && now < dl
         {
-            win.set_title(title);
+            return;
         }
 
-        let mut adjusted = false;
-        if let Some(r) = &mut self.renderer {
-            r.set_faint_opacity(self.config.faint_opacity);
-            r.set_vsync(self.config.window_vsync);
-            adjusted = r.atlas.set_cell_adjust(
-                self.config.adjust_cell_width.px,
-                self.config.adjust_cell_width.percent,
-                self.config.adjust_cell_height.px,
-                self.config.adjust_cell_height.percent,
-                self.config.adjust_font_baseline.px,
-                self.config.adjust_font_baseline.percent,
-            );
-            if let Some(path) = &self.config.custom_shader_path {
-                if let Ok(src) = std::fs::read_to_string(path) {
-                    r.set_custom_shader(Some(&src));
-                    self.shader_enabled = true;
-                }
-            } else if !self.shader_enabled {
-                r.set_custom_shader(None);
-            }
-        }
-        self.apply_font_reconfigure();
-        if adjusted {
-            self.sync_pane_grid_sizes();
-        }
-        self.sync_menu_checks();
-    }
-
-    fn try_dispatch_config_keybind(
-        &mut self,
-        event: &winit::event::KeyEvent,
-        event_loop: &ActiveEventLoop,
-    ) -> bool {
-        if self.config.keybind_rules.is_empty() {
-            return false;
-        }
-        let Some(trigger) = format_ghostty_trigger(self.modifiers, &event.logical_key) else {
-            return false;
+        let Some(ws) = self.windows.get_mut(&win_id) else {
+            return;
         };
-        let Some(rule) = self
-            .config
-            .keybind_rules
+        if let Ok(insets) = GLOBAL_MOBILE_INSETS.lock() {
+            ws.ui.safe_insets = phantom_ui::SafeInsets {
+                top: insets.0,
+                bottom: insets.1,
+                left: insets.2,
+                right: insets.3,
+            };
+        }
+        let _ = ws.ui.step_animations(dt);
+        let scrolls: Vec<PaneScrollInfo> = ws
+            .panes
             .iter()
-            .rev()
-            .find(|r| r.trigger == trigger)
-            .cloned()
-        else {
-            return false;
+            .map(|(&pid, ps)| PaneScrollInfo {
+                pane_id: pid,
+                total_rows: ps.terminal.screen().ring.total_rows(),
+                visible_rows: ps.terminal.rows() as usize,
+                viewport_scroll: ps.terminal.viewport_scroll,
+            })
+            .collect();
+        ws.ui.set_pane_scrolls(scrolls);
+
+        let Some((vw, vh, cell_size)) = ws.renderer.as_ref().map(|r| {
+            let (w, h) = r.viewport_size();
+            let m = r.atlas.metrics();
+            (w, h, (m.cell_w, m.cell_h))
+        }) else {
+            return;
         };
-        if matches!(rule.action.as_str(), "unbind" | "ignore") {
-            return !rule.unconsumed;
+        let scale = ws.window.scale_factor() as f32;
+        ws.ui.cell_size = Some(cell_size);
+        let mut draw_list = ws.ui.build_draw_list_ex(
+            vw as f32,
+            vh as f32,
+            scale,
+            &theme,
+            padding,
+            Some(cell_size),
+            padding_balance,
+        );
+        let vps_copy = draw_list.pane_viewports.clone();
+        let focused = ws.focused;
+        let ime_preedit = ws.ime_preedit.clone();
+        let is_overlay =
+            ws.ui.palette.open || ws.ui.switcher.open || ws.ui.search_bar.open;
+        let win_font_size = ws.window_font_size;
+        let win_opacity = ws.window_opacity_override.unwrap_or(cfg_opacity);
+        let active_pid = ws.ui.layout.active_pane();
+        let hovered_hid = ws.hovered_hyperlink_id;
+        let search_ranges: Vec<SearchHighlightRange> = if ws.ui.search_bar.open {
+            ws.ui
+                .search_bar
+                .matches
+                .iter()
+                .enumerate()
+                .map(|(idx, m)| SearchHighlightRange {
+                    abs_row: m.abs_row,
+                    start_col: m.start_col,
+                    end_col: m.end_col,
+                    selected: idx == ws.ui.search_bar.selected,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let ime_anchor = self.active_ime_anchor(win_id, Some(&vps_copy));
+        if focused {
+            self.sync_ime_cursor_area(win_id, Some(&vps_copy));
         }
-        let handled = self.execute_ghostty_action(&rule.action, event_loop);
-        handled && !rule.unconsumed
+
+        let Some(ws) = self.windows.get_mut(&win_id) else {
+            return;
+        };
+        let Some(renderer) = &mut ws.renderer else {
+            return;
+        };
+
+        if !ime_preedit.is_empty()
+            && let Some((ax, ay, _aw, ah)) = ime_anchor
+        {
+            let px_size = if is_overlay {
+                13.0 * scale
+            } else {
+                (win_font_size * scale).max(8.0)
+            };
+            let pad_x = 4.0 * scale;
+            let mut text_w = 0.0f32;
+            for ch in ime_preedit.chars() {
+                text_w += renderer.atlas.measure_advance(ch, px_size);
+            }
+            let box_w = (text_w + pad_x * 2.0).max(20.0 * scale);
+            let box_h = ah.max(px_size * 1.35);
+            let box_y = if is_overlay { ay + 24.0 * scale } else { ay };
+            let box_x = ax.min(((vw as f32) - box_w - 4.0 * scale).max(0.0));
+            draw_list.rects.push(UiRectInstance {
+                rect: [box_x, box_y, box_w, box_h],
+                fill_rgba: theme.ui_surface.to_rgba_u32(250),
+                border_rgba: theme.ui_border.to_rgba_u32(255),
+                radius_px: 4.0 * scale,
+                border_width: 1.0,
+            });
+            draw_list.rects.push(UiRectInstance {
+                rect: [box_x, box_y + box_h - 2.0 * scale, box_w, 2.0 * scale],
+                fill_rgba: theme.accent.to_rgba_u32(255),
+                border_rgba: 0,
+                radius_px: 0.0,
+                border_width: 0.0,
+            });
+            draw_list.text_runs.push(UiTextRun {
+                x: box_x + pad_x,
+                y: box_y + (box_h - px_size) * 0.35,
+                text: ime_preedit,
+                px_size,
+                rgba: theme.foreground.to_rgba_u32(255),
+            });
+        }
+
+        let mut pane_list: Vec<(PaneId, PaneState)> = ws.panes.drain().collect();
+        let mut views: Vec<PaneRenderView<'_>> =
+            Vec::with_capacity(draw_list.pane_viewports.len());
+        let mut extras: Vec<PaneRenderExtras> =
+            Vec::with_capacity(draw_list.pane_viewports.len());
+        for (id, ps) in &mut pane_list {
+            if let Some(vp) = draw_list.pane_viewports.iter().find(|v| v.pane_id == *id) {
+                let scroll_px = ws.ui.scroll_offset_for(vp.pane_id);
+                let is_active = *id == active_pid;
+                views.push(PaneRenderView {
+                    x: vp.x,
+                    y: vp.y,
+                    w: vp.w,
+                    h: vp.h,
+                    terminal: &mut ps.terminal,
+                    scroll_pixel_offset: scroll_px,
+                });
+                extras.push(PaneRenderExtras {
+                    search_matches: if is_active {
+                        search_ranges.clone()
+                    } else {
+                        Vec::new()
+                    },
+                    hovered_hyperlink_id: if is_active { hovered_hid } else { None },
+                });
+            }
+        }
+        renderer.render_frame_ex(
+            &mut views,
+            &extras,
+            &draw_list.rects,
+            &draw_list.text_runs,
+            &theme,
+            win_opacity,
+            time_secs,
+            !cursor_blink || cursor_blink_on || !focused,
+        );
+        drop(views);
+        for (id, ps) in pane_list {
+            ws.panes.insert(id, ps);
+        }
     }
+}
 
-    fn execute_ghostty_action(&mut self, action: &str, event_loop: &ActiveEventLoop) -> bool {
-        let (cmd, arg) = action
-            .split_once(':')
-            .map(|(c, a)| (c.trim(), a.trim()))
-            .unwrap_or((action.trim(), ""));
-
-        match cmd {
-            "new_window" => self.execute_menu_action(MenuAction::NewWindow, event_loop),
-            "new_tab" => self.execute_menu_action(MenuAction::NewTab, event_loop),
-            "new_split" => match arg {
-                "down" => self.execute_menu_action(MenuAction::SplitDown, event_loop),
-                "left" => self.execute_menu_action(MenuAction::SplitLeft, event_loop),
-                "up" => self.execute_menu_action(MenuAction::SplitUp, event_loop),
-                _ => self.execute_menu_action(MenuAction::SplitRight, event_loop),
-            },
-            "close_surface" => self.execute_menu_action(MenuAction::Close, event_loop),
-            "close_tab" => self.execute_menu_action(MenuAction::CloseTab, event_loop),
-            "close_window" => self.execute_menu_action(MenuAction::CloseWindow, event_loop),
-            "close_all_windows" => {
-                self.execute_menu_action(MenuAction::CloseAllWindows, event_loop)
-            }
-            "toggle_split_zoom" => self.execute_menu_action(MenuAction::ZoomSplit, event_loop),
-            "equalize_splits" => self.execute_menu_action(MenuAction::EqualizeSplits, event_loop),
-            "goto_split" => match arg {
-                "previous" => self.execute_menu_action(MenuAction::SelectPrevSplit, event_loop),
-                "next" => self.execute_menu_action(MenuAction::SelectNextSplit, event_loop),
-                "up" | "top" => self.execute_menu_action(MenuAction::SelectSplitAbove, event_loop),
-                "down" | "bottom" => {
-                    self.execute_menu_action(MenuAction::SelectSplitBelow, event_loop)
-                }
-                "left" => self.execute_menu_action(MenuAction::SelectSplitLeft, event_loop),
-                "right" => self.execute_menu_action(MenuAction::SelectSplitRight, event_loop),
-                _ => return false,
-            },
-            "resize_split" => {
-                let dir_name = arg.split(',').next().unwrap_or("").trim();
-                match dir_name {
-                    "up" => self.execute_menu_action(MenuAction::ResizeSplitUp, event_loop),
-                    "down" => self.execute_menu_action(MenuAction::ResizeSplitDown, event_loop),
-                    "left" => self.execute_menu_action(MenuAction::ResizeSplitLeft, event_loop),
-                    "right" => self.execute_menu_action(MenuAction::ResizeSplitRight, event_loop),
-                    _ => return false,
-                }
-            }
-            "previous_tab" => self.execute_menu_action(MenuAction::PreviousTab, event_loop),
-            "next_tab" => self.execute_menu_action(MenuAction::NextTab, event_loop),
-            "last_tab" => {
-                let last = self.ui.layout.tabs.len().saturating_sub(1);
-                self.ui.layout.select_tab(last);
-                self.sync_pane_grid_sizes();
-                self.sync_menu_checks();
-                self.request_redraw();
-            }
-            "goto_tab" => {
-                if let Ok(n) = arg.parse::<usize>()
-                    && n > 0
-                {
-                    let idx = (n - 1).min(self.ui.layout.tabs.len().saturating_sub(1));
-                    self.ui.layout.select_tab(idx);
-                    self.sync_pane_grid_sizes();
-                    self.sync_menu_checks();
-                    self.request_redraw();
-                }
-            }
-            "increase_font_size" => {
-                self.execute_menu_action(MenuAction::IncreaseFontSize, event_loop)
-            }
-            "decrease_font_size" => {
-                self.execute_menu_action(MenuAction::DecreaseFontSize, event_loop)
-            }
-            "reset_font_size" => self.execute_menu_action(MenuAction::ResetFontSize, event_loop),
-            "copy_to_clipboard" => self.execute_menu_action(MenuAction::Copy, event_loop),
-            "paste_from_clipboard" => self.execute_menu_action(MenuAction::Paste, event_loop),
-            "paste_from_selection" => {
-                self.execute_menu_action(MenuAction::PasteSelection, event_loop)
-            }
-            "select_all" => self.execute_menu_action(MenuAction::SelectAll, event_loop),
-            "clear_screen" => self.execute_menu_action(MenuAction::ClearScreen, event_loop),
-            "start_search" => self.execute_menu_action(MenuAction::Find, event_loop),
-            "end_search" => self.execute_menu_action(MenuAction::HideFindBar, event_loop),
-            "navigate_search" => match arg {
-                "previous" => self.execute_menu_action(MenuAction::FindPrevious, event_loop),
-                _ => self.execute_menu_action(MenuAction::FindNext, event_loop),
-            },
-            "search_selection" => {
-                self.execute_menu_action(MenuAction::UseSelectionForFind, event_loop)
-            }
-            "scroll_to_selection" => {
-                self.execute_menu_action(MenuAction::JumpToSelection, event_loop)
-            }
-            "scroll_to_top" => {
-                let pid = self.ui.layout.active_pane();
-                if let Some(p) = self.panes.get_mut(&pid) {
-                    let max_scroll = p.terminal.screen().viewport_base_abs_row();
-                    p.terminal.viewport_scroll = max_scroll;
-                    self.request_redraw();
-                }
-            }
-            "scroll_to_bottom" => {
-                let pid = self.ui.layout.active_pane();
-                if let Some(p) = self.panes.get_mut(&pid) {
-                    p.terminal.viewport_scroll = 0;
-                    self.request_redraw();
-                }
-            }
-            "scroll_page_up" => {
-                let pid = self.ui.layout.active_pane();
-                if let Some(p) = self.panes.get_mut(&pid) {
-                    let rows = p.terminal.rows().max(1) as isize;
-                    p.terminal.scroll_viewport(rows);
-                    self.request_redraw();
-                }
-            }
-            "scroll_page_down" => {
-                let pid = self.ui.layout.active_pane();
-                if let Some(p) = self.panes.get_mut(&pid) {
-                    let rows = p.terminal.rows().max(1) as isize;
-                    p.terminal.scroll_viewport(-rows);
-                    self.request_redraw();
-                }
-            }
-            "jump_to_prompt" => {
-                if arg.starts_with('-') {
-                    self.execute_action(PaletteAction::JumpPrevPrompt, event_loop);
-                } else {
-                    self.execute_action(PaletteAction::JumpNextPrompt, event_loop);
-                }
-            }
-            "toggle_command_palette" => {
-                self.execute_menu_action(MenuAction::CommandPalette, event_loop)
-            }
-            "session_switcher" => self.execute_menu_action(MenuAction::SessionSwitcher, event_loop),
-            "toggle_quick_terminal" => {
-                self.execute_menu_action(MenuAction::QuickTerminal, event_loop)
-            }
-            "toggle_fullscreen" => {
-                self.execute_menu_action(MenuAction::ToggleFullScreen, event_loop)
-            }
-            "toggle_window_float_on_top" => {
-                self.execute_menu_action(MenuAction::ToggleFloatOnTop, event_loop)
-            }
-            "toggle_visibility" => {
-                self.execute_menu_action(MenuAction::ToggleVisibility, event_loop)
-            }
-            "toggle_readonly" => self.execute_menu_action(MenuAction::ToggleReadonly, event_loop),
-            "toggle_secure_input" => {
-                self.execute_menu_action(MenuAction::ToggleSecureInput, event_loop)
-            }
-            "inspector" => self.execute_menu_action(MenuAction::ToggleInspector, event_loop),
-            "open_config" => self.execute_menu_action(MenuAction::OpenConfig, event_loop),
-            "reload_config" => self.execute_menu_action(MenuAction::ReloadConfig, event_loop),
-            "reset_window_size" => {
-                self.execute_menu_action(MenuAction::ReturnToDefaultSize, event_loop)
-            }
-            "undo" => self.execute_menu_action(MenuAction::Undo, event_loop),
-            "redo" => self.execute_menu_action(MenuAction::Redo, event_loop),
-            "quit" => self.execute_menu_action(MenuAction::Quit, event_loop),
-            "text" => self.write_to_active_pane(arg.as_bytes()),
-            "esc" => {
-                let mut buf = vec![0x1b];
-                buf.extend_from_slice(arg.as_bytes());
-                self.write_to_active_pane(&buf);
-            }
-            "csi" => {
-                let mut buf = b"\x1b[".to_vec();
-                buf.extend_from_slice(arg.as_bytes());
-                self.write_to_active_pane(&buf);
-            }
-            _ => return false,
-        }
-        true
+fn map_winit_theme(spec: &str) -> Option<winit::window::Theme> {
+    match spec.trim().to_ascii_lowercase().as_str() {
+        "dark" => Some(winit::window::Theme::Dark),
+        "light" => Some(winit::window::Theme::Light),
+        _ => None,
     }
 }
 
@@ -2861,86 +4620,20 @@ fn parse_option_as_alt(val: &str) -> OptionAsAlt {
     }
 }
 
-#[cfg(not(any(target_os = "ios", target_os = "android")))]
-fn parse_command_line(raw: &str) -> Vec<String> {
-    let mut args = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    for ch in raw.chars() {
-        match quote {
-            Some(q) if ch == q => quote = None,
-            Some(_) => cur.push(ch),
-            None if ch == '"' || ch == '\'' => quote = Some(ch),
-            None if ch.is_whitespace() => {
-                if !cur.is_empty() {
-                    args.push(std::mem::take(&mut cur));
-                }
-            }
-            None => cur.push(ch),
-        }
-    }
-    if !cur.is_empty() {
-        args.push(cur);
-    }
-    args
-}
-
-fn format_ghostty_trigger(mods: ModifiersState, key: &Key) -> Option<String> {
-    let key_name = match key {
-        Key::Named(n) => match n {
-            NamedKey::Enter => "enter".into(),
-            NamedKey::Tab => "tab".into(),
-            NamedKey::Backspace => "backspace".into(),
-            NamedKey::Escape => "escape".into(),
-            NamedKey::Space => "space".into(),
-            NamedKey::ArrowUp => "up".into(),
-            NamedKey::ArrowDown => "down".into(),
-            NamedKey::ArrowLeft => "left".into(),
-            NamedKey::ArrowRight => "right".into(),
-            NamedKey::Home => "home".into(),
-            NamedKey::End => "end".into(),
-            NamedKey::PageUp => "page_up".into(),
-            NamedKey::PageDown => "page_down".into(),
-            NamedKey::Delete => "delete".into(),
-            NamedKey::F1 => "f1".into(),
-            NamedKey::F2 => "f2".into(),
-            NamedKey::F3 => "f3".into(),
-            NamedKey::F4 => "f4".into(),
-            NamedKey::F5 => "f5".into(),
-            NamedKey::F6 => "f6".into(),
-            NamedKey::F7 => "f7".into(),
-            NamedKey::F8 => "f8".into(),
-            NamedKey::F9 => "f9".into(),
-            NamedKey::F10 => "f10".into(),
-            NamedKey::F11 => "f11".into(),
-            NamedKey::F12 => "f12".into(),
-            _ => return None,
-        },
-        Key::Character(s) => s.to_ascii_lowercase(),
-        _ => return None,
-    };
-    let mut out = String::new();
-    if mods.control_key() {
-        out.push_str("ctrl+");
-    }
-    if mods.alt_key() {
-        out.push_str("alt+");
-    }
-    if mods.shift_key() {
-        out.push_str("shift+");
-    }
-    if mods.super_key() {
-        out.push_str("super+");
-    }
-    out.push_str(&key_name);
-    Some(out)
-}
-
 fn map_cursor_shape(shape: CursorShape) -> phantom_vt::CursorStyle {
     match shape {
         CursorShape::Block => phantom_vt::CursorStyle::Block,
         CursorShape::Underline => phantom_vt::CursorStyle::Underline,
         CursorShape::Bar => phantom_vt::CursorStyle::Bar,
+    }
+}
+
+fn map_mouse_button(button: MouseButton) -> Option<MouseButtonKind> {
+    match button {
+        MouseButton::Left => Some(MouseButtonKind::Left),
+        MouseButton::Middle => Some(MouseButtonKind::Middle),
+        MouseButton::Right => Some(MouseButtonKind::Right),
+        _ => None,
     }
 }
 
@@ -2999,21 +4692,21 @@ fn winit_to_term_key(key: &Key) -> Option<TermKey> {
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn set_clipboard_text(text: &str) {
+pub(crate) fn set_clipboard_text(text: &str) {
     if let Ok(mut cb) = arboard::Clipboard::new() {
         let _ = cb.set_text(text.to_owned());
     }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn set_clipboard_text(_text: &str) {}
+pub(crate) fn set_clipboard_text(_text: &str) {}
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
-fn get_clipboard_text() -> Option<String> {
+pub(crate) fn get_clipboard_text() -> Option<String> {
     arboard::Clipboard::new().ok()?.get_text().ok()
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-fn get_clipboard_text() -> Option<String> {
+pub(crate) fn get_clipboard_text() -> Option<String> {
     None
 }

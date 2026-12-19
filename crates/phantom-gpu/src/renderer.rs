@@ -1185,20 +1185,40 @@ impl Renderer {
                     continue;
                 };
                 let vis_row = placement.abs_row as isize - base_abs as isize;
-                let dest_x = pane.x + placement.col as f32 * cell_w;
-                let dest_y = scrolled_y + vis_row as f32 * cell_h;
+                let dest_x = pane.x + placement.col as f32 * cell_w + placement.offset_x as f32;
+                let dest_y = scrolled_y + vis_row as f32 * cell_h + placement.offset_y as f32;
+                let img_w = cached.width.max(1) as f32;
+                let img_h = cached.height.max(1) as f32;
+                let sx0 = (placement.source_x as f32).min(img_w);
+                let sy0 = (placement.source_y as f32).min(img_h);
+                let sw = if placement.source_w > 0 {
+                    (placement.source_w as f32).min((img_w - sx0).max(1.0))
+                } else {
+                    (img_w - sx0).max(1.0)
+                };
+                let sh = if placement.source_h > 0 {
+                    (placement.source_h as f32).min((img_h - sy0).max(1.0))
+                } else {
+                    (img_h - sy0).max(1.0)
+                };
+                let uv_rect = [
+                    sx0 / img_w,
+                    sy0 / img_h,
+                    (sx0 + sw) / img_w,
+                    (sy0 + sh) / img_h,
+                ];
                 let (dest_w, dest_h) = if placement.cols > 0 && placement.rows > 0 {
                     (placement.cols as f32 * cell_w, placement.rows as f32 * cell_h)
                 } else if placement.cols > 0 {
                     let dw = placement.cols as f32 * cell_w;
-                    let dh = dw * (cached.height as f32 / cached.width.max(1) as f32);
+                    let dh = dw * (sh / sw.max(1.0));
                     (dw, dh)
                 } else if placement.rows > 0 {
                     let dh = placement.rows as f32 * cell_h;
-                    let dw = dh * (cached.width as f32 / cached.height.max(1) as f32);
+                    let dw = dh * (sw / sh.max(1.0));
                     (dw, dh)
                 } else {
-                    (cached.width as f32, cached.height as f32)
+                    (sw, sh)
                 };
 
                 if dest_x + dest_w <= pane.x
@@ -1215,7 +1235,7 @@ impl Renderer {
                     opacity: 1.0,
                     repeat_mode: 0,
                     dest_rect: [dest_x, dest_y, dest_w, dest_h],
-                    uv_rect: [0.0, 0.0, 1.0, 1.0],
+                    uv_rect,
                 });
                 let cmd = KittyDrawCmd {
                     tex_key: key,
@@ -1300,7 +1320,12 @@ impl Renderer {
             let top_y = first_pane.y - first_pane.scroll_pixel_offset + cur.row as f32 * ch;
             // Bottom-left origin matching Shadertoy / Ghostty custom-shader convention.
             let next_rect = [cx, vp[1] - top_y, cw, ch];
-            let next_color = rgba_to_f32_array(theme.cursor.to_rgba_u32(
+            let next_cur_rgb = first_pane
+                .terminal
+                .effective_cursor_override()
+                .map(|(r, g, b)| RgbColor::new(r, g, b))
+                .unwrap_or(theme.cursor);
+            let next_color = rgba_to_f32_array(next_cur_rgb.to_rgba_u32(
                 (self.style_options.cursor_opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
             ));
             if (next_rect[0] - self.cur_cursor_rect[0]).abs() > 0.1
@@ -1321,9 +1346,14 @@ impl Renderer {
         // 1. Build cell instances across panes and UI text glyphs (populates GlyphAtlas uploads).
         let mut all_cells: Vec<GpuCellInstance> = Vec::new();
         let mut pane_ranges: Vec<(f32, f32, f32, f32, u32, u32)> = Vec::with_capacity(panes.len());
+        let mut pane_cursor_overrides: Vec<Option<(u8, u8, u8)>> = Vec::with_capacity(panes.len());
+        let pane0_bg_override = panes
+            .first()
+            .and_then(|p| p.terminal.effective_bg_override());
 
         for (p_idx, pane) in panes.iter_mut().enumerate() {
             let start = all_cells.len() as u32;
+            pane_cursor_overrides.push(pane.terminal.effective_cursor_override());
             let pane_extra = extras.get(p_idx).unwrap_or(&default_extras);
             build_pane_cells_ex(
                 pane.terminal,
@@ -1496,7 +1526,6 @@ impl Renderer {
             }),
         );
 
-        let cur_rgb = rgba_to_f32_array(theme.cursor.to_rgba_u32(255));
         let cur_text_rgba = match theme.cursor_text {
             Some(c) => rgba_to_f32_array(c.to_rgba_u32(255)),
             None => [0.0, 0.0, 0.0, 0.0],
@@ -1506,6 +1535,13 @@ impl Renderer {
         for (idx, &(px, py, _pw, _ph, _start, _count)) in
             pane_ranges.iter().take(MAX_PANE_UNIFORMS).enumerate()
         {
+            let pane_cur = pane_cursor_overrides
+                .get(idx)
+                .copied()
+                .flatten()
+                .map(|(r, g, b)| RgbColor::new(r, g, b))
+                .unwrap_or(theme.cursor);
+            let cur_rgb = rgba_to_f32_array(pane_cur.to_rgba_u32(255));
             let offset = (idx * self.cell_uniform_stride) as u64;
             self.queue.write_buffer(
                 &self.cell_uniform_buf,
@@ -1559,7 +1595,14 @@ impl Renderer {
             &surface_view
         };
 
-        let clear = theme.background.to_wgpu_color(opacity as f64);
+        let clear_rgb = if pane_ranges.len() == 1 {
+            pane0_bg_override
+                .map(|(r, g, b)| RgbColor::new(r, g, b))
+                .unwrap_or(theme.background)
+        } else {
+            theme.background
+        };
+        let clear = clear_rgb.to_wgpu_color(opacity as f64);
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("phantom-main-pass"),
@@ -1750,7 +1793,14 @@ pub fn build_pane_cells_ex(
     let sel = term.selection.map(|s| s.normalized());
     let styles = term.styles.clone();
     let graphemes = term.graphemes.clone();
-    let default_bg_rgb = theme.background;
+    let fg_override = term.effective_fg_override().map(|(r, g, b)| RgbColor::new(r, g, b));
+    let bg_override = term.effective_bg_override().map(|(r, g, b)| RgbColor::new(r, g, b));
+    let default_fg_rgb = fg_override.unwrap_or(theme.foreground);
+    let default_bg_rgb = bg_override.unwrap_or(theme.background);
+    let mut palette_overrides = [None; 256];
+    for (idx, slot) in palette_overrides.iter_mut().enumerate() {
+        *slot = term.palette_override(idx as u8).map(|(r, g, b)| RgbColor::new(r, g, b));
+    }
     let cell_bg_alpha = if opts.background_opacity_cells {
         (window_opacity.clamp(0.0, 1.0) * 255.0).round() as u8
     } else {
@@ -1847,15 +1897,26 @@ pub fn build_pane_cells_ex(
                 }
                 other => other,
             };
-            let mut fg_rgb = resolve_rgb(resolved_fg_color, theme.foreground, theme);
+            let mut fg_rgb = resolve_rgb_with_overrides(
+                resolved_fg_color,
+                default_fg_rgb,
+                theme,
+                &palette_overrides,
+            );
             if bold
                 && style.fg == Color::Default
+                && fg_override.is_none()
                 && let Some(bc) = theme.bold_color
             {
                 fg_rgb = bc;
             }
-            let mut bg_rgb = resolve_rgb(style.bg, default_bg_rgb, theme);
-            let mut is_default_bg = style.bg == Color::Default;
+            let mut bg_rgb = resolve_rgb_with_overrides(
+                style.bg,
+                default_bg_rgb,
+                theme,
+                &palette_overrides,
+            );
+            let mut is_default_bg = style.bg == Color::Default && bg_override.is_none();
 
             if style.flags.contains(StyleFlags::INVERSE) {
                 core::mem::swap(&mut fg_rgb, &mut bg_rgb);
@@ -1944,7 +2005,12 @@ pub fn build_pane_cells_ex(
 
             let mut deco_rgba = fg;
             if style.underline_color != Color::Default {
-                let ul_rgb = resolve_rgb(style.underline_color, fg_rgb, theme);
+                let ul_rgb = resolve_rgb_with_overrides(
+                    style.underline_color,
+                    fg_rgb,
+                    theme,
+                    &palette_overrides,
+                );
                 deco_rgba = ul_rgb.to_rgba_u32(255);
                 flags_deco |= FLAG_CUSTOM_DECO_RGBA;
             }
@@ -2043,10 +2109,8 @@ fn is_ligature_operator(ch: char) -> bool {
 }
 
 #[inline]
-fn placement_z(_placement: &KittyPlacement) -> i32 {
-    // Current `phantom-vt::KittyPlacement` does not yet carry a `z` field;
-    // Wave 2 can wire `_placement.z` here once `vt-pty` merges.
-    0
+fn placement_z(placement: &KittyPlacement) -> i32 {
+    placement.z_index
 }
 
 fn has_required_post_entries(wgsl: &str) -> bool {
@@ -2078,11 +2142,22 @@ fn hash_kitty_image(width: u32, height: u32, data: &[u8]) -> u64 {
     hasher.finish()
 }
 
-fn resolve_rgb(c: Color, default: RgbColor, theme: &Theme) -> RgbColor {
+fn resolve_rgb_with_overrides(
+    c: Color,
+    default: RgbColor,
+    theme: &Theme,
+    palette_overrides: &[Option<RgbColor>; 256],
+) -> RgbColor {
     match c {
         Color::Default => default,
         Color::Rgb(r, g, b) => RgbColor::new(r, g, b),
-        Color::Indexed(idx) => indexed_to_rgb(idx, theme),
+        Color::Indexed(idx) => {
+            if let Some(ov) = palette_overrides[idx as usize] {
+                ov
+            } else {
+                indexed_to_rgb(idx, theme)
+            }
+        }
     }
 }
 
