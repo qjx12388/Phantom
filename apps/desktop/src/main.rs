@@ -1,49 +1,9 @@
-use std::path::PathBuf;
 use std::time::Instant;
 
-use clap::Parser;
-use phantom_app::{AppEvent, LaunchOptions, PhantomApp};
+use phantom_app::cli::{CliOutcome, run_cli_args};
+use phantom_app::{AppEvent, PhantomApp};
 use phantom_vt::Terminal;
 use winit::event_loop::EventLoop;
-
-#[derive(Parser)]
-#[command(
-    name = "phantom",
-    about = "Phantom ultra-low-resource GPU terminal with real-time E2EE sync"
-)]
-struct Cli {
-    /// Path to config file (Ghostty key=value or TOML; defaults to ~/.config/phantom/config.toml or Ghostty config)
-    #[arg(long)]
-    config: Option<PathBuf>,
-
-    /// Print the active configuration in Ghostty format and exit
-    #[arg(long)]
-    show_config: bool,
-
-    /// Theme name override (e.g. ghostty, tokyonight-night, catppuccin-mocha, dracula, nord, rose-pine)
-    #[arg(long)]
-    theme: Option<String>,
-
-    /// Sync daemon address (QUIC host:port or ws://host:port)
-    #[arg(long)]
-    connect: Option<String>,
-
-    /// Attach directly to a multiplexed phantomd session ID
-    #[arg(long)]
-    attach: Option<u64>,
-
-    /// Connect directly to a configured SSH profile name
-    #[arg(long)]
-    ssh: Option<String>,
-
-    /// Override shell executable
-    #[arg(long)]
-    shell: Option<String>,
-
-    /// Run quick built-in VT parser throughput & memory check and exit
-    #[arg(long)]
-    bench_vt: bool,
-}
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -53,29 +13,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    let cli = Cli::parse();
-    if cli.bench_vt {
-        run_quick_vt_bench();
-        return Ok(());
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    match run_cli_args(&raw_args) {
+        CliOutcome::Exit {
+            code,
+            stdout,
+            stderr,
+        } => {
+            if !stdout.is_empty() {
+                print!("{stdout}");
+            }
+            if !stderr.is_empty() {
+                eprint!("{stderr}");
+            }
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        CliOutcome::Run {
+            opts,
+            ghostty_args,
+            exec_command,
+            startup_action,
+            bench_vt,
+        } => {
+            if bench_vt {
+                run_quick_vt_bench();
+                return Ok(());
+            }
+            let event_loop = EventLoop::<AppEvent>::with_user_event().build()?;
+            PhantomApp::run_with_cli(event_loop, opts, ghostty_args, exec_command, startup_action)
+        }
     }
-    if cli.show_config {
-        print!(
-            "{}",
-            phantom_app::format_effective_config(cli.config.as_deref(), cli.theme.as_deref())
-        );
-        return Ok(());
-    }
-
-    let event_loop = EventLoop::<AppEvent>::with_user_event().build()?;
-    let opts = LaunchOptions {
-        config_path: cli.config,
-        theme_override: cli.theme,
-        connect_addr: cli.connect,
-        attach_session: cli.attach,
-        ssh_profile: cli.ssh,
-        shell_override: cli.shell,
-    };
-    PhantomApp::run_with_event_loop(event_loop, opts)
 }
 
 fn run_quick_vt_bench() {

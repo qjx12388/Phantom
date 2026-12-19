@@ -1,0 +1,474 @@
+use std::collections::BTreeSet;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use phantom_app::cli::{CliOutcome, run_cli_args};
+use phantom_app::keybinds::{KeybindMatch, KeybindState, normalize_trigger_token, triggers_equal};
+use phantom_app::util::{
+    base64_decode, base64_encode, build_render_style_options, decode_input_entry, detect_link_at,
+    find_url_at_col, is_unsafe_paste, map_pointer_shape, parse_codepoint_map, parse_osc7_cwd,
+    sync_terminal_theme, unescape_ghostty_bytes, word_bounds_at,
+};
+use phantom_config::ghostty::{
+    GHOSTTY_DEFAULT_KEYBINDS, GHOSTTY_KNOWN_ACTIONS, GHOSTTY_KNOWN_KEYS, apply_ghostty_config_str,
+};
+use phantom_config::{Config, MetricAdjust};
+use phantom_gpu::atlas::GlyphAtlas;
+use phantom_gpu::{PaneRenderExtras, RenderStyleOptions, build_pane_cells_ex};
+use phantom_vt::protocols::{
+    KeyMods, KittyImageFormat, KittyPlacement, MouseButtonKind, encode_mouse_event,
+};
+use phantom_vt::{MouseTrackingMode, ProgressReport, Terminal};
+use winit::keyboard::ModifiersState;
+use winit::window::CursorIcon;
+
+fn args(xs: &[&str]) -> Vec<String> {
+    xs.iter().map(|s| (*s).to_owned()).collect()
+}
+
+fn temp_file(name: &str, contents: &str) -> std::path::PathBuf {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let p = std::env::temp_dir().join(format!("phantom-app-test-{stamp}-{name}"));
+    std::fs::write(&p, contents).unwrap();
+    p
+}
+
+#[test]
+fn all_88_ghostty_actions_are_handled_in_actions_rs() {
+    let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/actions.rs"))
+        .expect("read actions.rs");
+    assert_eq!(GHOSTTY_KNOWN_ACTIONS.len(), 88);
+    let mut missing = Vec::new();
+    for &action in GHOSTTY_KNOWN_ACTIONS {
+        let needle = format!("\"{action}\"");
+        if !src.contains(&needle) {
+            missing.push(action);
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "missing Ghostty action handlers in actions.rs: {missing:?}"
+    );
+}
+
+#[test]
+fn keybind_engine_defaults_overrides_sequences_tables_and_remaps() {
+    // 1. Default 93 binds loaded when not cleared.
+    let cfg = Config::default();
+    let mut kb = KeybindState::default();
+    kb.rebuild_from_config(&cfg);
+    assert_eq!(kb.effective_rules().len(), GHOSTTY_DEFAULT_KEYBINDS.len());
+    assert_eq!(kb.effective_rules().len(), 93);
+
+    match kb.match_trigger("cmd+t") {
+        KeybindMatch::Rule(r) => assert_eq!(r.action, "new_tab"),
+        other => panic!("expected new_tab rule, got {other:?}"),
+    }
+
+    // 2. Cleared defaults + user overrides + chained + performable + unconsumed + sequence + table.
+    let mut custom = Config::default();
+    apply_ghostty_config_str(
+        "keybind = clear\n\
+         keybind = super+t=new_window\n\
+         keybind = ctrl+a>n=new_tab\n\
+         keybind = performable:unconsumed:super+c=copy_to_clipboard\n\
+         keybind = super+x=chain=new_tab\n\
+         keybind = super+x=chain=next_tab\n\
+         keybind = resize/h=resize_split:left,10\n\
+         keybind = resize/escape=deactivate_key_table\n\
+         key-remap = ctrl=super\n",
+        &mut custom,
+    );
+    assert!(custom.keybinds_cleared);
+    kb.rebuild_from_config(&custom);
+
+    // Modifier remap: ctrl -> super.
+    let remapped = kb.apply_remaps(ModifiersState::CONTROL);
+    assert!(remapped.super_key());
+    assert!(!remapped.control_key());
+
+    // User override works.
+    match kb.match_trigger("super+t") {
+        KeybindMatch::Rule(r) => assert_eq!(r.action, "new_window"),
+        other => panic!("expected override new_window, got {other:?}"),
+    }
+
+    // Sequence: ctrl+a -> PendingSequence, then n -> Rule(new_tab).
+    assert_eq!(kb.match_trigger("ctrl+a"), KeybindMatch::PendingSequence);
+    match kb.match_trigger("n") {
+        KeybindMatch::Rule(r) => assert_eq!(r.action, "new_tab"),
+        other => panic!("expected sequence new_tab, got {other:?}"),
+    }
+
+    // Performable + unconsumed flags preserved.
+    match kb.match_trigger("super+c") {
+        KeybindMatch::Rule(r) => {
+            assert!(r.performable);
+            assert!(r.unconsumed);
+            assert_eq!(r.action, "copy_to_clipboard");
+        }
+        other => panic!("expected performable copy rule, got {other:?}"),
+    }
+
+    // Key table + one-shot auto-pop.
+    kb.activate_table("resize", true);
+    assert_eq!(kb.active_table(), Some("resize"));
+    match kb.match_trigger("h") {
+        KeybindMatch::Rule(r) => assert_eq!(r.action, "resize_split:left,10"),
+        other => panic!("expected table rule, got {other:?}"),
+    }
+    assert_eq!(kb.active_table(), None);
+
+    // Non-one-shot table stays active until deactivated.
+    kb.activate_table("resize", false);
+    match kb.match_trigger("h") {
+        KeybindMatch::Rule(r) => assert_eq!(r.action, "resize_split:left,10"),
+        other => panic!("expected persistent table rule, got {other:?}"),
+    }
+    assert_eq!(kb.active_table(), Some("resize"));
+    kb.deactivate_all_tables();
+    assert_eq!(kb.active_table(), None);
+
+    // Trigger alias normalization.
+    assert!(triggers_equal("cmd+arrow_left", "super+left"));
+    assert!(triggers_equal("opt+digit_1", "alt+1"));
+    assert_eq!(normalize_trigger_token("shift+ctrl+cmd+k"), "ctrl+shift+super+k");
+}
+
+#[test]
+fn mouse_encoding_and_vt_protocols_osc_52_8_4_10_11_12_9_22_777() {
+    // Mouse SGR press / release / wheel / motion.
+    let press = encode_mouse_event(
+        MouseButtonKind::Left,
+        4,
+        2,
+        true,
+        false,
+        KeyMods::empty(),
+        MouseTrackingMode::ButtonEvent,
+        true,
+    )
+    .unwrap();
+    assert_eq!(press, b"\x1b[<0;5;3M");
+    let release = encode_mouse_event(
+        MouseButtonKind::Left,
+        4,
+        2,
+        false,
+        false,
+        KeyMods::CTRL,
+        MouseTrackingMode::ButtonEvent,
+        true,
+    )
+    .unwrap();
+    assert_eq!(release, b"\x1b[<16;5;3m");
+    let wheel = encode_mouse_event(
+        MouseButtonKind::WheelUp,
+        1,
+        1,
+        true,
+        false,
+        KeyMods::empty(),
+        MouseTrackingMode::X10,
+        true,
+    )
+    .unwrap();
+    assert_eq!(wheel, b"\x1b[<64;2;2M");
+
+    // OSC 52 write + read.
+    let mut term = Terminal::new(80, 24);
+    let cfg = Config::default();
+    sync_terminal_theme(&mut term, &cfg);
+    let b64 = base64_encode(b"phantom clipboard");
+    assert_eq!(base64_decode(b64.as_bytes()).unwrap(), b"phantom clipboard");
+    term.feed(format!("\x1b]52;c;{b64}\x1b\\").as_bytes());
+    assert_eq!(
+        term.pending_clipboard.take().unwrap().1,
+        b64.as_bytes()
+    );
+    term.feed(b"\x1b]52;c;?\x1b\\");
+    assert_eq!(term.pending_clipboard_read.take(), Some(b'c'));
+
+    // OSC 8 hyperlink + plain URL detection.
+    term.feed(b"\x1b]8;;https://example.com/docs\x1b\\Docs\x1b]8;;\x1b\\ visit https://rust-lang.org.");
+    let (hid, url) = detect_link_at(&mut term, 1, 0, true, true);
+    assert!(hid.is_some());
+    assert_eq!(url.as_deref(), Some("https://example.com/docs"));
+    let (hid2, url2) = detect_link_at(&mut term, 14, 0, true, true);
+    assert!(hid2.is_none());
+    assert_eq!(url2.as_deref(), Some("https://rust-lang.org"));
+    assert_eq!(
+        find_url_at_col("see https://ghostty.org/docs).", 8).as_deref(),
+        Some("https://ghostty.org/docs")
+    );
+
+    // OSC 9;4 progress, OSC 777 notification, OSC 22 pointer shape.
+    term.feed(b"\x1b]9;4;1;42\x07");
+    assert_eq!(term.progress, Some(ProgressReport::Normal(42)));
+    term.feed(b"\x1b]777;notify;Build;Finished cleanly\x07");
+    assert_eq!(
+        term.pending_notifications.pop(),
+        Some(("Build".to_owned(), "Finished cleanly".to_owned()))
+    );
+    term.feed(b"\x1b]22;pointer\x07");
+    assert_eq!(term.pointer_shape.as_deref(), Some("pointer"));
+    assert_eq!(map_pointer_shape("pointer"), CursorIcon::Pointer);
+
+    // OSC 4/10/11/12 color overrides flow into phantom_gpu::build_pane_cells_ex.
+    term.feed(b"\x1b]4;1;rgb:ff/11/22\x1b\\\x1b]10;#aabbcc\x1b\\\x1b]11;#112233\x1b\\\x1b]12;#445566\x1b\\");
+    assert_eq!(term.palette_override(1), Some((0xff, 0x11, 0x22)));
+    assert_eq!(term.effective_fg_override(), Some((0xaa, 0xbb, 0xcc)));
+    assert_eq!(term.effective_bg_override(), Some((0x11, 0x22, 0x33)));
+    assert_eq!(term.effective_cursor_override(), Some((0x44, 0x55, 0x66)));
+    term.feed(b"\x1b[31mR");
+    let mut atlas = GlyphAtlas::new("", 13.0, 1.0);
+    let mut out = Vec::new();
+    build_pane_cells_ex(
+        &mut term,
+        &cfg.theme,
+        0.5,
+        &RenderStyleOptions::default(),
+        &PaneRenderExtras::default(),
+        1.0,
+        &mut atlas,
+        &mut out,
+    );
+    let r_cell = out
+        .iter()
+        .find(|c| c.fg_rgba == cfg.theme.foreground.to_rgba_u32(255) || (c.fg_rgba & 0xffffff) == 0x2211ff)
+        .expect("styled cell emitted");
+    // RGBA packed as little-endian R | (G<<8) | (B<<16) | (A<<24)
+    assert_eq!(r_cell.fg_rgba & 0xff, 0xff);
+    assert_eq!((r_cell.fg_rgba >> 8) & 0xff, 0x11);
+    assert_eq!((r_cell.fg_rgba >> 16) & 0xff, 0x22);
+    assert_eq!(r_cell.bg_rgba & 0xff, 0x11);
+    assert_eq!((r_cell.bg_rgba >> 8) & 0xff, 0x22);
+    assert_eq!((r_cell.bg_rgba >> 16) & 0xff, 0x33);
+
+    // Kitty placement fields (z_index, offset, crop) round-trip cleanly.
+    let p = KittyPlacement {
+        image_id: 1,
+        placement_id: 2,
+        abs_row: 0,
+        col: 0,
+        cols: 4,
+        rows: 2,
+        source_x: 1,
+        source_y: 2,
+        source_w: 10,
+        source_h: 8,
+        offset_x: 3,
+        offset_y: 4,
+        z_index: -5,
+        cursor_movement: 0,
+    };
+    assert_eq!(p.z_index, -5);
+    assert_eq!((p.source_x, p.source_y, p.source_w, p.source_h), (1, 2, 10, 8));
+    assert_eq!((p.offset_x, p.offset_y), (3, 4));
+    let _ = KittyImageFormat::Rgba32;
+}
+
+#[test]
+fn util_helpers_style_options_paste_guard_and_word_bounds() {
+    assert_eq!(unescape_ghostty_bytes(r"a\x05\n\e\t\\"), b"a\x05\n\x1b\t\\");
+    assert_eq!(decode_input_entry("text:hi\\n"), b"hi\n");
+    assert_eq!(decode_input_entry("raw:hi\\n"), b"hi\\n");
+    assert!(is_unsafe_paste("rm -rf /\n", false, true));
+    assert!(!is_unsafe_paste("echo ok\n", true, true));
+    assert!(is_unsafe_paste("echo ok\n", true, false));
+    assert!(is_unsafe_paste("hi\x1b[201~evil", true, true));
+    assert!(parse_osc7_cwd("file://localhost/tmp").is_some());
+
+    let cp_map = parse_codepoint_map(&[("U+E000-U+E0FF,U+2764".into(), "Symbols Nerd Font".into())]);
+    assert_eq!(cp_map.len(), 2);
+    assert_eq!(cp_map[0], (0xE000, 0xE0FF, "Symbols Nerd Font".to_owned()));
+    assert_eq!(cp_map[1], (0x2764, 0x2764, "Symbols Nerd Font".to_owned()));
+
+    let mut cfg = Config {
+        alpha_blending: "linear-corrected".into(),
+        bold_is_bright: true,
+        adjust_underline_position: MetricAdjust { px: 2.0, percent: 0.0 },
+        adjust_cursor_height: MetricAdjust { px: 0.0, percent: 10.0 },
+        font_thicken: true,
+        font_thicken_strength: 180,
+        minimum_contrast: 4.5,
+        ..Config::default()
+    };
+    cfg.font_codepoint_map = vec![("U+2500".into(), "TestFont".into())];
+    let opts = build_render_style_options(&cfg, 2.0, 20.0, false);
+    assert!(opts.alpha_blending_linear);
+    assert!(opts.bold_is_bright);
+    assert!(!opts.focused);
+    assert!((opts.adjust_underline_pos - 4.0).abs() < 1e-3);
+    assert!((opts.adjust_cursor_height - 2.0).abs() < 1e-3);
+    assert_eq!(opts.font_thicken_strength, 180);
+    assert_eq!(opts.font_codepoint_map.len(), 1);
+
+    let (s, e) = word_bounds_at("foo-bar baz", 4, "-");
+    assert_eq!((s, e), (0, 6));
+    let (s2, e2) = word_bounds_at("foo-bar baz", 4, "");
+    assert_eq!((s2, e2), (4, 6));
+}
+
+#[test]
+fn ghostty_cli_subcommands_and_flags() {
+    // +list-actions matches all 88 Ghostty actions.
+    match run_cli_args(&args(&["+list-actions"])) {
+        CliOutcome::Exit { code, stdout, .. } => {
+            assert_eq!(code, 0);
+            let lines: BTreeSet<&str> = stdout.lines().collect();
+            assert_eq!(lines.len(), GHOSTTY_KNOWN_ACTIONS.len());
+            for &a in GHOSTTY_KNOWN_ACTIONS {
+                assert!(lines.contains(a), "missing {a}");
+            }
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+
+    // +show-config --default emits all 211 Ghostty keys.
+    match run_cli_args(&args(&["+show-config", "--default"])) {
+        CliOutcome::Exit { code, stdout, .. } => {
+            assert_eq!(code, 0);
+            let keys: BTreeSet<&str> = stdout
+                .lines()
+                .filter_map(|l| l.split_once('=').map(|(k, _)| k.trim()))
+                .collect();
+            for &k in GHOSTTY_KNOWN_KEYS {
+                assert!(keys.contains(k), "missing default key {k}");
+            }
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+
+    // +validate-config valid / invalid / missing.
+    let valid_path = temp_file("valid.ghostty", "font-size = 14\nbold-color = bright\n");
+    match run_cli_args(&args(&[
+        "+validate-config",
+        &format!("--config-file={}", valid_path.display()),
+    ])) {
+        CliOutcome::Exit { code, stderr, .. } => {
+            assert_eq!(code, 0, "stderr: {stderr}");
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+    let _ = std::fs::remove_file(&valid_path);
+
+    let bad_path = temp_file("bad.ghostty", "definitely-not-a-key = 123\n");
+    match run_cli_args(&args(&[
+        "+validate-config",
+        &format!("--config-file={}", bad_path.display()),
+    ])) {
+        CliOutcome::Exit { code, stderr, .. } => {
+            assert_ne!(code, 0);
+            assert!(stderr.contains("definitely-not-a-key"));
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+    let _ = std::fs::remove_file(&bad_path);
+
+    match run_cli_args(&args(&[
+        "+validate-config",
+        "--config-file=/tmp/does-not-exist-phantom-xyz.conf",
+    ])) {
+        CliOutcome::Exit { code, .. } => assert_ne!(code, 0),
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+
+    // +list-themes, +list-keybinds --default, +list-colors, +explain-config, +boo, +show-face.
+    match run_cli_args(&args(&["+list-themes"])) {
+        CliOutcome::Exit { code, stdout, .. } => {
+            assert_eq!(code, 0);
+            assert!(stdout.contains("tokyonight-night"));
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+    match run_cli_args(&args(&["+list-keybinds", "--default", "--plain"])) {
+        CliOutcome::Exit { code, stdout, .. } => {
+            assert_eq!(code, 0);
+            assert_eq!(stdout.lines().count(), 93);
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+    match run_cli_args(&args(&["+list-colors"])) {
+        CliOutcome::Exit { code, stdout, .. } => {
+            assert_eq!(code, 0);
+            assert!(stdout.contains("palette = 0="));
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+    match run_cli_args(&args(&["+explain-config", "font-size"])) {
+        CliOutcome::Exit { code, stdout, .. } => {
+            assert_eq!(code, 0);
+            assert!(stdout.contains("Font size"));
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+    match run_cli_args(&args(&["+boo"])) {
+        CliOutcome::Exit { code, stdout, .. } => {
+            assert_eq!(code, 0);
+            assert!(stdout.contains("boo!"));
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+    match run_cli_args(&args(&["+show-face", "--cp=0x41"])) {
+        CliOutcome::Exit { code, stdout, .. } => {
+            assert_eq!(code, 0);
+            assert!(stdout.contains("0x41"));
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+    match run_cli_args(&args(&["+ssh-cache"])) {
+        CliOutcome::Exit { code, .. } => assert_eq!(code, 0),
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+    match run_cli_args(&args(&["+crash-report"])) {
+        CliOutcome::Exit { code, .. } => assert_eq!(code, 0),
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+    match run_cli_args(&args(&["+version"])) {
+        CliOutcome::Exit { code, stdout, .. } => {
+            assert_eq!(code, 0);
+            assert!(stdout.contains("Phantom"));
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+
+    // -e <cmd> [args...] and --<ghostty-key>=<value> + Phantom flags.
+    match run_cli_args(&args(&[
+        "--font-size=19",
+        "--bold-color=bright",
+        "--theme",
+        "nord",
+        "--attach",
+        "42",
+        "-e",
+        "echo",
+        "hello world",
+    ])) {
+        CliOutcome::Run {
+            opts,
+            ghostty_args,
+            exec_command,
+            bench_vt,
+            ..
+        } => {
+            assert_eq!(opts.theme_override.as_deref(), Some("nord"));
+            assert_eq!(opts.attach_session, Some(42));
+            assert_eq!(ghostty_args, vec!["--font-size=19", "--bold-color=bright"]);
+            assert_eq!(exec_command.as_deref(), Some("echo 'hello world'"));
+            assert!(!bench_vt);
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+
+    // Invalid Ghostty CLI flag exits non-zero.
+    match run_cli_args(&args(&["--not-a-real-option=1"])) {
+        CliOutcome::Exit { code, stderr, .. } => {
+            assert_ne!(code, 0);
+            assert!(stderr.contains("not-a-real-option"));
+        }
+        other => panic!("unexpected outcome: {other:?}"),
+    }
+}
