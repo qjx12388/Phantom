@@ -313,6 +313,29 @@ mod native {
                 .map_err(|_| PtyError::Spawn("killer mutex poisoned".into()))?;
             killer.kill().map_err(PtyError::Io)
         }
+
+        pub fn is_password_input_active(&self) -> bool {
+            #[cfg(unix)]
+            {
+                let Ok(m) = self.master.lock() else {
+                    return false;
+                };
+                let Some(fd) = m.as_raw_fd() else {
+                    return false;
+                };
+                let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+                // SAFETY: `fd` is a valid open PTY master owned by `self.master`.
+                if unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) } != 0 {
+                    return false;
+                }
+                let termios = unsafe { termios.assume_init() };
+                (termios.c_lflag & libc::ICANON) != 0 && (termios.c_lflag & libc::ECHO) == 0
+            }
+            #[cfg(not(unix))]
+            {
+                false
+            }
+        }
     }
 }
 
@@ -391,5 +414,9 @@ impl LocalPty {
 
     pub fn kill(&self) -> Result<(), PtyError> {
         Err(PtyError::UnsupportedPlatform)
+    }
+
+    pub fn is_password_input_active(&self) -> bool {
+        false
     }
 }

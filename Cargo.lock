@@ -2955,6 +2955,7 @@ dependencies = [
 name = "phantom-pty"
 version = "0.0.1"
 dependencies = [
+ "libc",
  "portable-pty",
  "thiserror 2.0.21",
 ]

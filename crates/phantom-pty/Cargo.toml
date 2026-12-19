@@ -9,3 +9,6 @@ thiserror.workspace = true
 
 [target.'cfg(not(any(target_os = "ios", target_os = "android")))'.dependencies]
 portable-pty.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
