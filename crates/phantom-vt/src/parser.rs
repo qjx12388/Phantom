@@ -4,6 +4,7 @@ use crate::terminal::Terminal;
 const MAX_CSI_PARAMS: usize = 32;
 const MAX_INTERMEDIATES: usize = 4;
 const MAX_OSC_LEN: usize = 1024 * 1024;
+const MAX_DCS_LEN: usize = 64 * 1024;
 const MAX_APC_LEN: usize = 16 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,7 +17,7 @@ enum State {
     CsiIntermediate,
     CsiIgnore,
     OscString,
-    DcsEntry,
+    DcsString,
     ApcString,
 }
 
@@ -32,6 +33,7 @@ pub struct Parser {
     intermediate_len: usize,
     private_marker: Option<u8>,
     osc_buf: Vec<u8>,
+    dcs_buf: Vec<u8>,
     apc_buf: Vec<u8>,
     esc_pending_after_osc: bool,
     utf8_buf: [u8; 4],
@@ -58,6 +60,7 @@ impl Parser {
             intermediate_len: 0,
             private_marker: None,
             osc_buf: Vec::with_capacity(256),
+            dcs_buf: Vec::new(),
             apc_buf: Vec::new(),
             esc_pending_after_osc: false,
             utf8_buf: [0; 4],
@@ -117,7 +120,7 @@ impl Parser {
                 }
             }
             State::OscString => self.step_osc(term, b),
-            State::DcsEntry => self.step_string_ignore(b),
+            State::DcsString => self.step_dcs(term, b),
             State::ApcString => self.step_apc(term, b),
         }
     }
@@ -155,6 +158,7 @@ impl Parser {
 
         match b {
             0x1B => self.enter_escape(),
+            0x05 => term.handle_enq(),
             0x07 => term.bell(),
             0x08 => term.backspace(),
             0x09 => term.tab(),
@@ -201,7 +205,11 @@ impl Parser {
                 self.esc_pending_after_osc = false;
                 self.state = State::OscString;
             }
-            b'P' => self.state = State::DcsEntry,
+            b'P' => {
+                self.dcs_buf.clear();
+                self.esc_pending_after_osc = false;
+                self.state = State::DcsString;
+            }
             b'_' => {
                 self.apc_buf.clear();
                 self.esc_pending_after_osc = false;
@@ -303,7 +311,7 @@ impl Parser {
             self.esc_pending_after_osc = false;
             if b == b'\\' {
                 let raw = core::mem::take(&mut self.osc_buf);
-                self.dispatch_osc(term, &raw);
+                self.dispatch_osc(term, &raw, false);
                 self.osc_buf = raw;
                 self.osc_buf.clear();
                 self.state = State::Ground;
@@ -319,7 +327,7 @@ impl Parser {
         match b {
             0x07 => {
                 let raw = core::mem::take(&mut self.osc_buf);
-                self.dispatch_osc(term, &raw);
+                self.dispatch_osc(term, &raw, true);
                 self.osc_buf = raw;
                 self.osc_buf.clear();
                 self.state = State::Ground;
@@ -328,6 +336,40 @@ impl Parser {
             _ => {
                 if self.osc_buf.len() < MAX_OSC_LEN {
                     self.osc_buf.push(b);
+                }
+            }
+        }
+    }
+
+    fn step_dcs(&mut self, term: &mut Terminal, b: u8) {
+        if self.esc_pending_after_osc {
+            self.esc_pending_after_osc = false;
+            if b == b'\\' {
+                let raw = core::mem::take(&mut self.dcs_buf);
+                term.handle_dcs(&raw);
+                self.dcs_buf = raw;
+                self.dcs_buf.clear();
+                self.state = State::Ground;
+                return;
+            } else {
+                self.dcs_buf.clear();
+                self.enter_escape();
+                self.step_escape(term, b);
+                return;
+            }
+        }
+        match b {
+            0x07 => {
+                let raw = core::mem::take(&mut self.dcs_buf);
+                term.handle_dcs(&raw);
+                self.dcs_buf = raw;
+                self.dcs_buf.clear();
+                self.state = State::Ground;
+            }
+            0x1B => self.esc_pending_after_osc = true,
+            _ => {
+                if self.dcs_buf.len() < MAX_DCS_LEN {
+                    self.dcs_buf.push(b);
                 }
             }
         }
@@ -360,25 +402,9 @@ impl Parser {
         }
     }
 
-    fn step_string_ignore(&mut self, b: u8) {
-        if self.esc_pending_after_osc {
-            self.esc_pending_after_osc = false;
-            if b == b'\\' {
-                self.state = State::Ground;
-            } else {
-                self.enter_escape();
-            }
-            return;
-        }
-        if b == 0x1B {
-            self.esc_pending_after_osc = true;
-        } else if b == 0x07 {
-            self.state = State::Ground;
-        }
-    }
-
     fn execute_c0(&self, term: &mut Terminal, b: u8) {
         match b {
+            0x05 => term.handle_enq(),
             0x07 => term.bell(),
             0x08 => term.backspace(),
             0x09 => term.tab(),
@@ -437,6 +463,7 @@ impl Parser {
             (0, b'H') => term.set_tab_stop(),
             (0, b'M') => term.reverse_index(),
             (0, b'c') => term.full_reset(),
+            (1, b'8') if self.intermediates[0] == b'#' => term.decaln(),
             _ => {}
         }
     }
@@ -446,6 +473,10 @@ impl Parser {
         let private = self.private_marker;
 
         if private == Some(b'?') {
+            if self.intermediate_len == 1 && self.intermediates[0] == b'$' && final_byte == b'p' {
+                term.decrqm_dec(params.first().copied().unwrap_or(0));
+                return;
+            }
             match final_byte {
                 b'h' => {
                     for &p in params {
@@ -458,6 +489,7 @@ impl Parser {
                     }
                 }
                 b'u' => term.query_kitty_keyboard(),
+                b'n' => term.dec_device_status_report(params.first().copied().unwrap_or(0)),
                 _ => {}
             }
             return;
@@ -470,6 +502,7 @@ impl Parser {
                     term.push_kitty_keyboard(flags);
                 }
                 b'c' => term.send_secondary_da(),
+                b'q' if params.first().copied().unwrap_or(0) == 0 => term.send_xtversion(),
                 _ => {}
             }
             return;
@@ -492,11 +525,17 @@ impl Parser {
             return;
         }
 
-        if self.intermediate_len == 1 && self.intermediates[0] == b' ' {
-            if final_byte == b'q' {
-                // DECSCUSR cursor style
-                term.set_cursor_style(params.first().copied().unwrap_or(0));
+        if self.intermediate_len == 1 {
+            match (self.intermediates[0], final_byte) {
+                (b' ', b'q') => term.set_cursor_style(params.first().copied().unwrap_or(0)),
+                (b'$', b'p') => term.decrqm_ansi(params.first().copied().unwrap_or(0)),
+                (b'!', b'p') => term.soft_reset(),
+                _ => {}
             }
+            return;
+        }
+
+        if self.intermediate_len > 0 {
             return;
         }
 
@@ -520,6 +559,7 @@ impl Parser {
                 let col = self.param_or(1, 1).saturating_sub(1);
                 term.set_cursor_pos(col, row);
             }
+            b'I' => term.tab_forward(self.param_or(0, 1)),
             b'J' => term.erase_in_display(params.first().copied().unwrap_or(0)),
             b'K' => term.erase_in_line(params.first().copied().unwrap_or(0)),
             b'L' => term.insert_lines(self.param_or(0, 1)),
@@ -528,6 +568,8 @@ impl Parser {
             b'S' => term.scroll_up(self.param_or(0, 1)),
             b'T' => term.scroll_down(self.param_or(0, 1)),
             b'X' => term.erase_chars(self.param_or(0, 1)),
+            b'Z' => term.tab_backward(self.param_or(0, 1)),
+            b'b' => term.repeat_char(self.param_or(0, 1)),
             b'd' => term.set_cursor_row(self.param_or(0, 1).saturating_sub(1)),
             b'g' => term.clear_tab_stop(params.first().copied().unwrap_or(0)),
             b'h' => {
@@ -551,7 +593,20 @@ impl Parser {
                 };
                 term.set_scroll_region(top, bottom);
             }
-            b's' => term.save_cursor(),
+            b's' => {
+                if term.modes.left_right_margin_mode {
+                    let left = self.param_or(0, 1).saturating_sub(1);
+                    let right = if self.param_len >= 2 && params[1] > 0 {
+                        params[1].saturating_sub(1)
+                    } else {
+                        term.cols().saturating_sub(1)
+                    };
+                    term.set_left_right_margins(left, right);
+                } else {
+                    term.save_cursor();
+                }
+            }
+            b't' => term.window_op(params),
             b'u' => term.restore_cursor(),
             b'c' => term.send_primary_da(),
             _ => {}
@@ -646,15 +701,19 @@ impl Parser {
         term.set_active_style(style);
     }
 
-    fn dispatch_osc(&self, term: &mut Terminal, raw: &[u8]) {
+    fn dispatch_osc(&self, term: &mut Terminal, raw: &[u8], used_bel: bool) {
         let Ok(s) = simdutf8::basic::from_utf8(raw) else {
             return;
         };
-        let Some((cmd, rest)) = s.split_once(';') else {
-            return;
-        };
+        let (cmd, rest) = s.split_once(';').unwrap_or((s, ""));
         match cmd {
-            "0" | "2" => term.set_title(rest),
+            "0" => {
+                term.set_title(rest);
+                term.set_icon_title(rest);
+            }
+            "1" => term.set_icon_title(rest),
+            "2" => term.set_title(rest),
+            "4" => term.handle_osc4(rest, used_bel),
             "7" => term.set_cwd(rest),
             "8" => {
                 // OSC 8 ; params ; URI
@@ -666,13 +725,23 @@ impl Parser {
                     term.set_hyperlink(id_attr, uri);
                 }
             }
+            "9" => term.handle_osc9(rest),
+            "10" => term.handle_osc_dynamic_color(10, rest, used_bel),
+            "11" => term.handle_osc_dynamic_color(11, rest, used_bel),
+            "12" => term.handle_osc_dynamic_color(12, rest, used_bel),
+            "22" => term.set_pointer_shape(rest),
             "52" => {
                 if let Some((sel, b64)) = rest.split_once(';') {
                     let sel_byte = sel.as_bytes().first().copied().unwrap_or(b'c');
                     term.handle_osc52(sel_byte, b64.as_bytes());
                 }
             }
+            "104" => term.reset_palette_colors(rest),
+            "110" => term.reset_fg_color(),
+            "111" => term.reset_bg_color(),
+            "112" => term.reset_cursor_color(),
             "133" => term.handle_osc133(rest),
+            "777" => term.handle_osc777(rest),
             _ => {}
         }
     }

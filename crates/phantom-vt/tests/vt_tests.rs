@@ -1,6 +1,9 @@
-use phantom_vt::Terminal;
 use phantom_vt::cell::{Cell, Color, StyleFlags, UnderlineStyle};
-use phantom_vt::protocols::{KeyEventKind, KeyMods, KittyKeyboardFlags, TermKey, encode_key_event};
+use phantom_vt::protocols::{
+    KeyEventKind, KeyMods, KittyKeyboardFlags, MouseButtonKind, TermKey, encode_key_event,
+    encode_key_event_full, encode_mouse_event,
+};
+use phantom_vt::{GraphemeWidthMethod, MouseTrackingMode, ProgressReport, Terminal};
 
 #[test]
 fn cell_is_exactly_8_bytes() {
@@ -228,4 +231,585 @@ fn wide_chinese_overwrite_selection_and_search() {
     assert!(after_ech[3].is_empty_space());
     assert!(!after_ech[3].is_wide_spacer());
     assert_eq!(after_ech[4].as_char(), Some('世'));
+}
+
+#[test]
+fn grapheme_clustering_respects_mode_2027_and_width_method() {
+    let mut term = Terminal::new(30, 6);
+    // Combining acute accent
+    term.feed("e\u{0301}".as_bytes());
+    assert_eq!(term.screen().cursor.col, 1);
+    let c0 = term.visible_row(0).unwrap().1[0];
+    assert!(c0.is_grapheme());
+    assert_eq!(term.graphemes.get(c0.raw_value()), Some("e\u{0301}"));
+
+    // Variation selector U+FE0F widens heart in Unicode width mode
+    term.feed("\r\n\u{2764}\u{FE0F}".as_bytes());
+    let r1 = term.visible_row_hot(1).unwrap().1;
+    assert!(r1[0].is_grapheme());
+    assert!(r1[0].is_wide());
+    assert!(r1[1].is_wide_spacer());
+    assert_eq!(term.graphemes.get(r1[0].raw_value()), Some("\u{2764}\u{FE0F}"));
+    assert_eq!(term.screen().cursor.col, 2);
+
+    // U+FE0E keeps text presentation narrow
+    term.feed("\u{2764}\u{FE0E}".as_bytes());
+    let r1 = term.visible_row_hot(1).unwrap().1;
+    assert!(r1[2].is_grapheme());
+    assert!(!r1[2].is_wide());
+    assert_eq!(term.graphemes.get(r1[2].raw_value()), Some("\u{2764}\u{FE0E}"));
+
+    // ZWJ emoji sequence clusters into one cell
+    term.feed("\r\n👨\u{200D}👩\u{200D}👧".as_bytes());
+    let r2 = term.visible_row_hot(2).unwrap().1;
+    assert!(r2[0].is_grapheme());
+    assert_eq!(
+        term.graphemes.get(r2[0].raw_value()),
+        Some("👨\u{200D}👩\u{200D}👧")
+    );
+    assert!(r2[0].is_wide());
+
+    // Two flag pairs stay two distinct grapheme cells
+    term.feed("\r\n🇺🇸🇯🇵".as_bytes());
+    let r3 = term.visible_row_hot(3).unwrap().1;
+    assert_eq!(term.graphemes.get(r3[0].raw_value()), Some("🇺🇸"));
+    assert!(r3[0].is_wide());
+    assert_eq!(term.graphemes.get(r3[2].raw_value()), Some("🇯🇵"));
+    assert!(r3[2].is_wide());
+
+    // Skin-tone modifier attaches onto base emoji
+    term.feed("\r\n👍🏽".as_bytes());
+    let r4 = term.visible_row_hot(4).unwrap().1;
+    assert_eq!(term.graphemes.get(r4[0].raw_value()), Some("👍🏽"));
+
+    // Legacy width method does not promote heart+VS16 to wide
+    term.grapheme_width_method = GraphemeWidthMethod::Legacy;
+    term.feed("\r\n\u{2764}\u{FE0F}".as_bytes());
+    let r5 = term.visible_row(5).unwrap().1;
+    assert!(r5[0].is_grapheme());
+    assert!(!r5[0].is_wide());
+
+    // Disabling DEC mode 2027 stops ZWJ/RI/skin-tone clustering
+    term.feed(b"\x1b[?2027l");
+    assert!(!term.modes.grapheme_clustering);
+    term.feed(b"\x1b[?2027$p");
+    assert_eq!(term.pending_replies.pop(), Some(b"\x1b[?2027;2$y".to_vec()));
+    term.feed("\x1b[6;5H👍🏽".as_bytes());
+    let r5 = term.visible_row(5).unwrap().1;
+    assert_eq!(r5[4].as_char(), Some('👍'));
+    assert_eq!(r5[6].as_char(), Some('\u{1F3FD}'));
+}
+
+#[test]
+fn mouse_event_encoding_covers_all_modes_and_sgr() {
+    assert_eq!(
+        encode_mouse_event(
+            MouseButtonKind::Left,
+            0,
+            0,
+            true,
+            false,
+            KeyMods::empty(),
+            MouseTrackingMode::None,
+            true
+        ),
+        None
+    );
+    // X10 legacy press and release
+    assert_eq!(
+        encode_mouse_event(
+            MouseButtonKind::Left,
+            0,
+            0,
+            true,
+            false,
+            KeyMods::empty(),
+            MouseTrackingMode::X10,
+            false
+        ),
+        Some(vec![0x1B, b'[', b'M', 32, 33, 33])
+    );
+    assert_eq!(
+        encode_mouse_event(
+            MouseButtonKind::Left,
+            0,
+            0,
+            false,
+            false,
+            KeyMods::SHIFT,
+            MouseTrackingMode::X10,
+            false
+        ),
+        Some(vec![0x1B, b'[', b'M', 32 + 3 + 4, 33, 33])
+    );
+    // X10 suppresses motion
+    assert_eq!(
+        encode_mouse_event(
+            MouseButtonKind::Left,
+            5,
+            5,
+            true,
+            true,
+            KeyMods::empty(),
+            MouseTrackingMode::X10,
+            true
+        ),
+        None
+    );
+    // ButtonEvent allows drag motion but suppresses free motion
+    assert_eq!(
+        encode_mouse_event(
+            MouseButtonKind::Left,
+            5,
+            3,
+            true,
+            true,
+            KeyMods::empty(),
+            MouseTrackingMode::ButtonEvent,
+            true
+        ),
+        Some(b"\x1b[<32;6;4M".to_vec())
+    );
+    assert_eq!(
+        encode_mouse_event(
+            MouseButtonKind::None,
+            5,
+            3,
+            false,
+            true,
+            KeyMods::empty(),
+            MouseTrackingMode::ButtonEvent,
+            true
+        ),
+        None
+    );
+    // AnyEvent reports free motion
+    assert_eq!(
+        encode_mouse_event(
+            MouseButtonKind::None,
+            5,
+            3,
+            false,
+            true,
+            KeyMods::empty(),
+            MouseTrackingMode::AnyEvent,
+            true
+        ),
+        Some(b"\x1b[<35;6;4M".to_vec())
+    );
+    // SGR release retains button code with lowercase 'm'
+    assert_eq!(
+        encode_mouse_event(
+            MouseButtonKind::Right,
+            9,
+            19,
+            false,
+            false,
+            KeyMods::CTRL,
+            MouseTrackingMode::X10,
+            true
+        ),
+        Some(b"\x1b[<18;10;20m".to_vec())
+    );
+    // Wheel with Alt + Shift
+    assert_eq!(
+        encode_mouse_event(
+            MouseButtonKind::WheelUp,
+            1,
+            2,
+            true,
+            false,
+            KeyMods::SHIFT | KeyMods::ALT,
+            MouseTrackingMode::X10,
+            true
+        ),
+        Some(b"\x1b[<76;2;3M".to_vec())
+    );
+    assert_eq!(
+        encode_mouse_event(
+            MouseButtonKind::WheelRight,
+            1,
+            2,
+            true,
+            false,
+            KeyMods::empty(),
+            MouseTrackingMode::X10,
+            true
+        ),
+        Some(b"\x1b[<67;2;3M".to_vec())
+    );
+    assert_eq!(
+        encode_mouse_event(
+            MouseButtonKind::WheelDown,
+            1,
+            2,
+            false,
+            false,
+            KeyMods::empty(),
+            MouseTrackingMode::AnyEvent,
+            true
+        ),
+        None
+    );
+}
+
+#[test]
+fn dynamic_osc_colors_query_set_and_reset() {
+    let mut term = Terminal::new(80, 24);
+    let mut pal = [(0u8, 0u8, 0u8); 16];
+    pal[1] = (0xAA, 0x11, 0x22);
+    term.set_default_colors((0xDE, 0xAD, 0xBE), (0x10, 0x20, 0x30), (0xFF, 0xCC, 0x00), pal, true);
+
+    // 16-bit query replies matching terminator (ST vs BEL)
+    term.feed(b"\x1b]4;1;?\x1b\\\x1b]10;?;?;?\x07");
+    assert_eq!(
+        term.pending_replies,
+        vec![
+            b"\x1b]4;1;rgb:aaaa/1111/2222\x1b\\".to_vec(),
+            b"\x1b]10;rgb:dede/adad/bebe\x07".to_vec(),
+            b"\x1b]11;rgb:1010/2020/3030\x07".to_vec(),
+            b"\x1b]12;rgb:ffff/cccc/0000\x07".to_vec(),
+        ]
+    );
+    term.pending_replies.clear();
+
+    // Set via rgb:RR/GG/BB, #RRGGBB, rgb:RRRR/GGGG/BBBB
+    term.feed(b"\x1b]4;2;rgb:12/34/56\x07\x1b]10;#abcdef\x07\x1b]11;rgb:1122/3344/5566\x07\x1b]12;#f0f\x07");
+    assert_eq!(term.palette_override(2), Some((0x12, 0x34, 0x56)));
+    assert_eq!(term.effective_fg_override(), Some((0xAB, 0xCD, 0xEF)));
+    assert_eq!(term.effective_bg_override(), Some((0x11, 0x33, 0x55)));
+    assert_eq!(term.effective_cursor_override(), Some((0xFF, 0x00, 0xFF)));
+
+    // 8-bit report format
+    term.set_default_colors((0, 0, 0), (0, 0, 0), (0, 0, 0), pal, false);
+    term.feed(b"\x1b]10;?\x1b\\");
+    assert_eq!(
+        term.pending_replies.pop(),
+        Some(b"\x1b]10;rgb:ab/cd/ef\x1b\\".to_vec())
+    );
+
+    // Resets (bare OSC 104/110/111/112)
+    term.feed(b"\x1b]104;2\x07\x1b]110\x07\x1b]111\x1b\\\x1b]112\x07");
+    assert_eq!(term.palette_override(2), None);
+    assert_eq!(term.effective_fg_override(), None);
+    assert_eq!(term.effective_bg_override(), None);
+    assert_eq!(term.effective_cursor_override(), None);
+}
+
+#[test]
+fn osc_9_22_52_777_and_icon_title() {
+    let mut term = Terminal::new(80, 24);
+    term.feed(b"\x1b]2;Main Title\x07\x1b]1;Icon Name\x07");
+    assert_eq!(term.title, "Main Title");
+    assert_eq!(term.icon_title, "Icon Name");
+    term.feed(b"\x1b]0;Unified\x07");
+    assert_eq!(term.title, "Unified");
+    assert_eq!(term.icon_title, "Unified");
+
+    // OSC 9;4 progress reports
+    term.feed(b"\x1b]9;4;1;42\x07");
+    assert_eq!(term.progress, Some(ProgressReport::Normal(42)));
+    term.feed(b"\x1b]9;4;2;150\x07");
+    assert_eq!(term.progress, Some(ProgressReport::Error(100)));
+    term.feed(b"\x1b]9;4;3\x07");
+    assert_eq!(term.progress, Some(ProgressReport::Indeterminate));
+    term.feed(b"\x1b]9;4;4;25\x07");
+    assert_eq!(term.progress, Some(ProgressReport::Paused(25)));
+    term.feed(b"\x1b]9;4;0\x07");
+    assert_eq!(term.progress, Some(ProgressReport::Hidden));
+
+    // OSC 9 notification + OSC 777 notification
+    term.feed(b"\x1b]9;Build complete\x07\x1b]777;notify;Alert;line1;line2\x07");
+    assert_eq!(
+        term.pending_notifications,
+        vec![
+            (String::new(), "Build complete".to_owned()),
+            ("Alert".to_owned(), "line1;line2".to_owned()),
+        ]
+    );
+
+    // OSC 52 write and read query
+    term.feed(b"\x1b]52;c;aGk=\x07\x1b]52;p;?\x07");
+    assert_eq!(term.pending_clipboard, Some((b'c', b"aGk=".to_vec())));
+    assert_eq!(term.pending_clipboard_read, Some(b'p'));
+
+    // OSC 22 pointer shape
+    term.feed(b"\x1b]22;pointer\x07");
+    assert_eq!(term.pointer_shape.as_deref(), Some("pointer"));
+    term.feed(b"\x1b]22;\x07");
+    assert_eq!(term.pointer_shape, None);
+}
+
+#[test]
+fn dcs_xtversion_decrqm_dsr_winops_enq_decstr_decaln_rep_tabs_and_margins() {
+    let mut term = Terminal::new(20, 6);
+    term.pixel_size = (800, 480);
+    term.cell_pixel_size = (10, 20);
+    term.enquiry_response = "PHANTOM-ENQ".into();
+
+    // XTVERSION
+    term.feed(b"\x1b[>0q");
+    assert_eq!(
+        term.pending_replies.pop(),
+        Some(b"\x1bP>|phantom 0.0.1\x1b\\".to_vec())
+    );
+
+    // XTGETTCAP (RGB=524742, Tc=5463, TN=544e, unknown=5a5a)
+    term.feed(b"\x1bP+q524742;5463;544e;5a5a\x1b\\");
+    assert_eq!(
+        term.pending_replies,
+        vec![
+            b"\x1bP1+r524742=382f382f38\x1b\\".to_vec(),
+            b"\x1bP1+r5463\x1b\\".to_vec(),
+            b"\x1bP1+r544e=7068616e746f6d\x1b\\".to_vec(),
+            b"\x1bP0+r5a5a\x1b\\".to_vec(),
+        ]
+    );
+    term.pending_replies.clear();
+
+    // DECRQSS
+    term.feed(b"\x1b[1;38;2;10;20;30m\x1b[5 q\x1b[2;5r");
+    term.feed(b"\x1bP$qm\x1b\\\x1bP$qr\x1b\\\x1bP$q q\x1b\\\x1bP$qz\x1b\\");
+    assert_eq!(
+        term.pending_replies,
+        vec![
+            b"\x1bP1$r0;1;38;2;10;20;30m\x1b\\".to_vec(),
+            b"\x1bP1$r2;5r\x1b\\".to_vec(),
+            b"\x1bP1$r5 q\x1b\\".to_vec(),
+            b"\x1bP0$r\x1b\\".to_vec(),
+        ]
+    );
+    term.pending_replies.clear();
+
+    // DECRQM for DEC and ANSI modes
+    term.feed(b"\x1b[?2026h\x1b[?2026$p\x1b[?2027$p\x1b[?9999$p\x1b[4h\x1b[4$p");
+    assert_eq!(
+        term.pending_replies,
+        vec![
+            b"\x1b[?2026;1$y".to_vec(),
+            b"\x1b[?2027;1$y".to_vec(),
+            b"\x1b[?9999;0$y".to_vec(),
+            b"\x1b[4;1$y".to_vec(),
+        ]
+    );
+    term.pending_replies.clear();
+
+    // CSI ? 996 n color scheme DSR
+    term.color_scheme_dark = true;
+    term.feed(b"\x1b[?996n");
+    assert_eq!(term.pending_replies.pop(), Some(b"\x1b[?997;1n".to_vec()));
+    term.color_scheme_dark = false;
+    term.feed(b"\x1b[?996n");
+    assert_eq!(term.pending_replies.pop(), Some(b"\x1b[?997;2n".to_vec()));
+
+    // XTWINOPS 14/16/18/21
+    term.feed(b"\x1b]2;Secret\x07\x1b[14t\x1b[16t\x1b[18t\x1b[21t");
+    assert_eq!(
+        term.pending_replies,
+        vec![
+            b"\x1b[4;480;800t".to_vec(),
+            b"\x1b[6;20;10t".to_vec(),
+            b"\x1b[8;6;20t".to_vec(),
+        ]
+    );
+    term.pending_replies.clear();
+    term.title_report_allowed = true;
+    term.feed(b"\x1b[21t");
+    assert_eq!(term.pending_replies.pop(), Some(b"\x1b]lSecret\x1b\\".to_vec()));
+
+    // ENQ
+    term.feed(b"\x05");
+    assert_eq!(term.pending_replies.pop(), Some(b"PHANTOM-ENQ".to_vec()));
+
+    // DECALN fills active screen with 'E'
+    term.feed(b"\x1b#8");
+    for r in 0..term.rows() {
+        let (_, row) = term.visible_row(r).unwrap();
+        assert!(row.iter().all(|c| c.as_char() == Some('E')));
+    }
+
+    // DECSTR resets modes & style without clearing cells
+    term.feed(b"\x1b[?6h\x1b[?25l\x1b[1m\x1b[!p");
+    assert!(!term.modes.origin_mode);
+    assert!(term.screen().cursor.visible);
+    assert_eq!(term.active_style(), phantom_vt::Style::default());
+    assert_eq!(term.visible_row(0).unwrap().1[0].as_char(), Some('E'));
+
+    // REP
+    term.feed(b"\x1b[1;1HZ\x1b[4b");
+    let (_, r0) = term.visible_row(0).unwrap();
+    assert_eq!(
+        (0..5).map(|i| r0[i].as_char().unwrap()).collect::<String>(),
+        "ZZZZZ"
+    );
+
+    // CHT / CBT
+    term.feed(b"\x1b[1;1H\x1b[2I");
+    assert_eq!(term.screen().cursor.col, 16);
+    term.feed(b"\x1b[1Z");
+    assert_eq!(term.screen().cursor.col, 8);
+
+    // DECLRMM + DECSLRM
+    term.feed(b"\x1b[1;1H0123456789\x1b[?69h\x1b[3;6s\x1b[?6h\x1b[1;1HABCDEFGH");
+    let (_, r0) = term.visible_row(0).unwrap();
+    assert_eq!(r0[0].as_char(), Some('0'));
+    assert_eq!(r0[1].as_char(), Some('1'));
+    assert_eq!(r0[2].as_char(), Some('A'));
+    assert_eq!(r0[5].as_char(), Some('D'));
+    assert_eq!(r0[6].as_char(), Some('6'));
+    let (_, r1) = term.visible_row(1).unwrap();
+    assert_eq!(r1[2].as_char(), Some('E'));
+    assert_eq!(r1[5].as_char(), Some('H'));
+}
+
+#[test]
+fn kitty_keyboard_full_and_kitty_graphics_extended() {
+    // REPORT_ALTERNATES: shifted key
+    let alt_flags = KittyKeyboardFlags::DISAMBIGUATE | KittyKeyboardFlags::REPORT_ALTERNATES;
+    assert_eq!(
+        encode_key_event_full(
+            TermKey::Char('a'),
+            KeyMods::SHIFT,
+            KeyEventKind::Press,
+            alt_flags,
+            false,
+            Some('A'),
+            Some('a'),
+            None
+        ),
+        Some(b"\x1b[97:65;2u".to_vec())
+    );
+    // REPORT_ALTERNATES: base layout key without shifted key emits `::`
+    assert_eq!(
+        encode_key_event_full(
+            TermKey::Char('я'),
+            KeyMods::CTRL,
+            KeyEventKind::Press,
+            alt_flags,
+            false,
+            None,
+            Some('z'),
+            None
+        ),
+        Some(b"\x1b[1103::122;5u".to_vec())
+    );
+    // REPORT_TEXT on press & repeat, omitted on release
+    let text_flags = KittyKeyboardFlags::REPORT_ALL_KEYS
+        | KittyKeyboardFlags::REPORT_EVENTS
+        | KittyKeyboardFlags::REPORT_TEXT;
+    assert_eq!(
+        encode_key_event_full(
+            TermKey::Char('a'),
+            KeyMods::SHIFT,
+            KeyEventKind::Press,
+            text_flags,
+            false,
+            None,
+            None,
+            Some("A")
+        ),
+        Some(b"\x1b[97;2;65u".to_vec())
+    );
+    assert_eq!(
+        encode_key_event_full(
+            TermKey::Char('a'),
+            KeyMods::empty(),
+            KeyEventKind::Repeat,
+            text_flags,
+            false,
+            None,
+            None,
+            Some("a")
+        ),
+        Some(b"\x1b[97;1:2;97u".to_vec())
+    );
+    assert_eq!(
+        encode_key_event_full(
+            TermKey::Char('a'),
+            KeyMods::empty(),
+            KeyEventKind::Release,
+            text_flags,
+            false,
+            None,
+            None,
+            Some("a")
+        ),
+        Some(b"\x1b[97;1:3u".to_vec())
+    );
+
+    // Kitty graphics: a=q query, q=1/q=2 suppression, placement params, o=z zlib, deletes, storage cap
+    let mut term = Terminal::new(40, 20);
+    term.feed(b"\x1b_Ga=q,f=24,s=1,v=1,i=42;AAAA\x1b\\");
+    assert_eq!(term.pending_replies.pop(), Some(b"\x1b_Gi=42;OK\x1b\\".to_vec()));
+    assert!(!term.graphics.images().contains_key(&42));
+
+    // q=1 suppresses OK, still reports errors
+    term.feed(b"\x1b_Ga=T,f=24,s=1,v=1,i=10,p=3,x=1,y=2,w=3,h=4,X=5,Y=6,z=-2,C=1,q=1;AAAA\x1b\\");
+    assert!(term.pending_replies.is_empty());
+    let pl = &term.graphics.placements()[0];
+    assert_eq!(pl.placement_id, 3);
+    assert_eq!((pl.source_x, pl.source_y, pl.source_w, pl.source_h), (1, 2, 3, 4));
+    assert_eq!((pl.offset_x, pl.offset_y, pl.z_index, pl.cursor_movement), (5, 6, -2, 1));
+
+    term.feed(b"\x1b_Ga=p,i=999,q=1;\x1b\\");
+    assert!(
+        term.pending_replies
+            .pop()
+            .is_some_and(|r| String::from_utf8_lossy(&r).contains("ENOENT"))
+    );
+    // q=2 suppresses error too
+    term.feed(b"\x1b_Ga=p,i=999,q=2;\x1b\\");
+    assert!(term.pending_replies.is_empty());
+
+    // o=z fixed-Huffman zlib payload: [255, 0, 128, 255] * 4
+    term.feed(b"\x1b_Ga=t,f=32,o=z,s=2,v=2,i=50;eJz7z9Dw/z8SBgBTzAn5\x1b\\");
+    assert_eq!(
+        term.graphics.images().get(&50).map(|i| i.data.as_slice()),
+        Some([255u8, 0, 128, 255].repeat(4).as_slice())
+    );
+    // o=z dynamic-Huffman zlib payload: (0..512).map(|i| (i % 37) as u8)
+    term.feed(b"\x1b_Ga=t,f=32,o=z,s=16,v=8,i=51;eJxjYGRiZmFlY+fg5OLm4eXjFxAUEhYRFROXkJSSlpGVk1dQVFJWYRhVNFwVAQAwWyOk\x1b\\");
+    let expected_dyn: Vec<u8> = (0..512).map(|i| (i % 37) as u8).collect();
+    assert_eq!(
+        term.graphics.images().get(&51).map(|i| i.data.as_slice()),
+        Some(expected_dyn.as_slice())
+    );
+
+    // Delete variants: d=z removes placement at z=-2 (keeping image 10), D=I frees image
+    term.feed(b"\x1b_Ga=d,d=z,z=-2;\x1b\\");
+    assert!(term.graphics.placements().is_empty());
+    assert!(term.graphics.images().contains_key(&10));
+    term.feed(b"\x1b_Ga=d,d=I,i=10;\x1b\\");
+    assert!(!term.graphics.images().contains_key(&10));
+
+    // d=r range delete
+    term.feed(b"\x1b_Ga=d,d=R,x=50,y=51;\x1b\\");
+    assert!(!term.graphics.images().contains_key(&50));
+    assert!(!term.graphics.images().contains_key(&51));
+
+    // d=c cursor delete and d=p cell delete
+    term.feed(b"\x1b[2;3H\x1b_Ga=T,f=24,s=1,v=1,i=60,c=2,r=2,q=2;AAAA\x1b\\");
+    term.feed(b"\x1b[5;6H\x1b_Ga=T,f=24,s=1,v=1,i=61,c=2,r=2,q=2;BBBB\x1b\\");
+    term.feed(b"\x1b[2;3H\x1b_Ga=d,d=C;\x1b\\");
+    assert!(!term.graphics.images().contains_key(&60));
+    assert!(term.graphics.images().contains_key(&61));
+    // d=p at 1-based x=6, y=5 (cursor col 5, row 4)
+    term.feed(b"\x1b_Ga=d,d=P,x=6,y=5;\x1b\\");
+    assert!(!term.graphics.images().contains_key(&61));
+
+    // Storage limit eviction & oversize rejection
+    term.graphics.set_max_storage_bytes(4);
+    term.pending_replies.clear();
+    term.feed(b"\x1b_Ga=t,f=24,s=1,v=1,i=70;AAAA\x1b\\"); // 3 bytes
+    term.feed(b"\x1b_Ga=t,f=24,s=1,v=1,i=71;BBBB\x1b\\"); // 3 bytes -> evicts 70
+    assert!(!term.graphics.images().contains_key(&70));
+    assert!(term.graphics.images().contains_key(&71));
+    term.pending_replies.clear();
+    term.feed(b"\x1b_Ga=t,f=32,s=2,v=1,i=72;AAAAAAAAAAA=\x1b\\"); // 8 bytes > 4
+    assert!(!term.graphics.images().contains_key(&72));
+    assert!(
+        term.pending_replies
+            .pop()
+            .is_some_and(|r| String::from_utf8_lossy(&r).contains("ENOSPC"))
+    );
 }

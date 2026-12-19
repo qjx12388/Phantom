@@ -49,6 +49,22 @@ pub enum MouseTrackingMode {
     AnyEvent,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GraphemeWidthMethod {
+    #[default]
+    Unicode,
+    Legacy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ProgressReport {
+    Hidden,
+    Normal(u8),
+    Error(u8),
+    Indeterminate,
+    Paused(u8),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalModes {
     pub auto_wrap: bool,
@@ -60,6 +76,8 @@ pub struct TerminalModes {
     pub focus_events: bool,
     pub mouse_mode: MouseTrackingMode,
     pub mouse_sgr: bool,
+    pub grapheme_clustering: bool,
+    pub left_right_margin_mode: bool,
 }
 
 impl Default for TerminalModes {
@@ -74,6 +92,8 @@ impl Default for TerminalModes {
             focus_events: false,
             mouse_mode: MouseTrackingMode::None,
             mouse_sgr: false,
+            grapheme_clustering: true,
+            left_right_margin_mode: false,
         }
     }
 }
@@ -109,6 +129,8 @@ pub struct Screen {
     pub cursor: Cursor,
     pub scroll_top: u16,
     pub scroll_bottom: u16,
+    pub scroll_left: u16,
+    pub scroll_right: u16,
     pub tab_stops: Vec<bool>,
     saved: Option<SavedCursor>,
 }
@@ -126,6 +148,8 @@ impl Screen {
             cursor: Cursor::default(),
             scroll_top: 0,
             scroll_bottom: rows - 1,
+            scroll_left: 0,
+            scroll_right: cols - 1,
             tab_stops,
             saved: None,
         }
@@ -176,6 +200,8 @@ impl Screen {
         self.tab_stops = default_tab_stops(new_cols);
         self.scroll_top = 0;
         self.scroll_bottom = new_rows - 1;
+        self.scroll_left = 0;
+        self.scroll_right = new_cols - 1;
         self.cursor.col = self.cursor.col.min(new_cols - 1);
         self.cursor.row = self.cursor.row.min(new_rows - 1);
         self.cursor.pending_wrap = false;
@@ -217,13 +243,35 @@ pub struct Terminal {
     pub prompts: PromptBlockIndex,
     pub graphics: KittyGraphicsStore,
     pub title: String,
+    pub icon_title: String,
     pub cwd: Option<String>,
     pub bell_count: u64,
     pub viewport_scroll: usize,
     pub selection: Option<Selection>,
     pub pending_replies: Vec<Vec<u8>>,
     pub pending_clipboard: Option<(u8, Vec<u8>)>,
+    pub pending_clipboard_read: Option<u8>,
+    pub pending_notifications: Vec<(String, String)>,
+    pub progress: Option<ProgressReport>,
+    pub pointer_shape: Option<String>,
+    pub color_scheme_dark: bool,
+    pub title_report_allowed: bool,
+    pub pixel_size: (u32, u32),
+    pub cell_pixel_size: (u16, u16),
+    pub enquiry_response: String,
+    pub grapheme_width_method: GraphemeWidthMethod,
     pub any_dirty: bool,
+    default_fg: (u8, u8, u8),
+    default_bg: (u8, u8, u8),
+    default_cursor: (u8, u8, u8),
+    default_palette: Box<[(u8, u8, u8); 256]>,
+    osc_color_report_16bit: bool,
+    fg_override: Option<(u8, u8, u8)>,
+    bg_override: Option<(u8, u8, u8)>,
+    cursor_override: Option<(u8, u8, u8)>,
+    palette_overrides: Box<[Option<(u8, u8, u8)>; 256]>,
+    last_graphic_char: Option<char>,
+    cursor_style_code: u16,
     active_style: Style,
     active_style_id: u16,
     active_hyperlink_id: u16,
@@ -261,18 +309,76 @@ impl Terminal {
             prompts: PromptBlockIndex::new(),
             graphics: KittyGraphicsStore::new(),
             title: String::from("Phantom"),
+            icon_title: String::new(),
             cwd: None,
             bell_count: 0,
             viewport_scroll: 0,
             selection: None,
             pending_replies: Vec::new(),
             pending_clipboard: None,
+            pending_clipboard_read: None,
+            pending_notifications: Vec::new(),
+            progress: None,
+            pointer_shape: None,
+            color_scheme_dark: true,
+            title_report_allowed: false,
+            pixel_size: (0, 0),
+            cell_pixel_size: (0, 0),
+            enquiry_response: String::new(),
+            grapheme_width_method: GraphemeWidthMethod::Unicode,
             any_dirty: true,
+            default_fg: (220, 224, 232),
+            default_bg: (24, 26, 32),
+            default_cursor: (220, 224, 232),
+            default_palette: Box::new(default_xterm_palette()),
+            osc_color_report_16bit: true,
+            fg_override: None,
+            bg_override: None,
+            cursor_override: None,
+            palette_overrides: Box::new([None; 256]),
+            last_graphic_char: None,
+            cursor_style_code: 2,
             active_style: Style::default(),
             active_style_id: 0,
             active_hyperlink_id: 0,
             parser: Parser::new(),
         }
+    }
+
+    /// Configures theme default colors used for OSC 4/10/11/12 queries and reset behavior.
+    pub fn set_default_colors(
+        &mut self,
+        fg: (u8, u8, u8),
+        bg: (u8, u8, u8),
+        cursor: (u8, u8, u8),
+        palette_16: [(u8, u8, u8); 16],
+        report_format_16bit: bool,
+    ) {
+        self.default_fg = fg;
+        self.default_bg = bg;
+        self.default_cursor = cursor;
+        self.default_palette[..16].copy_from_slice(&palette_16);
+        self.osc_color_report_16bit = report_format_16bit;
+    }
+
+    #[inline]
+    pub fn effective_fg_override(&self) -> Option<(u8, u8, u8)> {
+        self.fg_override
+    }
+
+    #[inline]
+    pub fn effective_bg_override(&self) -> Option<(u8, u8, u8)> {
+        self.bg_override
+    }
+
+    #[inline]
+    pub fn effective_cursor_override(&self) -> Option<(u8, u8, u8)> {
+        self.cursor_override
+    }
+
+    #[inline]
+    pub fn palette_override(&self, idx: u8) -> Option<(u8, u8, u8)> {
+        self.palette_overrides[idx as usize]
     }
 
     #[inline]
@@ -538,6 +644,7 @@ impl Terminal {
         let style_id = self.active_style_id;
         let hyperlink_id = self.active_hyperlink_id;
         let auto_wrap = self.modes.auto_wrap;
+        let lr_mode = self.modes.left_right_margin_mode;
         let zone = self.prompts.current_zone();
         let mut consumed = 0usize;
         let flags_hi = if hyperlink_id != 0 {
@@ -555,15 +662,21 @@ impl Terminal {
                 }
             }
 
-            let (abs_row, col, cols) = {
+            let (abs_row, col, cols, right_limit) = {
                 let s = self.screen();
+                let limit = if lr_mode && s.cursor.col <= s.scroll_right {
+                    (s.scroll_right as usize + 1).min(s.cols as usize)
+                } else {
+                    s.cols as usize
+                };
                 (
                     s.abs_row(s.cursor.row),
                     s.cursor.col as usize,
                     s.cols as usize,
+                    limit,
                 )
             };
-            let avail = cols.saturating_sub(col).max(1);
+            let avail = right_limit.saturating_sub(col).max(1);
             let take = avail.min(run.len() - consumed);
 
             if let Some((cells, meta)) = self.screen_mut().ring.hot_row_pair_mut(abs_row) {
@@ -585,8 +698,8 @@ impl Terminal {
 
             consumed += take;
             let s = self.screen_mut();
-            if col + take >= cols {
-                s.cursor.col = (cols - 1) as u16;
+            if col + take >= right_limit {
+                s.cursor.col = (right_limit - 1) as u16;
                 if auto_wrap {
                     s.cursor.pending_wrap = true;
                 }
@@ -595,16 +708,26 @@ impl Terminal {
                 s.cursor.pending_wrap = false;
             }
         }
+        self.last_graphic_char = Some(run[run.len() - 1] as char);
     }
 
     pub(crate) fn write_char(&mut self, ch: char) {
-        let width = UnicodeWidthChar::width(ch).unwrap_or(0);
-        if width == 0 {
+        let cluster_mode = self.modes.grapheme_clustering;
+        let unicode_width_mode = self.grapheme_width_method == GraphemeWidthMethod::Unicode;
+        let raw_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+
+        if self.try_append_grapheme(ch, raw_width, cluster_mode, unicode_width_mode) {
             return;
         }
-        let wide = width >= 2;
+
+        if raw_width == 0 {
+            return;
+        }
+
+        let wide = raw_width >= 2;
         let zone = self.prompts.current_zone();
         let auto_wrap = self.modes.auto_wrap;
+        let lr_mode = self.modes.left_right_margin_mode;
 
         if self.screen().cursor.pending_wrap {
             if auto_wrap {
@@ -614,8 +737,16 @@ impl Terminal {
             }
         }
 
-        let cols = self.cols();
-        if wide && cols >= 2 && self.screen().cursor.col + 1 >= cols {
+        let (cols, right_limit) = {
+            let s = self.screen();
+            let limit = if lr_mode && s.cursor.col <= s.scroll_right {
+                (s.scroll_right + 1).min(s.cols)
+            } else {
+                s.cols
+            };
+            (s.cols, limit)
+        };
+        if wide && right_limit >= 2 && self.screen().cursor.col + 1 >= right_limit {
             if auto_wrap {
                 self.do_wrap_newline(zone);
             } else {
@@ -629,13 +760,18 @@ impl Terminal {
         let abs_row = self.screen().abs_row(self.screen().cursor.row);
         let col = self.screen().cursor.col as usize;
         let cols_usize = cols as usize;
-        let cell_span = if wide && cols_usize >= 2 { 2 } else { 1 };
+        let limit_usize = right_limit as usize;
+        let cell_span = if wide && limit_usize >= 2 && col + 1 < limit_usize {
+            2
+        } else {
+            1
+        };
 
         if let Some((cells, meta)) = self.screen_mut().ring.hot_row_pair_mut(abs_row) {
             clear_wide_overlap(cells, col, (col + cell_span).min(cols_usize), style_id);
-            if insert_mode && col + cell_span < cols_usize {
-                clear_wide_overlap(cells, cols_usize - cell_span, cols_usize, style_id);
-                cells.copy_within(col..cols_usize - cell_span, col + cell_span);
+            if insert_mode && col + cell_span < limit_usize {
+                clear_wide_overlap(cells, limit_usize - cell_span, limit_usize, style_id);
+                cells.copy_within(col..limit_usize - cell_span, col + cell_span);
             }
             if cell_span == 2 {
                 cells[col] = Cell::from_char(ch, style_id, true, hyperlink_id);
@@ -652,8 +788,8 @@ impl Terminal {
         }
 
         let s = self.screen_mut();
-        if col + cell_span >= cols_usize {
-            s.cursor.col = cols.saturating_sub(1);
+        if col + cell_span >= limit_usize {
+            s.cursor.col = right_limit.saturating_sub(1);
             if auto_wrap {
                 s.cursor.pending_wrap = true;
             }
@@ -661,6 +797,177 @@ impl Terminal {
             s.cursor.col = (col + cell_span) as u16;
             s.cursor.pending_wrap = false;
         }
+        self.last_graphic_char = Some(ch);
+    }
+
+    fn try_append_grapheme(
+        &mut self,
+        ch: char,
+        raw_width: usize,
+        cluster_mode: bool,
+        unicode_width_mode: bool,
+    ) -> bool {
+        if ch.is_control() {
+            return false;
+        }
+        let is_zero = raw_width == 0;
+        let is_vs = is_variation_selector(ch);
+        let is_zwj_ch = ch == '\u{200D}';
+        let is_skin = is_skin_tone_modifier(ch);
+        let is_ri = is_regional_indicator(ch);
+
+        // Fast skip for ordinary characters without touching cell lookup unless needed.
+        if !is_zero && !is_skin && !is_ri && !cluster_mode {
+            return false;
+        }
+
+        let (abs_row, prev_col, right_limit) = {
+            let s = self.screen();
+            let left_edge = if self.modes.left_right_margin_mode && s.cursor.col >= s.scroll_left {
+                s.scroll_left
+            } else {
+                0
+            };
+            let limit = if self.modes.left_right_margin_mode && s.cursor.col <= s.scroll_right {
+                (s.scroll_right + 1).min(s.cols)
+            } else {
+                s.cols
+            };
+            let p_col = if s.cursor.pending_wrap {
+                Some(s.cursor.col)
+            } else if s.cursor.col > left_edge {
+                Some(s.cursor.col - 1)
+            } else {
+                None
+            };
+            (s.abs_row(s.cursor.row), p_col, limit)
+        };
+
+        let Some(mut prev_col_u16) = prev_col else {
+            return is_zero;
+        };
+
+        let (prev_cell, prev_text) = {
+            let s = self.screen();
+            let Some(cells) = s.ring.hot_row_cells(abs_row) else {
+                return is_zero;
+            };
+            let mut idx = prev_col_u16 as usize;
+            if idx >= cells.len() {
+                return is_zero;
+            }
+            if cells[idx].is_wide_spacer() && idx > 0 {
+                idx -= 1;
+                prev_col_u16 = idx as u16;
+            }
+            let cell = cells[idx];
+            let text = if cell.is_grapheme() {
+                self.graphemes
+                    .get(cell.raw_value())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_default()
+            } else if let Some(base) = cell.as_char() {
+                let mut tmp = String::with_capacity(4);
+                tmp.push(base);
+                tmp
+            } else {
+                String::new()
+            };
+            (cell, text)
+        };
+
+        if prev_text.is_empty() {
+            return is_zero;
+        }
+
+        let prev_ends_zwj = cluster_mode && prev_text.ends_with('\u{200D}');
+        let first_char = prev_text.chars().next().unwrap_or(' ');
+        let prev_char_count = prev_text.chars().count();
+        let prev_is_space = prev_cell.is_empty_space();
+
+        let should_append = if prev_ends_zwj {
+            true
+        } else if is_zwj_ch || is_vs {
+            cluster_mode
+        } else if is_skin {
+            cluster_mode && !prev_is_space
+        } else if is_ri {
+            cluster_mode && prev_char_count == 1 && is_regional_indicator(first_char)
+        } else {
+            is_zero
+        };
+
+        if !should_append {
+            return is_zero && !cluster_mode;
+        }
+
+        let prev_wide = prev_cell.is_wide();
+        let col_idx = prev_col_u16 as usize;
+        let can_widen = col_idx + 1 < right_limit as usize;
+        let desired_wide = if !unicode_width_mode {
+            prev_wide
+        } else if ch == '\u{FE0F}' {
+            prev_wide || is_vs16_wide_candidate(first_char)
+        } else if ch == '\u{FE0E}' {
+            if prev_wide
+                && is_vs16_wide_candidate(first_char)
+                && UnicodeWidthChar::width(first_char).unwrap_or(0) < 2
+            {
+                false
+            } else {
+                prev_wide
+            }
+        } else if is_ri && prev_char_count == 1 && is_regional_indicator(first_char) {
+            true
+        } else if is_skin || prev_ends_zwj {
+            prev_wide || raw_width >= 2 || is_vs16_wide_candidate(first_char)
+        } else if ch == '\u{20E3}' {
+            true
+        } else {
+            prev_wide
+        };
+        let new_wide = desired_wide && can_widen;
+
+        let mut combined = prev_text;
+        combined.push(ch);
+        let gid = self.graphemes.intern(&combined);
+        let style_id = prev_cell.style_id;
+        let hyperlink_id = prev_cell.hyperlink_id().unwrap_or(0);
+        let auto_wrap = self.modes.auto_wrap;
+
+        if let Some((cells, meta)) = self.screen_mut().ring.hot_row_pair_mut(abs_row) {
+            cells[col_idx] = Cell::grapheme(gid, style_id, new_wide, hyperlink_id);
+            if new_wide && !prev_wide {
+                if col_idx + 1 < cells.len() {
+                    clear_wide_overlap(cells, col_idx + 1, (col_idx + 2).min(cells.len()), style_id);
+                    cells[col_idx + 1] = Cell::wide_spacer(style_id, hyperlink_id);
+                }
+                meta.flags |= crate::page::ROW_FLAG_WIDE;
+                meta.len_hint = meta.len_hint.max((col_idx + 2) as u16);
+            } else if !new_wide && prev_wide && col_idx + 1 < cells.len() && cells[col_idx + 1].is_wide_spacer() {
+                cells[col_idx + 1] = Cell::blank(style_id);
+            }
+            meta.set_non_ascii(true);
+            meta.set_dirty(true);
+        }
+
+        if new_wide && !prev_wide {
+            let s = self.screen_mut();
+            if col_idx + 2 >= right_limit as usize {
+                s.cursor.col = right_limit.saturating_sub(1);
+                if auto_wrap {
+                    s.cursor.pending_wrap = true;
+                }
+            } else {
+                s.cursor.col = (col_idx + 2) as u16;
+                s.cursor.pending_wrap = false;
+            }
+        } else if !new_wide && prev_wide {
+            let s = self.screen_mut();
+            s.cursor.col = (col_idx + 1).min(right_limit.saturating_sub(1) as usize) as u16;
+            s.cursor.pending_wrap = false;
+        }
+        true
     }
 
     fn do_wrap_newline(&mut self, zone: SemanticZone) {
@@ -668,7 +975,12 @@ impl Terminal {
         if let Some((_, meta)) = self.screen_mut().ring.hot_row_pair_mut(abs_row) {
             meta.set_wrapped(true);
         }
-        self.screen_mut().cursor.col = 0;
+        let left_margin = if self.modes.left_right_margin_mode {
+            self.screen().scroll_left
+        } else {
+            0
+        };
+        self.screen_mut().cursor.col = left_margin;
         self.screen_mut().cursor.pending_wrap = false;
         self.index_down_with_zone(zone);
     }
@@ -684,19 +996,79 @@ impl Terminal {
     }
 
     pub(crate) fn carriage_return(&mut self) {
+        let lr = self.modes.left_right_margin_mode;
         let s = self.screen_mut();
         s.cursor.pending_wrap = false;
-        s.cursor.col = 0;
+        s.cursor.col = if lr && s.cursor.col >= s.scroll_left {
+            s.scroll_left
+        } else {
+            0
+        };
     }
 
     pub(crate) fn tab(&mut self) {
+        self.tab_forward(1);
+    }
+
+    pub(crate) fn tab_forward(&mut self, count: u16) {
+        let lr = self.modes.left_right_margin_mode;
         let s = self.screen_mut();
         s.cursor.pending_wrap = false;
-        let mut next = s.cursor.col + 1;
-        while (next as usize) < s.tab_stops.len() && !s.tab_stops[next as usize] {
-            next += 1;
+        let max_col = if lr && s.cursor.col <= s.scroll_right {
+            s.scroll_right
+        } else {
+            s.cols.saturating_sub(1)
+        };
+        let mut col = s.cursor.col;
+        for _ in 0..count.max(1) {
+            if col >= max_col {
+                break;
+            }
+            let mut next = col + 1;
+            while next < max_col && (next as usize) < s.tab_stops.len() && !s.tab_stops[next as usize] {
+                next += 1;
+            }
+            col = next.min(max_col);
         }
-        s.cursor.col = next.min(s.cols.saturating_sub(1));
+        s.cursor.col = col;
+    }
+
+    pub(crate) fn tab_backward(&mut self, count: u16) {
+        let lr = self.modes.left_right_margin_mode;
+        let s = self.screen_mut();
+        s.cursor.pending_wrap = false;
+        let min_col = if lr && s.cursor.col >= s.scroll_left {
+            s.scroll_left
+        } else {
+            0
+        };
+        let mut col = s.cursor.col;
+        for _ in 0..count.max(1) {
+            if col <= min_col {
+                break;
+            }
+            let mut prev = col - 1;
+            while prev > min_col && (prev as usize) < s.tab_stops.len() && !s.tab_stops[prev as usize] {
+                prev -= 1;
+            }
+            col = prev.max(min_col);
+        }
+        s.cursor.col = col;
+    }
+
+    pub(crate) fn repeat_char(&mut self, count: u16) {
+        let Some(ch) = self.last_graphic_char else {
+            return;
+        };
+        let n = count as usize;
+        if ch.is_ascii() && (0x20..=0x7E).contains(&(ch as u8)) && !self.modes.insert_mode {
+            let run = vec![ch as u8; n];
+            self.write_ascii_run(&run);
+        } else {
+            for _ in 0..n {
+                self.write_char(ch);
+            }
+        }
     }
 
     pub(crate) fn linefeed(&mut self) {
@@ -711,12 +1083,22 @@ impl Terminal {
     }
 
     fn index_down_with_zone(&mut self, zone: SemanticZone) {
-        let (row, top, bottom, rows) = {
+        let (row, top, bottom, rows, scroll_left, scroll_right, cols) = {
             let s = self.screen();
-            (s.cursor.row, s.scroll_top, s.scroll_bottom, s.rows)
+            (
+                s.cursor.row,
+                s.scroll_top,
+                s.scroll_bottom,
+                s.rows,
+                s.scroll_left,
+                s.scroll_right,
+                s.cols,
+            )
         };
+        let has_lr_margins = self.modes.left_right_margin_mode
+            && (scroll_left > 0 || scroll_right < cols.saturating_sub(1));
         if row == bottom {
-            if top == 0 && bottom == rows.saturating_sub(1) && !self.using_alt {
+            if top == 0 && bottom == rows.saturating_sub(1) && !has_lr_margins && !self.using_alt {
                 let prev_total = self.primary.ring.total_rows();
                 self.primary.ring.push_blank_row(self.active_style_id, zone);
                 let new_total = self.primary.ring.total_rows();
@@ -764,6 +1146,16 @@ impl Terminal {
         let count = (count as usize).min(span);
         let base = self.screen().viewport_base_abs_row();
         let cols = self.cols() as usize;
+        let (left, right) = if self.modes.left_right_margin_mode {
+            let s = self.screen();
+            (
+                (s.scroll_left as usize).min(cols.saturating_sub(1)),
+                (s.scroll_right as usize).min(cols.saturating_sub(1)),
+            )
+        } else {
+            (0, cols.saturating_sub(1))
+        };
+        let full_width = left == 0 && right + 1 >= cols;
 
         for r in (top as usize)..=(bottom as usize) {
             if r + count <= bottom as usize {
@@ -771,21 +1163,29 @@ impl Terminal {
                     .screen()
                     .ring
                     .hot_row_cells(base + r + count)
-                    .map(|c| c.to_vec());
+                    .map(|c| c[left..=right].to_vec());
                 let src_meta = self.screen().ring.hot_row_meta(base + r + count).copied();
                 if let (Some(src), Some(sm), Some((dst, dm))) = (
                     src_cells,
                     src_meta,
                     self.screen_mut().ring.hot_row_pair_mut(base + r),
                 ) {
-                    dst[..cols].copy_from_slice(&src[..cols]);
-                    *dm = sm;
+                    dst[left..=right].copy_from_slice(&src);
+                    if full_width {
+                        *dm = sm;
+                    } else {
+                        dm.len_hint = dm.len_hint.max((right + 1) as u16);
+                    }
                     dm.set_dirty(true);
                 }
             } else if let Some((dst, dm)) = self.screen_mut().ring.hot_row_pair_mut(base + r) {
-                dst.fill(Cell::blank(style_id));
-                dm.flags = crate::page::ROW_FLAG_DIRTY;
-                dm.len_hint = 0;
+                dst[left..=right].fill(Cell::blank(style_id));
+                if full_width {
+                    dm.flags = crate::page::ROW_FLAG_DIRTY;
+                    dm.len_hint = 0;
+                } else {
+                    dm.set_dirty(true);
+                }
             }
         }
     }
@@ -799,6 +1199,16 @@ impl Terminal {
         let count = (count as usize).min(span);
         let base = self.screen().viewport_base_abs_row();
         let cols = self.cols() as usize;
+        let (left, right) = if self.modes.left_right_margin_mode {
+            let s = self.screen();
+            (
+                (s.scroll_left as usize).min(cols.saturating_sub(1)),
+                (s.scroll_right as usize).min(cols.saturating_sub(1)),
+            )
+        } else {
+            (0, cols.saturating_sub(1))
+        };
+        let full_width = left == 0 && right + 1 >= cols;
 
         for r in ((top as usize)..=(bottom as usize)).rev() {
             if r >= top as usize + count {
@@ -806,21 +1216,29 @@ impl Terminal {
                     .screen()
                     .ring
                     .hot_row_cells(base + r - count)
-                    .map(|c| c.to_vec());
+                    .map(|c| c[left..=right].to_vec());
                 let src_meta = self.screen().ring.hot_row_meta(base + r - count).copied();
                 if let (Some(src), Some(sm), Some((dst, dm))) = (
                     src_cells,
                     src_meta,
                     self.screen_mut().ring.hot_row_pair_mut(base + r),
                 ) {
-                    dst[..cols].copy_from_slice(&src[..cols]);
-                    *dm = sm;
+                    dst[left..=right].copy_from_slice(&src);
+                    if full_width {
+                        *dm = sm;
+                    } else {
+                        dm.len_hint = dm.len_hint.max((right + 1) as u16);
+                    }
                     dm.set_dirty(true);
                 }
             } else if let Some((dst, dm)) = self.screen_mut().ring.hot_row_pair_mut(base + r) {
-                dst.fill(Cell::blank(style_id));
-                dm.flags = crate::page::ROW_FLAG_DIRTY;
-                dm.len_hint = 0;
+                dst[left..=right].fill(Cell::blank(style_id));
+                if full_width {
+                    dm.flags = crate::page::ROW_FLAG_DIRTY;
+                    dm.len_hint = 0;
+                } else {
+                    dm.set_dirty(true);
+                }
             }
         }
     }
@@ -835,9 +1253,15 @@ impl Terminal {
     }
 
     pub(crate) fn set_cursor_col(&mut self, col: u16) {
+        let origin = self.modes.origin_mode;
+        let lr = self.modes.left_right_margin_mode;
         let s = self.screen_mut();
         s.cursor.pending_wrap = false;
-        s.cursor.col = col.min(s.cols.saturating_sub(1));
+        if origin && lr {
+            s.cursor.col = (s.scroll_left.saturating_add(col)).min(s.scroll_right);
+        } else {
+            s.cursor.col = col.min(s.cols.saturating_sub(1));
+        }
     }
 
     pub(crate) fn set_cursor_row(&mut self, row: u16) {
@@ -972,44 +1396,56 @@ impl Terminal {
 
     pub(crate) fn insert_chars(&mut self, count: u16) {
         let style_id = self.active_style_id;
-        let (abs_row, col, cols) = {
+        let lr = self.modes.left_right_margin_mode;
+        let (abs_row, col, right_limit) = {
             let s = self.screen();
+            let limit = if lr && s.cursor.col <= s.scroll_right {
+                (s.scroll_right as usize + 1).min(s.cols as usize)
+            } else {
+                s.cols as usize
+            };
             (
                 s.abs_row(s.cursor.row),
                 s.cursor.col as usize,
-                s.cols as usize,
+                limit,
             )
         };
-        let n = (count as usize).min(cols.saturating_sub(col));
+        let n = (count as usize).min(right_limit.saturating_sub(col));
         if n == 0 {
             return;
         }
         if let Some((cells, meta)) = self.screen_mut().ring.hot_row_pair_mut(abs_row) {
-            cells.copy_within(col..cols - n, col + n);
+            cells.copy_within(col..right_limit - n, col + n);
             cells[col..col + n].fill(Cell::blank(style_id));
-            meta.len_hint = (meta.len_hint as usize + n).min(cols) as u16;
+            meta.len_hint = (meta.len_hint as usize + n).min(right_limit) as u16;
             meta.set_dirty(true);
         }
     }
 
     pub(crate) fn delete_chars(&mut self, count: u16) {
         let style_id = self.active_style_id;
-        let (abs_row, col, cols) = {
+        let lr = self.modes.left_right_margin_mode;
+        let (abs_row, col, right_limit) = {
             let s = self.screen();
+            let limit = if lr && s.cursor.col <= s.scroll_right {
+                (s.scroll_right as usize + 1).min(s.cols as usize)
+            } else {
+                s.cols as usize
+            };
             (
                 s.abs_row(s.cursor.row),
                 s.cursor.col as usize,
-                s.cols as usize,
+                limit,
             )
         };
-        let n = (count as usize).min(cols.saturating_sub(col));
+        let n = (count as usize).min(right_limit.saturating_sub(col));
         if n == 0 {
             return;
         }
         if let Some((cells, meta)) = self.screen_mut().ring.hot_row_pair_mut(abs_row) {
             clear_wide_overlap(cells, col, col + n, style_id);
-            cells.copy_within(col + n..cols, col);
-            cells[cols - n..cols].fill(Cell::blank(style_id));
+            cells.copy_within(col + n..right_limit, col);
+            cells[right_limit - n..right_limit].fill(Cell::blank(style_id));
             meta.len_hint = (meta.len_hint as usize).saturating_sub(n) as u16;
             meta.set_dirty(true);
         }
@@ -1031,6 +1467,7 @@ impl Terminal {
 
     pub(crate) fn set_scroll_region(&mut self, top: u16, bottom: u16) {
         let origin_mode = self.modes.origin_mode;
+        let lr_mode = self.modes.left_right_margin_mode;
         let s = self.screen_mut();
         let bottom = bottom.min(s.rows.saturating_sub(1));
         if top < bottom {
@@ -1040,7 +1477,28 @@ impl Terminal {
             s.scroll_top = 0;
             s.scroll_bottom = s.rows.saturating_sub(1);
         }
-        s.cursor.col = 0;
+        s.cursor.col = if origin_mode && lr_mode {
+            s.scroll_left
+        } else {
+            0
+        };
+        s.cursor.row = if origin_mode { s.scroll_top } else { 0 };
+        s.cursor.pending_wrap = false;
+    }
+
+    pub(crate) fn set_left_right_margins(&mut self, left: u16, right: u16) {
+        let origin_mode = self.modes.origin_mode;
+        let s = self.screen_mut();
+        let max_col = s.cols.saturating_sub(1);
+        let right = right.min(max_col);
+        if left < right {
+            s.scroll_left = left;
+            s.scroll_right = right;
+        } else {
+            s.scroll_left = 0;
+            s.scroll_right = max_col;
+        }
+        s.cursor.col = if origin_mode { s.scroll_left } else { 0 };
         s.cursor.row = if origin_mode { s.scroll_top } else { 0 };
         s.cursor.pending_wrap = false;
     }
@@ -1090,6 +1548,7 @@ impl Terminal {
     }
 
     pub(crate) fn set_cursor_style(&mut self, ps: u16) {
+        self.cursor_style_code = if ps == 0 { 2 } else { ps.min(6) };
         self.screen_mut().cursor.style = match ps {
             0..=2 => CursorStyle::Block,
             3 | 4 => CursorStyle::Underline,
@@ -1108,6 +1567,14 @@ impl Terminal {
             7 => self.modes.auto_wrap = enable,
             25 => self.screen_mut().cursor.visible = enable,
             47 | 1047 => self.switch_alt_screen(enable, false),
+            69 => {
+                self.modes.left_right_margin_mode = enable;
+                if !enable {
+                    let s = self.screen_mut();
+                    s.scroll_left = 0;
+                    s.scroll_right = s.cols.saturating_sub(1);
+                }
+            }
             1049 => self.switch_alt_screen(enable, true),
             1000 => {
                 self.modes.mouse_mode = if enable {
@@ -1134,6 +1601,7 @@ impl Terminal {
             1006 => self.modes.mouse_sgr = enable,
             2004 => self.modes.bracketed_paste = enable,
             2026 => self.modes.sync_output = enable,
+            2027 => self.modes.grapheme_clustering = enable,
             _ => {}
         }
     }
@@ -1168,12 +1636,68 @@ impl Terminal {
         self.primary.tab_stops = default_tab_stops(cols);
         self.primary.scroll_top = 0;
         self.primary.scroll_bottom = rows.saturating_sub(1);
+        self.primary.scroll_left = 0;
+        self.primary.scroll_right = cols.saturating_sub(1);
+        self.alternate.scroll_left = 0;
+        self.alternate.scroll_right = cols.saturating_sub(1);
         self.modes = TerminalModes::default();
         self.active_style = Style::default();
         self.active_style_id = 0;
         self.active_hyperlink_id = 0;
+        self.cursor_style_code = 2;
+        self.last_graphic_char = None;
+        self.fg_override = None;
+        self.bg_override = None;
+        self.cursor_override = None;
+        self.palette_overrides.fill(None);
+        self.progress = None;
+        self.pointer_shape = None;
         self.viewport_scroll = 0;
         self.selection = None;
+    }
+
+    pub(crate) fn soft_reset(&mut self) {
+        self.modes.origin_mode = false;
+        self.modes.insert_mode = false;
+        self.modes.app_cursor_keys = false;
+        self.modes.auto_wrap = true;
+        self.modes.left_right_margin_mode = false;
+        self.active_style = Style::default();
+        self.active_style_id = 0;
+        self.active_hyperlink_id = 0;
+        self.last_graphic_char = None;
+        let s = self.screen_mut();
+        s.cursor.visible = true;
+        s.cursor.pending_wrap = false;
+        s.scroll_top = 0;
+        s.scroll_bottom = s.rows.saturating_sub(1);
+        s.scroll_left = 0;
+        s.scroll_right = s.cols.saturating_sub(1);
+        s.saved = None;
+    }
+
+    pub(crate) fn decaln(&mut self) {
+        self.modes.origin_mode = false;
+        self.modes.left_right_margin_mode = false;
+        let (rows, cols, base) = {
+            let s = self.screen_mut();
+            s.scroll_top = 0;
+            s.scroll_bottom = s.rows.saturating_sub(1);
+            s.scroll_left = 0;
+            s.scroll_right = s.cols.saturating_sub(1);
+            s.cursor.col = 0;
+            s.cursor.row = 0;
+            s.cursor.pending_wrap = false;
+            (s.rows, s.cols, s.viewport_base_abs_row())
+        };
+        let fill = Cell::ascii(b'E', 0, 0);
+        for r in 0..rows as usize {
+            if let Some((cells, meta)) = self.screen_mut().ring.hot_row_pair_mut(base + r) {
+                cells.fill(fill);
+                meta.flags = crate::page::ROW_FLAG_DIRTY;
+                meta.len_hint = cols;
+            }
+        }
     }
 
     pub(crate) fn push_kitty_keyboard(&mut self, flags: u8) {
@@ -1216,6 +1740,42 @@ impl Terminal {
         self.pending_replies.push(b"\x1b[>1;10;0c".to_vec());
     }
 
+    pub(crate) fn send_xtversion(&mut self) {
+        self.pending_replies
+            .push(b"\x1bP>|phantom 0.0.1\x1b\\".to_vec());
+    }
+
+    pub(crate) fn decrqm_dec(&mut self, mode: u16) {
+        let pm = match mode {
+            1 => bool_pm(self.modes.app_cursor_keys),
+            6 => bool_pm(self.modes.origin_mode),
+            7 => bool_pm(self.modes.auto_wrap),
+            25 => bool_pm(self.screen().cursor.visible),
+            47 | 1047 | 1049 => bool_pm(self.using_alt),
+            69 => bool_pm(self.modes.left_right_margin_mode),
+            1000 => bool_pm(self.modes.mouse_mode == MouseTrackingMode::X10),
+            1002 => bool_pm(self.modes.mouse_mode == MouseTrackingMode::ButtonEvent),
+            1003 => bool_pm(self.modes.mouse_mode == MouseTrackingMode::AnyEvent),
+            1004 => bool_pm(self.modes.focus_events),
+            1006 => bool_pm(self.modes.mouse_sgr),
+            2004 => bool_pm(self.modes.bracketed_paste),
+            2026 => bool_pm(self.modes.sync_output),
+            2027 => bool_pm(self.modes.grapheme_clustering),
+            _ => 0,
+        };
+        self.pending_replies
+            .push(format!("\x1b[?{mode};{pm}$y").into_bytes());
+    }
+
+    pub(crate) fn decrqm_ansi(&mut self, mode: u16) {
+        let pm = match mode {
+            4 => bool_pm(self.modes.insert_mode),
+            _ => 0,
+        };
+        self.pending_replies
+            .push(format!("\x1b[{mode};{pm}$y").into_bytes());
+    }
+
     pub(crate) fn device_status_report(&mut self, code: u16) {
         match code {
             5 => self.pending_replies.push(b"\x1b[0n".to_vec()),
@@ -1229,9 +1789,146 @@ impl Terminal {
         }
     }
 
+    pub(crate) fn dec_device_status_report(&mut self, code: u16) {
+        match code {
+            6 => {
+                let r = self.screen().cursor.row + 1;
+                let c = self.screen().cursor.col + 1;
+                self.pending_replies
+                    .push(format!("\x1b[?{r};{c}R").into_bytes());
+            }
+            996 => {
+                let val = if self.color_scheme_dark { 1 } else { 2 };
+                self.pending_replies
+                    .push(format!("\x1b[?997;{val}n").into_bytes());
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn window_op(&mut self, params: &[u16]) {
+        let op = params.first().copied().unwrap_or(0);
+        match op {
+            14 => {
+                let (w, h) = if self.pixel_size.0 > 0 && self.pixel_size.1 > 0 {
+                    self.pixel_size
+                } else if self.cell_pixel_size.0 > 0 && self.cell_pixel_size.1 > 0 {
+                    (
+                        self.cols() as u32 * self.cell_pixel_size.0 as u32,
+                        self.rows() as u32 * self.cell_pixel_size.1 as u32,
+                    )
+                } else {
+                    (0, 0)
+                };
+                self.pending_replies
+                    .push(format!("\x1b[4;{h};{w}t").into_bytes());
+            }
+            16 => {
+                let (cw, ch) = self.cell_pixel_size;
+                self.pending_replies
+                    .push(format!("\x1b[6;{ch};{cw}t").into_bytes());
+            }
+            18 => {
+                let rows = self.rows();
+                let cols = self.cols();
+                self.pending_replies
+                    .push(format!("\x1b[8;{rows};{cols}t").into_bytes());
+            }
+            21 if self.title_report_allowed => {
+                self.pending_replies
+                    .push(format!("\x1b]l{}\x1b\\", self.title).into_bytes());
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn handle_enq(&mut self) {
+        if !self.enquiry_response.is_empty() {
+            self.pending_replies
+                .push(self.enquiry_response.as_bytes().to_vec());
+        }
+    }
+
+    pub(crate) fn handle_dcs(&mut self, raw: &[u8]) {
+        if let Some(rest) = raw.strip_prefix(b"+q") {
+            self.handle_xtgettcap(rest);
+        } else if let Some(rest) = raw.strip_prefix(b"$q") {
+            self.handle_decrqss(rest);
+        }
+    }
+
+    fn handle_xtgettcap(&mut self, payload: &[u8]) {
+        for hex_cap in payload.split(|&b| b == b';') {
+            if hex_cap.is_empty() {
+                continue;
+            }
+            let hex_str = core::str::from_utf8(hex_cap).unwrap_or("");
+            let Some(cap_bytes) = decode_hex(hex_str) else {
+                self.pending_replies
+                    .push(format!("\x1bP0+r{hex_str}\x1b\\").into_bytes());
+                continue;
+            };
+            let Ok(name) = core::str::from_utf8(&cap_bytes) else {
+                self.pending_replies
+                    .push(format!("\x1bP0+r{hex_str}\x1b\\").into_bytes());
+                continue;
+            };
+            if let Some(val) = xtgettcap_lookup(name) {
+                if val.is_empty() {
+                    self.pending_replies
+                        .push(format!("\x1bP1+r{hex_str}\x1b\\").into_bytes());
+                } else {
+                    let val_hex = encode_hex(val.as_bytes());
+                    self.pending_replies
+                        .push(format!("\x1bP1+r{hex_str}={val_hex}\x1b\\").into_bytes());
+                }
+            } else {
+                self.pending_replies
+                    .push(format!("\x1bP0+r{hex_str}\x1b\\").into_bytes());
+            }
+        }
+    }
+
+    fn handle_decrqss(&mut self, pt: &[u8]) {
+        match pt {
+            b"m" => {
+                let sgr = serialize_sgr(self.active_style);
+                self.pending_replies
+                    .push(format!("\x1bP1$r{sgr}m\x1b\\").into_bytes());
+            }
+            b"r" => {
+                let s = self.screen();
+                let top = s.scroll_top + 1;
+                let bottom = s.scroll_bottom + 1;
+                self.pending_replies
+                    .push(format!("\x1bP1$r{top};{bottom}r\x1b\\").into_bytes());
+            }
+            b"s" if self.modes.left_right_margin_mode => {
+                let s = self.screen();
+                let left = s.scroll_left + 1;
+                let right = s.scroll_right + 1;
+                self.pending_replies
+                    .push(format!("\x1bP1$r{left};{right}s\x1b\\").into_bytes());
+            }
+            b" q" => {
+                let code = self.cursor_style_code;
+                self.pending_replies
+                    .push(format!("\x1bP1$r{code} q\x1b\\").into_bytes());
+            }
+            _ => {
+                self.pending_replies.push(b"\x1bP0$r\x1b\\".to_vec());
+            }
+        }
+    }
+
     pub(crate) fn set_title(&mut self, title: &str) {
         self.title.clear();
         self.title.push_str(title);
+    }
+
+    pub(crate) fn set_icon_title(&mut self, icon: &str) {
+        self.icon_title.clear();
+        self.icon_title.push_str(icon);
     }
 
     pub(crate) fn set_cwd(&mut self, uri_or_path: &str) {
@@ -1246,8 +1943,125 @@ impl Terminal {
         };
     }
 
+    pub(crate) fn handle_osc4(&mut self, rest: &str, used_bel: bool) {
+        let term_seq = if used_bel { "\x07" } else { "\x1b\\" };
+        let mut parts = rest.split(';');
+        while let (Some(idx_str), Some(spec)) = (parts.next(), parts.next()) {
+            let Ok(idx) = idx_str.parse::<u8>() else {
+                continue;
+            };
+            if spec == "?" {
+                let rgb = self.palette_overrides[idx as usize]
+                    .unwrap_or(self.default_palette[idx as usize]);
+                let formatted = format_osc_color(rgb, self.osc_color_report_16bit);
+                self.pending_replies
+                    .push(format!("\x1b]4;{idx};{formatted}{term_seq}").into_bytes());
+            } else if let Some(rgb) = parse_osc_color(spec) {
+                self.palette_overrides[idx as usize] = Some(rgb);
+            }
+        }
+    }
+
+    pub(crate) fn handle_osc_dynamic_color(&mut self, base_code: u16, rest: &str, used_bel: bool) {
+        let term_seq = if used_bel { "\x07" } else { "\x1b\\" };
+        for (offset, spec) in rest.split(';').enumerate() {
+            let code = base_code + offset as u16;
+            if code > 12 {
+                break;
+            }
+            if spec == "?" {
+                let rgb = match code {
+                    10 => self.fg_override.unwrap_or(self.default_fg),
+                    11 => self.bg_override.unwrap_or(self.default_bg),
+                    12 => self.cursor_override.unwrap_or(self.default_cursor),
+                    _ => continue,
+                };
+                let formatted = format_osc_color(rgb, self.osc_color_report_16bit);
+                self.pending_replies
+                    .push(format!("\x1b]{code};{formatted}{term_seq}").into_bytes());
+            } else if let Some(rgb) = parse_osc_color(spec) {
+                match code {
+                    10 => self.fg_override = Some(rgb),
+                    11 => self.bg_override = Some(rgb),
+                    12 => self.cursor_override = Some(rgb),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub(crate) fn reset_palette_colors(&mut self, rest: &str) {
+        if rest.is_empty() {
+            self.palette_overrides.fill(None);
+            return;
+        }
+        for part in rest.split(';') {
+            if let Ok(idx) = part.parse::<u8>() {
+                self.palette_overrides[idx as usize] = None;
+            }
+        }
+    }
+
+    pub(crate) fn reset_fg_color(&mut self) {
+        self.fg_override = None;
+    }
+
+    pub(crate) fn reset_bg_color(&mut self) {
+        self.bg_override = None;
+    }
+
+    pub(crate) fn reset_cursor_color(&mut self) {
+        self.cursor_override = None;
+    }
+
+    pub(crate) fn handle_osc9(&mut self, rest: &str) {
+        if rest == "4" || rest.starts_with("4;") {
+            let mut parts = rest.split(';');
+            let _ = parts.next(); // "4"
+            let state = parts.next().unwrap_or("0");
+            let pct = parts
+                .next()
+                .and_then(|p| p.parse::<u8>().ok())
+                .unwrap_or(0)
+                .min(100);
+            let report = match state {
+                "0" => ProgressReport::Hidden,
+                "1" => ProgressReport::Normal(pct),
+                "2" => ProgressReport::Error(pct),
+                "3" => ProgressReport::Indeterminate,
+                "4" => ProgressReport::Paused(pct),
+                _ => return,
+            };
+            self.progress = Some(report);
+        } else if !rest.is_empty() {
+            self.pending_notifications
+                .push((String::new(), rest.to_owned()));
+        }
+    }
+
+    pub(crate) fn handle_osc777(&mut self, rest: &str) {
+        let Some((subcmd, tail)) = rest.split_once(';') else {
+            return;
+        };
+        if subcmd != "notify" {
+            return;
+        }
+        let (title, body) = tail.split_once(';').unwrap_or((tail, ""));
+        self.pending_notifications
+            .push((title.to_owned(), body.to_owned()));
+    }
+
+    pub(crate) fn set_pointer_shape(&mut self, shape: &str) {
+        self.pointer_shape = if shape.is_empty() {
+            None
+        } else {
+            Some(shape.to_owned())
+        };
+    }
+
     pub(crate) fn handle_osc52(&mut self, sel: u8, b64: &[u8]) {
         if b64 == b"?" {
+            self.pending_clipboard_read = Some(sel);
             return;
         }
         self.pending_clipboard = Some((sel, b64.to_vec()));
@@ -1262,7 +2076,273 @@ impl Terminal {
         let abs_row = self.screen().abs_row(self.screen().cursor.row);
         let col = self.screen().cursor.col;
         self.graphics.handle_apc(raw, abs_row, col);
+        let replies = self.graphics.take_replies();
+        if !replies.is_empty() {
+            self.pending_replies.extend(replies);
+        }
     }
+}
+
+#[inline]
+fn bool_pm(active: bool) -> u8 {
+    if active { 1 } else { 2 }
+}
+
+#[inline]
+fn is_variation_selector(ch: char) -> bool {
+    matches!(ch, '\u{FE0E}' | '\u{FE0F}' | '\u{E0100}'..='\u{E01EF}')
+}
+
+#[inline]
+fn is_skin_tone_modifier(ch: char) -> bool {
+    matches!(ch, '\u{1F3FB}'..='\u{1F3FF}')
+}
+
+#[inline]
+fn is_regional_indicator(ch: char) -> bool {
+    matches!(ch, '\u{1F1E6}'..='\u{1F1FF}')
+}
+
+#[inline]
+fn is_vs16_wide_candidate(ch: char) -> bool {
+    let cp = ch as u32;
+    matches!(
+        cp,
+        0x00A9
+            | 0x00AE
+            | 0x203C
+            | 0x2049
+            | 0x2122
+            | 0x2139
+            | 0x2194..=0x2199
+            | 0x21A9..=0x21AA
+            | 0x231A..=0x231B
+            | 0x2328
+            | 0x23CF
+            | 0x23E9..=0x23F3
+            | 0x23F8..=0x23FA
+            | 0x24C2
+            | 0x25AA..=0x25AB
+            | 0x25B6
+            | 0x25C0
+            | 0x25FB..=0x25FE
+            | 0x2600..=0x26FF
+            | 0x2700..=0x27BF
+            | 0x2934..=0x2935
+            | 0x2B05..=0x2B07
+            | 0x2B1B..=0x2B1C
+            | 0x2B50
+            | 0x2B55
+            | 0x3030
+            | 0x303D
+            | 0x3297
+            | 0x3299
+            | 0x1F000..=0x1FAFF
+    )
+}
+
+fn default_xterm_palette() -> [(u8, u8, u8); 256] {
+    let mut pal = [(0u8, 0u8, 0u8); 256];
+    let base16: [(u8, u8, u8); 16] = [
+        (0, 0, 0),
+        (205, 0, 0),
+        (0, 205, 0),
+        (205, 205, 0),
+        (0, 0, 238),
+        (205, 0, 205),
+        (0, 205, 205),
+        (229, 229, 229),
+        (127, 127, 127),
+        (255, 0, 0),
+        (0, 255, 0),
+        (255, 255, 0),
+        (92, 92, 255),
+        (255, 0, 255),
+        (0, 255, 255),
+        (255, 255, 255),
+    ];
+    pal[..16].copy_from_slice(&base16);
+    const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
+    for i in 0..216 {
+        let r = CUBE[i / 36];
+        let g = CUBE[(i / 6) % 6];
+        let b = CUBE[i % 6];
+        pal[16 + i] = (r, g, b);
+    }
+    for i in 0..24 {
+        let v = (8 + i * 10) as u8;
+        pal[232 + i] = (v, v, v);
+    }
+    pal
+}
+
+fn parse_osc_color(spec: &str) -> Option<(u8, u8, u8)> {
+    let spec = spec.trim();
+    if let Some(rgb_part) = spec.strip_prefix("rgb:") {
+        let mut it = rgb_part.split('/');
+        let r = parse_hex_channel(it.next()?)?;
+        let g = parse_hex_channel(it.next()?)?;
+        let b = parse_hex_channel(it.next()?)?;
+        if it.next().is_some() {
+            return None;
+        }
+        return Some((r, g, b));
+    }
+    if let Some(hex) = spec.strip_prefix('#') {
+        let len = hex.len();
+        if !matches!(len, 3 | 6 | 9 | 12) {
+            return None;
+        }
+        let step = len / 3;
+        let r = parse_hex_channel(&hex[0..step])?;
+        let g = parse_hex_channel(&hex[step..step * 2])?;
+        let b = parse_hex_channel(&hex[step * 2..step * 3])?;
+        return Some((r, g, b));
+    }
+    None
+}
+
+fn parse_hex_channel(s: &str) -> Option<u8> {
+    if s.is_empty() || s.len() > 4 {
+        return None;
+    }
+    let val = u16::from_str_radix(s, 16).ok()?;
+    let byte = match s.len() {
+        1 => (val * 0x11) as u8,
+        2 => val as u8,
+        3 => (val >> 4) as u8,
+        4 => (val >> 8) as u8,
+        _ => return None,
+    };
+    Some(byte)
+}
+
+fn format_osc_color((r, g, b): (u8, u8, u8), format_16bit: bool) -> String {
+    if format_16bit {
+        format!(
+            "rgb:{:04x}/{:04x}/{:04x}",
+            (r as u16) * 0x0101,
+            (g as u16) * 0x0101,
+            (b as u16) * 0x0101
+        )
+    } else {
+        format!("rgb:{r:02x}/{g:02x}/{b:02x}")
+    }
+}
+
+fn decode_hex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(s.len() / 2);
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let hi = hex_nibble(bytes[i])?;
+        let lo = hex_nibble(bytes[i + 1])?;
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+fn xtgettcap_lookup(name: &str) -> Option<&'static str> {
+    match name {
+        "TN" => Some("phantom"),
+        "RGB" => Some("8/8/8"),
+        "Tc" | "Su" | "Sync" | "fullkbd" | "XF" | "XT" | "bce" | "ccc" => Some(""),
+        "Smulx" => Some("\x1b[4:%p1%dm"),
+        "Setulc" => Some("\x1b[58:2::%p1%{65536}%/%d:%p1%{256}%/%{255}%&%d:%p1%{255}%&%d%;m"),
+        "Ms" => Some("\x1b]52;%p1%s;%p2%s\x07"),
+        "Se" => Some("\x1b[2 q"),
+        "Ss" => Some("\x1b[%p1%d q"),
+        "colors" => Some("256"),
+        "indn" => Some("\x1b[%p1%dS"),
+        "U8" => Some("1"),
+        "ritm" => Some("\x1b[23m"),
+        "sitm" => Some("\x1b[3m"),
+        "smxx" => Some("\x1b[9m"),
+        "rmxx" => Some("\x1b[29m"),
+        "Smol" => Some("\x1b[53m"),
+        "Rmol" => Some("\x1b[55m"),
+        _ => None,
+    }
+}
+
+fn serialize_sgr(style: Style) -> String {
+    use crate::cell::{Color, StyleFlags, UnderlineStyle};
+    let mut parts: Vec<String> = vec!["0".into()];
+    if style.flags.contains(StyleFlags::BOLD) {
+        parts.push("1".into());
+    }
+    if style.flags.contains(StyleFlags::DIM) {
+        parts.push("2".into());
+    }
+    if style.flags.contains(StyleFlags::ITALIC) {
+        parts.push("3".into());
+    }
+    match style.underline {
+        UnderlineStyle::None => {}
+        UnderlineStyle::Single => parts.push("4".into()),
+        UnderlineStyle::Double => parts.push("4:2".into()),
+        UnderlineStyle::Curly => parts.push("4:3".into()),
+        UnderlineStyle::Dotted => parts.push("4:4".into()),
+        UnderlineStyle::Dashed => parts.push("4:5".into()),
+    }
+    if style.flags.contains(StyleFlags::BLINK) {
+        parts.push("5".into());
+    }
+    if style.flags.contains(StyleFlags::INVERSE) {
+        parts.push("7".into());
+    }
+    if style.flags.contains(StyleFlags::HIDDEN) {
+        parts.push("8".into());
+    }
+    if style.flags.contains(StyleFlags::STRIKETHROUGH) {
+        parts.push("9".into());
+    }
+    if style.flags.contains(StyleFlags::OVERLINE) {
+        parts.push("53".into());
+    }
+    match style.fg {
+        Color::Default => {}
+        Color::Indexed(n) if n < 8 => parts.push(format!("{}", 30 + n)),
+        Color::Indexed(n) if n < 16 => parts.push(format!("{}", 82 + n)),
+        Color::Indexed(n) => parts.push(format!("38;5;{n}")),
+        Color::Rgb(r, g, b) => parts.push(format!("38;2;{r};{g};{b}")),
+    }
+    match style.bg {
+        Color::Default => {}
+        Color::Indexed(n) if n < 8 => parts.push(format!("{}", 40 + n)),
+        Color::Indexed(n) if n < 16 => parts.push(format!("{}", 92 + n)),
+        Color::Indexed(n) => parts.push(format!("48;5;{n}")),
+        Color::Rgb(r, g, b) => parts.push(format!("48;2;{r};{g};{b}")),
+    }
+    match style.underline_color {
+        Color::Default => {}
+        Color::Indexed(n) => parts.push(format!("58;5;{n}")),
+        Color::Rgb(r, g, b) => parts.push(format!("58;2;{r};{g};{b}")),
+    }
+    parts.join(";")
 }
 
 fn clear_wide_overlap(cells: &mut [Cell], start: usize, end: usize, blank_style: u16) {
