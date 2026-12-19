@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use bytemuck::{Pod, Zeroable};
 
 /// Uniform layout shared between Rust and custom post-processing shaders (both WGSL and Shadertoy GLSL).
@@ -55,9 +57,9 @@ pub fn compile_custom_shader_source(src: &str) -> Result<String, String> {
 /// Translates a Ghostty / Shadertoy GLSL fragment shader (`mainImage(out vec4, in vec2)`)
 /// into validated WGSL compatible with `phantom-gpu`'s post-process pipeline.
 pub fn transpile_shadertoy_glsl_to_wgsl(glsl: &str) -> Result<String, String> {
-    let (cleaned, defines) = preprocess_glsl(glsl);
+    let (cleaned, defines, func_defines) = preprocess_glsl(glsl);
     let tokens = tokenize(&cleaned)?;
-    let expanded = apply_object_defines(tokens, &defines);
+    let expanded = apply_defines(tokens, &defines, &func_defines);
 
     let mut translator = Translator::new(expanded);
     let body = translator.translate_module()?;
@@ -131,26 +133,45 @@ fn _st_sample(uv: vec2<f32>) -> vec4<f32> {
 }
 "#;
 
-fn preprocess_glsl(src: &str) -> (String, Vec<(String, Vec<Token>)>) {
+type ObjectDefine = (String, Vec<Token>);
+type FuncDefine = (String, Vec<String>, Vec<Token>);
+
+fn preprocess_glsl(src: &str) -> (String, Vec<ObjectDefine>, Vec<FuncDefine>) {
     let stripped = strip_comments(src);
     let mut out = String::with_capacity(stripped.len());
     let mut defines = Vec::new();
+    let mut func_defines = Vec::new();
     for line in stripped.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("#define") {
             let rest = rest.trim_start();
-            // Skip function-like macros (`#define FOO(x) ...`) and keep object-like `#define NAME val`.
             let name_end = rest
                 .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                 .unwrap_or(rest.len());
             let name = &rest[..name_end];
             let after_name = &rest[name_end..];
-            if !name.is_empty() && !after_name.starts_with('(') {
-                let val_str = after_name.trim();
-                if let Ok(toks) = tokenize(val_str)
-                    && !toks.is_empty()
+            if !name.is_empty() {
+                if let Some(paren_rest) = after_name.strip_prefix('(')
+                    && let Some(close_idx) = paren_rest.find(')')
                 {
-                    defines.push((name.to_owned(), toks));
+                    let params: Vec<String> = paren_rest[..close_idx]
+                        .split(',')
+                        .map(|p| p.trim().to_owned())
+                        .filter(|p| !p.is_empty())
+                        .collect();
+                    let body_str = paren_rest[close_idx + 1..].trim();
+                    if let Ok(body_toks) = tokenize(body_str)
+                        && !body_toks.is_empty()
+                    {
+                        func_defines.push((name.to_owned(), params, body_toks));
+                    }
+                } else {
+                    let val_str = after_name.trim();
+                    if let Ok(toks) = tokenize(val_str)
+                        && !toks.is_empty()
+                    {
+                        defines.push((name.to_owned(), toks));
+                    }
                 }
             }
             out.push('\n');
@@ -163,7 +184,7 @@ fn preprocess_glsl(src: &str) -> (String, Vec<(String, Vec<Token>)>) {
         out.push_str(line);
         out.push('\n');
     }
-    (out, defines)
+    (out, defines, func_defines)
 }
 
 fn strip_comments(src: &str) -> String {
@@ -317,24 +338,55 @@ fn normalize_number(raw: &str) -> String {
     trimmed.to_owned()
 }
 
-fn apply_object_defines(tokens: Vec<Token>, defines: &[(String, Vec<Token>)]) -> Vec<Token> {
-    if defines.is_empty() {
+fn apply_defines(
+    tokens: Vec<Token>,
+    defines: &[ObjectDefine],
+    func_defines: &[FuncDefine],
+) -> Vec<Token> {
+    if defines.is_empty() && func_defines.is_empty() {
         return tokens;
     }
     let mut current = tokens;
-    // Allow chained simple #defines up to 4 passes.
+    // Allow chained simple #defines and function-like macros up to 4 passes.
     for _ in 0..4 {
         let mut changed = false;
         let mut next = Vec::with_capacity(current.len());
-        for tok in &current {
-            if tok.kind == TokKind::Ident
-                && let Some((_, repl)) = defines.iter().find(|(k, _)| k == &tok.text)
-            {
-                next.extend(repl.iter().cloned());
-                changed = true;
-                continue;
+        let mut i = 0;
+        while i < current.len() {
+            let tok = &current[i];
+            if tok.kind == TokKind::Ident {
+                if i + 1 < current.len()
+                    && current[i + 1].kind == TokKind::Punct
+                    && current[i + 1].text == "("
+                    && let Some((_, params, body)) =
+                        func_defines.iter().find(|(k, _, _)| k == &tok.text)
+                    && let Ok((args_raw, next_i)) = slice_balanced(&current, i + 1, "(", ")")
+                {
+                    let args = split_top_level(args_raw, ",");
+                    if args.len() == params.len() || (params.is_empty() && args_raw.is_empty()) {
+                        for btok in body {
+                            if btok.kind == TokKind::Ident
+                                && let Some(pidx) = params.iter().position(|p| p == &btok.text)
+                            {
+                                next.extend(args[pidx].iter().cloned());
+                            } else {
+                                next.push(btok.clone());
+                            }
+                        }
+                        changed = true;
+                        i = next_i;
+                        continue;
+                    }
+                }
+                if let Some((_, repl)) = defines.iter().find(|(k, _)| k == &tok.text) {
+                    next.extend(repl.iter().cloned());
+                    changed = true;
+                    i += 1;
+                    continue;
+                }
             }
             next.push(tok.clone());
+            i += 1;
         }
         current = next;
         if !changed {
@@ -342,6 +394,29 @@ fn apply_object_defines(tokens: Vec<Token>, defines: &[(String, Vec<Token>)]) ->
         }
     }
     current
+}
+
+fn glsl_type_arity(wgsl_type: &str) -> Option<u8> {
+    match wgsl_type {
+        "f32" => Some(1),
+        "vec2<f32>" => Some(2),
+        "vec3<f32>" => Some(3),
+        "vec4<f32>" => Some(4),
+        _ => None,
+    }
+}
+
+fn default_type_env() -> HashMap<String, u8> {
+    let mut env = HashMap::new();
+    env.insert("iResolution".to_owned(), 3);
+    env.insert("iTime".to_owned(), 1);
+    env.insert("iTimeDelta".to_owned(), 1);
+    env.insert("iTimeCursorChange".to_owned(), 1);
+    env.insert("iCurrentCursor".to_owned(), 4);
+    env.insert("iPreviousCursor".to_owned(), 4);
+    env.insert("iCurrentCursorColor".to_owned(), 4);
+    env.insert("iPreviousCursorColor".to_owned(), 4);
+    env
 }
 
 fn map_glsl_type(ident: &str) -> Option<&'static str> {
@@ -417,6 +492,7 @@ struct Translator {
     pos: usize,
     found_main_image: bool,
     current_main_out: Option<String>,
+    global_env: HashMap<String, u8>,
 }
 
 impl Translator {
@@ -426,6 +502,7 @@ impl Translator {
             pos: 0,
             found_main_image: false,
             current_main_out: None,
+            global_env: default_type_env(),
         }
     }
 
@@ -497,11 +574,14 @@ impl Translator {
                 out.push('\n');
             } else {
                 // Global variable / constant declaration(s)
+                let mut env = self.global_env.clone();
                 let decl = self.translate_decl_tail(
                     wgsl_type,
                     name_tok.text,
                     if is_const { "const" } else { "var<private>" },
+                    &mut env,
                 )?;
+                self.global_env = env;
                 out.push_str(&decl);
                 out.push('\n');
             }
@@ -516,6 +596,12 @@ impl Translator {
         let is_main = name == "mainImage";
         let mut wgsl_params = Vec::new();
         let mut main_out_name: Option<String> = None;
+        let mut local_env = self.global_env.clone();
+        if let Some(arity) = glsl_type_arity(ret_type) {
+            let fn_name = sanitize_wgsl_ident(name);
+            self.global_env.insert(fn_name.clone(), arity);
+            local_env.insert(fn_name, arity);
+        }
 
         for p in params {
             if p.is_empty() {
@@ -538,6 +624,9 @@ impl Translator {
             let ptype = map_glsl_type(&p[idx].text)
                 .ok_or_else(|| format!("Unsupported parameter type '{}'", p[idx].text))?;
             let pname = sanitize_wgsl_ident(&p[idx + 1].text);
+            if let Some(arity) = glsl_type_arity(ptype) {
+                local_env.insert(pname.clone(), arity);
+            }
             if is_main && qual == "out" && main_out_name.is_none() {
                 main_out_name = Some(pname);
                 continue;
@@ -555,8 +644,9 @@ impl Translator {
         if is_main {
             self.found_main_image = true;
             let out_var = main_out_name.unwrap_or_else(|| "fragColor".to_owned());
+            local_env.insert(out_var.clone(), 4);
             self.current_main_out = Some(out_var.clone());
-            let body = self.translate_block_tokens(&body_tokens)?;
+            let body = self.translate_block_tokens(&body_tokens, &mut local_env)?;
             self.current_main_out = None;
             Ok(format!(
                 "fn mainImage({}) -> vec4<f32> {{\n    var {out_var}: vec4<f32> = vec4<f32>(0.0);\n{body}\n    return {out_var};\n}}\n",
@@ -568,8 +658,8 @@ impl Translator {
             } else {
                 format!(" -> {ret_type}")
             };
-        let fn_name = sanitize_wgsl_ident(name);
-            let body = self.translate_block_tokens(&body_tokens)?;
+            let fn_name = sanitize_wgsl_ident(name);
+            let body = self.translate_block_tokens(&body_tokens, &mut local_env)?;
             Ok(format!(
                 "fn {fn_name}({}){ret_sig} {{\n{body}\n}}\n",
                 wgsl_params.join(", ")
@@ -582,6 +672,7 @@ impl Translator {
         wgsl_type: &str,
         first_name: String,
         storage: &str,
+        env: &mut HashMap<String, u8>,
     ) -> Result<String, String> {
         let mut collected = vec![Token {
             kind: TokKind::Ident,
@@ -593,7 +684,7 @@ impl Translator {
             }
             collected.push(tok);
         }
-        format_decl_list(wgsl_type, &collected, storage)
+        format_decl_list(wgsl_type, &collected, storage, env)
     }
 
     fn collect_balanced(&mut self, open: &str, close: &str) -> Result<Vec<Token>, String> {
@@ -621,7 +712,11 @@ impl Translator {
         Err(format!("Unclosed '{open}' in GLSL shader"))
     }
 
-    fn translate_block_tokens(&self, tokens: &[Token]) -> Result<String, String> {
+    fn translate_block_tokens(
+        &self,
+        tokens: &[Token],
+        env: &mut HashMap<String, u8>,
+    ) -> Result<String, String> {
         let mut out = String::new();
         let mut i = 0;
         while i < tokens.len() {
@@ -632,8 +727,9 @@ impl Translator {
             }
             if tok.kind == TokKind::Punct && tok.text == "{" {
                 let (inner, next_i) = slice_balanced(tokens, i, "{", "}")?;
+                let mut child_env = env.clone();
                 out.push_str("    {\n");
-                out.push_str(&self.translate_block_tokens(inner)?);
+                out.push_str(&self.translate_block_tokens(inner, &mut child_env)?);
                 out.push_str("    }\n");
                 i = next_i;
                 continue;
@@ -643,18 +739,19 @@ impl Translator {
                 match tok.text.as_str() {
                     "if" => {
                         let (cond, mut next_i) = slice_balanced(tokens, i + 1, "(", ")")?;
-                        let cond_s = translate_expr(cond)?;
+                        let cond_s = translate_expr(cond, env)?;
                         out.push_str(&format!("    if ({cond_s}) "));
+                        let mut child_env = env.clone();
                         if next_i < tokens.len() && tokens[next_i].text == "{" {
                             let (blk, after) = slice_balanced(tokens, next_i, "{", "}")?;
                             out.push_str("{\n");
-                            out.push_str(&self.translate_block_tokens(blk)?);
+                            out.push_str(&self.translate_block_tokens(blk, &mut child_env)?);
                             out.push_str("    }\n");
                             next_i = after;
                         } else {
                             let (stmt, after) = slice_until_semi(tokens, next_i);
                             out.push_str("{\n");
-                            out.push_str(&self.translate_block_tokens(stmt)?);
+                            out.push_str(&self.translate_block_tokens(stmt, &mut child_env)?);
                             out.push_str("    }\n");
                             next_i = after;
                         }
@@ -662,23 +759,23 @@ impl Translator {
                         continue;
                     }
                     "else" => {
+                        let mut child_env = env.clone();
                         if i + 1 < tokens.len() && tokens[i + 1].text == "if" {
                             out.push_str("    else ");
                             i += 1;
-                            // Handle `else if` inline
                             let (cond, mut next_i) = slice_balanced(tokens, i + 1, "(", ")")?;
-                            let cond_s = translate_expr(cond)?;
+                            let cond_s = translate_expr(cond, env)?;
                             out.push_str(&format!("if ({cond_s}) "));
                             if next_i < tokens.len() && tokens[next_i].text == "{" {
                                 let (blk, after) = slice_balanced(tokens, next_i, "{", "}")?;
                                 out.push_str("{\n");
-                                out.push_str(&self.translate_block_tokens(blk)?);
+                                out.push_str(&self.translate_block_tokens(blk, &mut child_env)?);
                                 out.push_str("    }\n");
                                 next_i = after;
                             } else {
                                 let (stmt, after) = slice_until_semi(tokens, next_i);
                                 out.push_str("{\n");
-                                out.push_str(&self.translate_block_tokens(stmt)?);
+                                out.push_str(&self.translate_block_tokens(stmt, &mut child_env)?);
                                 out.push_str("    }\n");
                                 next_i = after;
                             }
@@ -689,13 +786,13 @@ impl Translator {
                         if next_i < tokens.len() && tokens[next_i].text == "{" {
                             let (blk, after) = slice_balanced(tokens, next_i, "{", "}")?;
                             out.push_str("    else {\n");
-                            out.push_str(&self.translate_block_tokens(blk)?);
+                            out.push_str(&self.translate_block_tokens(blk, &mut child_env)?);
                             out.push_str("    }\n");
                             next_i = after;
                         } else {
                             let (stmt, after) = slice_until_semi(tokens, next_i);
                             out.push_str("    else {\n");
-                            out.push_str(&self.translate_block_tokens(stmt)?);
+                            out.push_str(&self.translate_block_tokens(stmt, &mut child_env)?);
                             out.push_str("    }\n");
                             next_i = after;
                         }
@@ -705,32 +802,33 @@ impl Translator {
                     "for" => {
                         let (hdr, mut next_i) = slice_balanced(tokens, i + 1, "(", ")")?;
                         let parts = split_top_level(hdr, ";");
+                        let mut loop_env = env.clone();
                         let init_s = parts
                             .first()
-                            .map(|p| translate_for_init(p))
+                            .map(|p| translate_for_init(p, &mut loop_env))
                             .transpose()?
                             .unwrap_or_default();
                         let cond_s = parts
                             .get(1)
-                            .map(|p| translate_expr(p))
+                            .map(|p| translate_expr(p, &loop_env))
                             .transpose()?
                             .unwrap_or_default();
                         let step_s = parts
                             .get(2)
-                            .map(|p| translate_step(p))
+                            .map(|p| translate_step(p, &loop_env))
                             .transpose()?
                             .unwrap_or_default();
                         out.push_str(&format!("    for ({init_s}; {cond_s}; {step_s}) "));
                         if next_i < tokens.len() && tokens[next_i].text == "{" {
                             let (blk, after) = slice_balanced(tokens, next_i, "{", "}")?;
                             out.push_str("{\n");
-                            out.push_str(&self.translate_block_tokens(blk)?);
+                            out.push_str(&self.translate_block_tokens(blk, &mut loop_env)?);
                             out.push_str("    }\n");
                             next_i = after;
                         } else {
                             let (stmt, after) = slice_until_semi(tokens, next_i);
                             out.push_str("{\n");
-                            out.push_str(&self.translate_block_tokens(stmt)?);
+                            out.push_str(&self.translate_block_tokens(stmt, &mut loop_env)?);
                             out.push_str("    }\n");
                             next_i = after;
                         }
@@ -739,18 +837,19 @@ impl Translator {
                     }
                     "while" => {
                         let (cond, mut next_i) = slice_balanced(tokens, i + 1, "(", ")")?;
-                        let cond_s = translate_expr(cond)?;
+                        let cond_s = translate_expr(cond, env)?;
                         out.push_str(&format!("    while ({cond_s}) "));
+                        let mut child_env = env.clone();
                         if next_i < tokens.len() && tokens[next_i].text == "{" {
                             let (blk, after) = slice_balanced(tokens, next_i, "{", "}")?;
                             out.push_str("{\n");
-                            out.push_str(&self.translate_block_tokens(blk)?);
+                            out.push_str(&self.translate_block_tokens(blk, &mut child_env)?);
                             out.push_str("    }\n");
                             next_i = after;
                         } else {
                             let (stmt, after) = slice_until_semi(tokens, next_i);
                             out.push_str("{\n");
-                            out.push_str(&self.translate_block_tokens(stmt)?);
+                            out.push_str(&self.translate_block_tokens(stmt, &mut child_env)?);
                             out.push_str("    }\n");
                             next_i = after;
                         }
@@ -766,7 +865,7 @@ impl Translator {
                                 out.push_str("    return;\n");
                             }
                         } else {
-                            out.push_str(&format!("    return {};\n", translate_expr(expr)?));
+                            out.push_str(&format!("    return {};\n", translate_expr(expr, env)?));
                         }
                         i = next_i;
                         continue;
@@ -785,7 +884,7 @@ impl Translator {
                         {
                             let (decl, next_i) = slice_until_semi_inner(tokens, i + 2);
                             out.push_str("    ");
-                            out.push_str(&format_decl_list(wgsl_type, decl, "let")?);
+                            out.push_str(&format_decl_list(wgsl_type, decl, "let", env)?);
                             out.push('\n');
                             i = next_i;
                             continue;
@@ -798,7 +897,7 @@ impl Translator {
                         {
                             let (decl, next_i) = slice_until_semi_inner(tokens, i + 1);
                             out.push_str("    ");
-                            out.push_str(&format_decl_list(wgsl_type, decl, "var")?);
+                            out.push_str(&format_decl_list(wgsl_type, decl, "var", env)?);
                             out.push('\n');
                             i = next_i;
                             continue;
@@ -809,8 +908,12 @@ impl Translator {
 
             let (stmt, next_i) = slice_until_semi_inner(tokens, i);
             if !stmt.is_empty() {
-                let s = translate_step(stmt)?;
-                out.push_str(&format!("    {s};\n"));
+                if let Some(expanded) = try_translate_swizzle_assign(stmt, env)? {
+                    out.push_str(&format!("    {expanded}\n"));
+                } else {
+                    let s = translate_step(stmt, env)?;
+                    out.push_str(&format!("    {s};\n"));
+                }
             }
             i = next_i;
         }
@@ -818,7 +921,12 @@ impl Translator {
     }
 }
 
-fn format_decl_list(wgsl_type: &str, tokens: &[Token], storage: &str) -> Result<String, String> {
+fn format_decl_list(
+    wgsl_type: &str,
+    tokens: &[Token],
+    storage: &str,
+    env: &mut HashMap<String, u8>,
+) -> Result<String, String> {
     let items = split_top_level(tokens, ",");
     let mut parts = Vec::with_capacity(items.len());
     for item in items {
@@ -826,8 +934,11 @@ fn format_decl_list(wgsl_type: &str, tokens: &[Token], storage: &str) -> Result<
             continue;
         }
         let name = sanitize_wgsl_ident(&item[0].text);
+        if let Some(arity) = glsl_type_arity(wgsl_type) {
+            env.insert(name.clone(), arity);
+        }
         if let Some(eq_idx) = item.iter().position(|t| t.kind == TokKind::Punct && t.text == "=") {
-            let rhs = translate_expr(&item[eq_idx + 1..])?;
+            let rhs = translate_expr(&item[eq_idx + 1..], env)?;
             parts.push(format!("{storage} {name}: {wgsl_type} = {rhs};"));
         } else {
             parts.push(format!("{storage} {name}: {wgsl_type};"));
@@ -836,7 +947,7 @@ fn format_decl_list(wgsl_type: &str, tokens: &[Token], storage: &str) -> Result<
     Ok(parts.join(" "))
 }
 
-fn translate_for_init(tokens: &[Token]) -> Result<String, String> {
+fn translate_for_init(tokens: &[Token], env: &mut HashMap<String, u8>) -> Result<String, String> {
     if tokens.is_empty() {
         return Ok(String::new());
     }
@@ -844,58 +955,353 @@ fn translate_for_init(tokens: &[Token]) -> Result<String, String> {
         && let Some(wgsl_type) = map_glsl_type(&tokens[0].text)
         && tokens.len() >= 2
     {
-        let decl = format_decl_list(wgsl_type, &tokens[1..], "var")?;
+        let decl = format_decl_list(wgsl_type, &tokens[1..], "var", env)?;
         return Ok(decl.trim_end_matches(';').to_owned());
     }
-    translate_step(tokens)
+    translate_step(tokens, env)
 }
 
-fn translate_step(tokens: &[Token]) -> Result<String, String> {
+fn map_swizzle_char(c: char) -> Option<char> {
+    match c {
+        'x' | 'y' | 'z' | 'w' | 'r' | 'g' | 'b' | 'a' => Some(c),
+        's' => Some('x'),
+        't' => Some('y'),
+        'p' => Some('z'),
+        'q' => Some('w'),
+        _ => None,
+    }
+}
+
+fn try_translate_swizzle_assign(
+    stmt: &[Token],
+    env: &HashMap<String, u8>,
+) -> Result<Option<String>, String> {
+    let mut depth = 0usize;
+    let mut eq_idx = None;
+    for (i, tok) in stmt.iter().enumerate() {
+        if tok.kind == TokKind::Punct {
+            match tok.text.as_str() {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                "=" | "+=" | "-=" | "*=" | "/=" if depth == 0 => {
+                    eq_idx = Some(i);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    let Some(eq_idx) = eq_idx else {
+        return Ok(None);
+    };
+    let lhs = &stmt[..eq_idx];
+    let rhs = &stmt[eq_idx + 1..];
+    if lhs.len() < 3 || rhs.is_empty() {
+        return Ok(None);
+    }
+    if lhs[lhs.len() - 2].kind != TokKind::Punct || lhs[lhs.len() - 2].text != "." {
+        return Ok(None);
+    }
+    let swz_tok = &lhs[lhs.len() - 1];
+    if swz_tok.kind != TokKind::Ident || !(2..=4).contains(&swz_tok.text.len()) {
+        return Ok(None);
+    }
+    let Some(mapped_chars): Option<Vec<char>> =
+        swz_tok.text.chars().map(map_swizzle_char).collect()
+    else {
+        return Ok(None);
+    };
+
+    let n = mapped_chars.len();
+    let wgsl_swz: String = mapped_chars.iter().collect();
+    let base_s = translate_expr(&lhs[..lhs.len() - 2], env)?;
+    let rhs_s = translate_expr(rhs, env)?;
+    let op = stmt[eq_idx].text.as_str();
+    let init = if op == "=" {
+        format!("vec{n}<f32>({rhs_s})")
+    } else {
+        let bin_op = &op[..1];
+        format!("({base_s}.{wgsl_swz}) {bin_op} vec{n}<f32>({rhs_s})")
+    };
+    let comps = ['x', 'y', 'z', 'w'];
+    let mut assigns = String::new();
+    for (idx, ch) in mapped_chars.iter().enumerate() {
+        if idx > 0 {
+            assigns.push(' ');
+        }
+        assigns.push_str(&format!("{base_s}.{ch} = _sw.{};", comps[idx]));
+    }
+    Ok(Some(format!("{{ let _sw = {init}; {assigns} }}")))
+}
+
+fn translate_step(tokens: &[Token], env: &HashMap<String, u8>) -> Result<String, String> {
     if tokens.len() == 2 && tokens[1].kind == TokKind::Punct {
         if tokens[1].text == "++" {
-            let var = translate_expr(&tokens[0..1])?;
+            let var = translate_expr(&tokens[0..1], env)?;
             return Ok(format!("{var} = {var} + 1"));
         }
         if tokens[1].text == "--" {
-            let var = translate_expr(&tokens[0..1])?;
+            let var = translate_expr(&tokens[0..1], env)?;
             return Ok(format!("{var} = {var} - 1"));
         }
     }
     if tokens.len() == 2 && tokens[0].kind == TokKind::Punct {
         if tokens[0].text == "++" {
-            let var = translate_expr(&tokens[1..2])?;
+            let var = translate_expr(&tokens[1..2], env)?;
             return Ok(format!("{var} = {var} + 1"));
         }
         if tokens[0].text == "--" {
-            let var = translate_expr(&tokens[1..2])?;
+            let var = translate_expr(&tokens[1..2], env)?;
             return Ok(format!("{var} = {var} - 1"));
         }
     }
-    translate_expr(tokens)
+    translate_expr(tokens, env)
 }
 
-fn translate_expr(tokens: &[Token]) -> Result<String, String> {
+fn infer_expr_arity(tokens: &[Token], env: &HashMap<String, u8>) -> Option<u8> {
+    if tokens.is_empty() {
+        return None;
+    }
+    let add_terms = split_top_level_additive(tokens);
+    if add_terms.len() > 1 {
+        let mut best: Option<u8> = None;
+        for (_, term) in add_terms {
+            if let Some(a) = infer_expr_arity(term, env) {
+                best = Some(best.map_or(a, |b| b.max(a)));
+            }
+        }
+        return best;
+    }
+    let mul_terms = split_top_level_ops(tokens, &["*", "/"]);
+    if mul_terms.len() > 1 {
+        let mut best: Option<u8> = None;
+        for (_, term) in mul_terms {
+            if let Some(a) = infer_expr_arity(term, env) {
+                best = Some(best.map_or(a, |b| b.max(a)));
+            }
+        }
+        return best;
+    }
+    if let Some((q_idx, c_idx)) = find_top_level_ternary(tokens) {
+        let t = infer_expr_arity(&tokens[q_idx + 1..c_idx], env);
+        let f = infer_expr_arity(&tokens[c_idx + 1..], env);
+        return match (t, f) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+    }
+
+    // Handle leading unary +/- on a single term.
+    let mut start = 0usize;
+    while start < tokens.len()
+        && tokens[start].kind == TokKind::Punct
+        && matches!(tokens[start].text.as_str(), "+" | "-")
+    {
+        start += 1;
+    }
+    let toks = &tokens[start..];
+    if toks.is_empty() {
+        return None;
+    }
+
+    // Trailing swizzle `.xyz` determines result arity.
+    if toks.len() >= 3
+        && toks[toks.len() - 2].kind == TokKind::Punct
+        && toks[toks.len() - 2].text == "."
+        && toks[toks.len() - 1].kind == TokKind::Ident
+    {
+        let swz = &toks[toks.len() - 1].text;
+        if (1..=4).contains(&swz.len()) && swz.chars().all(|c| map_swizzle_char(c).is_some()) {
+            return Some(swz.len() as u8);
+        }
+    }
+
+    // Parenthesized expression.
+    if toks[0].kind == TokKind::Punct
+        && toks[0].text == "("
+        && let Ok((inner, end)) = slice_balanced(toks, 0, "(", ")")
+        && end == toks.len()
+    {
+        return infer_expr_arity(inner, env);
+    }
+
+    // Single numeric literal.
+    if toks.len() == 1 && toks[0].kind == TokKind::Number {
+        return if toks[0].text.ends_with('u') {
+            None
+        } else {
+            Some(1)
+        };
+    }
+
+    // Single identifier lookup.
+    if toks.len() == 1 && toks[0].kind == TokKind::Ident {
+        return env.get(&toks[0].text).copied();
+    }
+
+    // Function call or vector constructor.
+    if toks[0].kind == TokKind::Ident
+        && toks.len() >= 3
+        && toks[1].kind == TokKind::Punct
+        && toks[1].text == "("
+        && let Ok((args_raw, end)) = slice_balanced(toks, 1, "(", ")")
+        && end == toks.len()
+    {
+        let name = toks[0].text.as_str();
+        return match name {
+            "vec2" => Some(2),
+            "vec3" => Some(3),
+            "vec4" | "texture" | "texture2D" => Some(4),
+            "float" | "length" | "dot" | "distance" => Some(1),
+            "abs" | "normalize" | "max" | "min" | "clamp" | "mix" | "smoothstep" | "step"
+            | "floor" | "ceil" | "fract" | "sin" | "cos" | "tan" | "pow" | "sqrt" | "exp"
+            | "log" | "inversesqrt" | "dFdx" | "dFdy" | "mod" | "sign" => split_top_level(args_raw, ",")
+                .into_iter()
+                .filter_map(|a| infer_expr_arity(a, env))
+                .max(),
+            _ => env.get(name).copied(),
+        };
+    }
+
+    None
+}
+
+fn has_top_level_bool_or_comma(tokens: &[Token]) -> bool {
+    let mut depth = 0usize;
+    for tok in tokens {
+        if tok.kind == TokKind::Punct {
+            match tok.text.as_str() {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||" | "," if depth == 0 => {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+fn split_top_level_additive(tokens: &[Token]) -> Vec<(Option<&'static str>, &[Token])> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut cur_op: Option<&'static str> = None;
+    for i in 0..tokens.len() {
+        let tok = &tokens[i];
+        if tok.kind == TokKind::Punct {
+            match tok.text.as_str() {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                "+" | "-" if depth == 0 && i > start => {
+                    let prev = &tokens[i - 1];
+                    let prev_is_operand = prev.kind != TokKind::Punct
+                        || matches!(prev.text.as_str(), ")" | "]");
+                    if prev_is_operand {
+                        parts.push((cur_op, &tokens[start..i]));
+                        cur_op = Some(if tok.text == "+" { "+" } else { "-" });
+                        start = i + 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if start < tokens.len() {
+        parts.push((cur_op, &tokens[start..]));
+    }
+    parts
+}
+
+fn split_top_level_ops<'a>(tokens: &'a [Token], ops: &[&'static str]) -> Vec<(Option<&'static str>, &'a [Token])> {
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut cur_op: Option<&'static str> = None;
+    for (i, tok) in tokens.iter().enumerate() {
+        if tok.kind == TokKind::Punct {
+            match tok.text.as_str() {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                s if depth == 0 => {
+                    if let Some(&matched) = ops.iter().find(|&&o| o == s) {
+                        parts.push((cur_op, &tokens[start..i]));
+                        cur_op = Some(matched);
+                        start = i + 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if start < tokens.len() {
+        parts.push((cur_op, &tokens[start..]));
+    }
+    parts
+}
+
+fn promote_if_needed(expr_s: String, expr_arity: Option<u8>, target_arity: u8) -> String {
+    if (2..=4).contains(&target_arity) && expr_arity == Some(1) {
+        format!("vec{target_arity}<f32>({expr_s})")
+    } else {
+        expr_s
+    }
+}
+
+fn translate_expr(tokens: &[Token], env: &HashMap<String, u8>) -> Result<String, String> {
     if tokens.is_empty() {
         return Ok(String::new());
     }
 
+    // Handle top-level assignment `lhs op rhs` first so additive promotion only inspects `rhs`.
+    let mut depth = 0usize;
+    for (i, t) in tokens.iter().enumerate() {
+        if t.kind == TokKind::Punct {
+            match t.text.as_str() {
+                "(" | "[" | "{" => depth += 1,
+                ")" | "]" | "}" => depth = depth.saturating_sub(1),
+                "=" | "+=" | "-=" | "*=" | "/=" if depth == 0 && i > 0 => {
+                    let lhs = translate_expr(&tokens[..i], env)?;
+                    let rhs = translate_expr(&tokens[i + 1..], env)?;
+                    return Ok(format!("{lhs} {} {rhs}", t.text));
+                }
+                _ => {}
+            }
+        }
+    }
+
     // Handle top-level ternary `cond ? a : b` -> `select(b, a, cond)`.
     if let Some((q_idx, c_idx)) = find_top_level_ternary(tokens) {
-        let cond = translate_expr(&tokens[..q_idx])?;
-        let t_expr = translate_expr(&tokens[q_idx + 1..c_idx])?;
-        let f_expr = translate_expr(&tokens[c_idx + 1..])?;
+        let cond = translate_expr(&tokens[..q_idx], env)?;
+        let t_expr = translate_expr(&tokens[q_idx + 1..c_idx], env)?;
+        let f_expr = translate_expr(&tokens[c_idx + 1..], env)?;
         return Ok(format!("select({f_expr}, {t_expr}, {cond})"));
     }
 
-    // Handle top-level assignment rhs with ternary cleanly: `x = cond ? a : b`.
-    if let Some(eq_idx) = tokens.iter().position(|t| {
-        t.kind == TokKind::Punct && matches!(t.text.as_str(), "=" | "+=" | "-=" | "*=" | "/=")
-    }) && eq_idx > 0
-        && find_top_level_ternary(&tokens[eq_idx + 1..]).is_some()
-    {
-        let lhs = translate_expr(&tokens[..eq_idx])?;
-        let rhs = translate_expr(&tokens[eq_idx + 1..])?;
-        return Ok(format!("{lhs} {} {rhs}", tokens[eq_idx].text));
+    // Promote scalar operands in vector `+` / `-` expressions (WGSL forbids `vecN +/- f32`).
+    if !has_top_level_bool_or_comma(tokens) {
+        let add_terms = split_top_level_additive(tokens);
+        if add_terms.len() > 1 {
+            let arities: Vec<Option<u8>> = add_terms
+                .iter()
+                .map(|(_, term)| infer_expr_arity(term, env))
+                .collect();
+            let max_arity = arities.iter().copied().flatten().max().unwrap_or(1);
+            if (2..=4).contains(&max_arity) && arities.contains(&Some(1)) {
+                let mut joined = String::new();
+                for ((op, term), arity) in add_terms.into_iter().zip(arities) {
+                    if let Some(op_s) = op {
+                        joined.push(' ');
+                        joined.push_str(op_s);
+                        joined.push(' ');
+                    }
+                    let rendered = translate_expr(term, env)?;
+                    joined.push_str(&promote_if_needed(rendered, arity, max_arity));
+                }
+                return Ok(joined);
+            }
+        }
     }
 
     let mut out = Vec::with_capacity(tokens.len());
@@ -909,10 +1315,24 @@ fn translate_expr(tokens: &[Token]) -> Result<String, String> {
         {
             let (args_raw, next_i) = slice_balanced(tokens, i + 1, "(", ")")?;
             let args = split_top_level(args_raw, ",");
-            let translated_args: Vec<String> = args
+            let arg_arities: Vec<Option<u8>> =
+                args.iter().map(|a| infer_expr_arity(a, env)).collect();
+            let max_arg_arity = arg_arities.iter().copied().flatten().max().unwrap_or(1);
+            let mut translated_args: Vec<String> = args
                 .iter()
-                .map(|a| translate_expr(a))
+                .map(|a| translate_expr(a, env))
                 .collect::<Result<_, _>>()?;
+
+            if matches!(
+                tok.text.as_str(),
+                "max" | "min" | "clamp" | "step" | "smoothstep" | "mod"
+            ) && (2..=4).contains(&max_arg_arity)
+            {
+                for (arg_s, &arity) in translated_args.iter_mut().zip(arg_arities.iter()) {
+                    let prev = std::mem::take(arg_s);
+                    *arg_s = promote_if_needed(prev, arity, max_arg_arity);
+                }
+            }
 
             match tok.text.as_str() {
                 "texture" | "texture2D" if translated_args.len() >= 2 => {
@@ -956,7 +1376,7 @@ fn translate_expr(tokens: &[Token]) -> Result<String, String> {
 
         if tok.kind == TokKind::Punct && tok.text == "(" {
             let (inner, next_i) = slice_balanced(tokens, i, "(", ")")?;
-            out.push(format!("({})", translate_expr(inner)?));
+            out.push(format!("({})", translate_expr(inner, env)?));
             i = next_i;
             continue;
         }

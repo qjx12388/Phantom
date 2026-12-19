@@ -397,6 +397,34 @@ fn shadertoy_glsl_transpiles_and_validates_with_naga() {
     compile_custom_shader_source(cursor_glsl)
         .unwrap_or_else(|e| panic!("Cursor GLSL transpile failed: {e}"));
 
+    // Real-world cursor trail shader with vec2+scalar max(), 1.0 - uv, and function-like #define.
+    let real_cursor_trail = r#"
+        #define HALF(v) ((v) * 0.5)
+        const vec4 TRAIL_COLOR = vec4(0.48, 0.64, 0.97, 0.75);
+        const float DURATION = 0.25;
+        float getSdfRectangle(in vec2 p, in vec2 xy, in vec2 b) {
+            vec2 d = abs(p - xy) - b;
+            return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0);
+        }
+        vec2 normalizeCoord(vec2 value, float isPosition) {
+            return (value * 2.0 - (iResolution.xy * isPosition)) / iResolution.y;
+        }
+        void mainImage(out vec4 fragColor, in vec2 fragCoord) {
+            vec2 uv = fragCoord / iResolution.xy;
+            vec2 inv = 1.0 - uv;
+            vec4 base = texture(iChannel0, uv);
+            float progress = clamp((iTime - iTimeCursorChange) / DURATION, 0.0, 1.0);
+            vec2 vu = normalizeCoord(fragCoord, 1.0);
+            vec2 curPos = normalizeCoord(iCurrentCursor.xy, 1.0);
+            vec2 curSize = normalizeCoord(iCurrentCursor.zw, 0.0);
+            float sdf = getSdfRectangle(vu, curPos + vec2(HALF(curSize.x), -HALF(curSize.y)), HALF(curSize));
+            float glow = (1.0 - smoothstep(0.0, 0.03, sdf)) * (1.0 - progress) * clamp(inv.x + inv.y, 0.0, 1.0);
+            fragColor = mix(base, TRAIL_COLOR, glow * 0.5);
+        }
+    "#;
+    compile_custom_shader_source(real_cursor_trail)
+        .unwrap_or_else(|e| panic!("Real cursor trail GLSL transpile failed: {e}"));
+
     // Native WGSL shader still passes cleanly.
     let passthrough = include_str!("../../../shaders/post_passthrough.wgsl");
     assert!(!is_glsl_shadertoy(passthrough));
@@ -405,6 +433,27 @@ fn shadertoy_glsl_transpiles_and_validates_with_naga() {
     // Broken shaders fail gracefully without panicking.
     assert!(compile_custom_shader_source("void mainImage(out vec4 c, in vec2 p) { @@@ }").is_err());
     assert!(compile_custom_shader_source("fn broken( -> { }").is_err());
+}
+
+#[test]
+fn shadertoy_glsl_swizzle_lhs_assignments_validate() {
+    let swizzle_glsl = r#"
+        void mainImage(out vec4 fragColor, in vec2 fragCoord) {
+            vec2 uv = fragCoord / iResolution.xy;
+            vec4 col = texture(iChannel0, uv);
+            float scan = 0.92 + 0.08 * sin(fragCoord.y * 1.5);
+            col.rgb *= scan;
+            float edge = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
+            if (edge < 0.015) {
+                col.rgb = mix(col.rgb, vec3(0.3, 0.9, 0.8), 0.7);
+            }
+            uv.xy += 0.01;
+            fragColor = col;
+        }
+    "#;
+    let wgsl = compile_custom_shader_source(swizzle_glsl)
+        .unwrap_or_else(|e| panic!("Swizzle GLSL transpile failed: {e}"));
+    assert!(wgsl.contains("let _sw ="));
 }
 
 #[test]
