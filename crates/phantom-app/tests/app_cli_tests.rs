@@ -2,6 +2,7 @@ use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use phantom_app::cli::{CliOutcome, run_cli_args};
+use phantom_app::{format_window_title, select_spawn_command};
 use phantom_app::keybinds::{KeybindMatch, KeybindState, normalize_trigger_token, triggers_equal};
 use phantom_app::util::{
     base64_decode, base64_encode, build_render_style_options, decode_input_entry, detect_link_at,
@@ -471,5 +472,61 @@ fn ghostty_cli_subcommands_and_flags() {
             assert!(stderr.contains("not-a-real-option"));
         }
         other => panic!("unexpected outcome: {other:?}"),
+    }
+}
+
+#[test]
+fn initial_window_spawn_command_precedence() {
+    assert_eq!(
+        select_spawn_command(true, Some("echo hi"), Some("init"), Some("sh"), Some("zsh")),
+        Some("echo hi")
+    );
+    assert_eq!(
+        select_spawn_command(true, None, Some("init"), Some("sh"), Some("zsh")),
+        Some("init")
+    );
+    assert_eq!(
+        select_spawn_command(false, Some("echo hi"), Some("init"), Some("sh"), Some("zsh")),
+        Some("sh")
+    );
+    assert_eq!(
+        select_spawn_command(false, Some("echo hi"), Some("init"), None, Some("zsh")),
+        Some("zsh")
+    );
+}
+
+#[test]
+fn keybind_menu_sync_window_title_and_pty_secure_input() {
+    let mut cfg = Config::default();
+    apply_ghostty_config_str(
+        "keybind = super+d=unbind\nkeybind = super+t=new_split:right\n",
+        &mut cfg,
+    );
+    let mut kb = KeybindState::default();
+    kb.rebuild_from_config(&cfg);
+    assert_eq!(kb.active_super_trigger_for_action("new_tab"), None);
+    assert_eq!(
+        kb.active_super_trigger_for_action("new_split:right").as_deref(),
+        Some("super+t")
+    );
+    assert!(kb.is_trigger_bound("super+d"));
+
+    let mut cleared = Config::default();
+    apply_ghostty_config_str("keybind = clear\n", &mut cleared);
+    kb.rebuild_from_config(&cleared);
+    assert_eq!(kb.active_super_trigger_for_action("new_tab"), None);
+    assert_eq!(kb.active_super_trigger_for_action("new_split:right"), None);
+
+    assert_eq!(format_window_title("Phantom", false), "Phantom");
+    assert_eq!(format_window_title("", false), "Phantom");
+    assert_eq!(format_window_title("~", false), "~");
+    assert_eq!(format_window_title("~", true), "🔔 ~");
+
+    #[cfg(all(unix, not(any(target_os = "ios", target_os = "android"))))]
+    {
+        let (pty, _reader) =
+            phantom_pty::LocalPty::spawn(Some("/bin/sh"), &[], 80, 24, &[], false).unwrap();
+        assert!(!pty.is_password_input_active());
+        let _ = pty.kill();
     }
 }

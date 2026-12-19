@@ -2,13 +2,16 @@ use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{ClassType, DeclaredClass, declare_class, msg_send_id, sel};
 use objc2_app_kit::{
-    NSAlert, NSAlternateKeyMask, NSApplication, NSCommandKeyMask, NSControlKeyMask,
+    NSAlert, NSAlternateKeyMask, NSApplication, NSColor, NSCommandKeyMask, NSControlKeyMask,
     NSControlStateValueOff, NSControlStateValueOn, NSEventModifierFlags, NSMenu, NSMenuItem,
-    NSShiftKeyMask, NSTextField,
+    NSShiftKeyMask, NSTextField, NSTitlebarSeparatorStyle, NSToolbar, NSView,
+    NSWindowToolbarStyle,
 };
 use objc2_foundation::{MainThreadMarker, NSObject, NSObjectProtocol, NSRect, NSString};
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::dispatch_menu_action;
+use crate::keybinds::KeybindState;
 use crate::menu::MenuAction;
 
 #[link(name = "Carbon", kind = "framework")]
@@ -24,6 +27,45 @@ unsafe extern "C" {
 pub fn beep() {
     unsafe {
         NSBeep();
+    }
+}
+
+pub fn set_window_titlebar_bg(
+    window: &winit::window::Window,
+    rgb: phantom_config::themes::RgbColor,
+    alpha: f64,
+) {
+    let Ok(handle) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::AppKit(appkit) = handle.as_raw() else {
+        return;
+    };
+    unsafe {
+        let view_ptr = appkit.ns_view.as_ptr() as *mut NSView;
+        if view_ptr.is_null() {
+            return;
+        }
+        let view = &*view_ptr;
+        if let Some(ns_window) = view.window() {
+            let color = NSColor::colorWithSRGBRed_green_blue_alpha(
+                rgb.r as f64 / 255.0,
+                rgb.g as f64 / 255.0,
+                rgb.b as f64 / 255.0,
+                alpha.clamp(0.0, 1.0),
+            );
+            ns_window.setBackgroundColor(Some(&color));
+            // Attach an empty compact toolbar on macOS so bare transparent titlebars keep native double-click zoom.
+            if ns_window.toolbar().is_none()
+                && let Some(mtm) = MainThreadMarker::new()
+            {
+                let id = NSString::from_str("PhantomTitlebarToolbar");
+                let tb = NSToolbar::initWithIdentifier(mtm.alloc(), &id);
+                ns_window.setToolbar(Some(&tb));
+                ns_window.setToolbarStyle(NSWindowToolbarStyle::UnifiedCompact);
+                ns_window.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::None);
+            }
+        }
     }
 }
 
@@ -62,6 +104,7 @@ impl PhantomMenuTarget {
 
 pub struct MacMenuState {
     _target: Retained<PhantomMenuTarget>,
+    action_items: Vec<(MenuAction, Retained<NSMenuItem>)>,
     secure_input_item: Retained<NSMenuItem>,
     readonly_item: Retained<NSMenuItem>,
     inspector_item: Retained<NSMenuItem>,
@@ -93,6 +136,154 @@ impl MacMenuState {
             self.zoom_split_item.setState(state(zoom_split));
         }
     }
+
+    pub fn sync_key_equivalents(&self, keybinds: &KeybindState, keybinds_cleared: bool) {
+        for (action, item) in &self.action_items {
+            if let Some(ghostty_action) = menu_action_to_ghostty_action(*action) {
+                if let Some(trigger) = keybinds.active_super_trigger_for_action(ghostty_action)
+                    && let Some((key_eq, mods)) = parse_menu_key_equivalent(&trigger)
+                {
+                    let ns_key = NSString::from_str(&key_eq);
+                    unsafe {
+                        item.setKeyEquivalent(&ns_key);
+                    }
+                    item.setKeyEquivalentModifierMask(mods);
+                } else {
+                    let empty = NSString::from_str("");
+                    unsafe {
+                        item.setKeyEquivalent(&empty);
+                    }
+                    item.setKeyEquivalentModifierMask(NSEventModifierFlags::empty());
+                }
+            } else {
+                let default_shortcut = match action {
+                    MenuAction::SessionSwitcher => Some(("k", NSCommandKeyMask | NSShiftKeyMask, "shift+super+k")),
+                    MenuAction::Help => Some(("?", NSCommandKeyMask, "super+?")),
+                    _ => None,
+                };
+                if let Some((key_eq, mods, norm)) = default_shortcut {
+                    if keybinds_cleared || keybinds.is_trigger_bound(norm) {
+                        let empty = NSString::from_str("");
+                        unsafe {
+                            item.setKeyEquivalent(&empty);
+                        }
+                        item.setKeyEquivalentModifierMask(NSEventModifierFlags::empty());
+                    } else {
+                        let ns_key = NSString::from_str(key_eq);
+                        unsafe {
+                            item.setKeyEquivalent(&ns_key);
+                        }
+                        item.setKeyEquivalentModifierMask(mods);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn menu_action_to_ghostty_action(action: MenuAction) -> Option<&'static str> {
+    match action {
+        MenuAction::OpenConfig => Some("open_config:os_open"),
+        MenuAction::ReloadConfig => Some("reload_config"),
+        MenuAction::ToggleSecureInput => Some("toggle_secure_input"),
+        MenuAction::Quit => Some("quit"),
+        MenuAction::NewWindow => Some("new_window"),
+        MenuAction::NewTab => Some("new_tab"),
+        MenuAction::SplitRight => Some("new_split:right"),
+        MenuAction::SplitDown => Some("new_split:down"),
+        MenuAction::SplitLeft => Some("new_split:left"),
+        MenuAction::SplitUp => Some("new_split:up"),
+        MenuAction::Close => Some("close_surface"),
+        MenuAction::CloseTab => Some("close_tab:this"),
+        MenuAction::CloseWindow => Some("close_window"),
+        MenuAction::CloseAllWindows => Some("close_all_windows"),
+        MenuAction::Undo => Some("undo"),
+        MenuAction::Redo => Some("redo"),
+        MenuAction::Copy => Some("copy_to_clipboard:mixed"),
+        MenuAction::Paste => Some("paste_from_clipboard"),
+        MenuAction::PasteSelection => Some("paste_from_selection"),
+        MenuAction::SelectAll => Some("select_all"),
+        MenuAction::Find => Some("start_search"),
+        MenuAction::FindNext => Some("navigate_search:next"),
+        MenuAction::FindPrevious => Some("navigate_search:previous"),
+        MenuAction::HideFindBar => Some("end_search"),
+        MenuAction::UseSelectionForFind => Some("search_selection"),
+        MenuAction::JumpToSelection => Some("scroll_to_selection"),
+        MenuAction::ClearScreen => Some("clear_screen"),
+        MenuAction::CommandPalette => Some("toggle_command_palette"),
+        MenuAction::QuickTerminal => Some("toggle_quick_terminal"),
+        MenuAction::IncreaseFontSize => Some("increase_font_size:1"),
+        MenuAction::DecreaseFontSize => Some("decrease_font_size:1"),
+        MenuAction::ResetFontSize => Some("reset_font_size"),
+        MenuAction::ChangeTerminalTitle => Some("prompt_surface_title"),
+        MenuAction::ChangeTabTitle => Some("prompt_tab_title"),
+        MenuAction::ToggleReadonly => Some("toggle_readonly"),
+        MenuAction::ToggleInspector => Some("inspector:toggle"),
+        MenuAction::ToggleFullScreen => Some("toggle_fullscreen"),
+        MenuAction::ReturnToDefaultSize => Some("reset_window_size"),
+        MenuAction::ToggleFloatOnTop => Some("toggle_window_float_on_top"),
+        MenuAction::ToggleVisibility => Some("toggle_visibility"),
+        MenuAction::PreviousTab => Some("previous_tab"),
+        MenuAction::NextTab => Some("next_tab"),
+        MenuAction::ZoomSplit => Some("toggle_split_zoom"),
+        MenuAction::EqualizeSplits => Some("equalize_splits"),
+        MenuAction::SelectPrevSplit => Some("goto_split:previous"),
+        MenuAction::SelectNextSplit => Some("goto_split:next"),
+        MenuAction::SelectSplitAbove => Some("goto_split:up"),
+        MenuAction::SelectSplitBelow => Some("goto_split:down"),
+        MenuAction::SelectSplitLeft => Some("goto_split:left"),
+        MenuAction::SelectSplitRight => Some("goto_split:right"),
+        MenuAction::ResizeSplitUp => Some("resize_split:up,10"),
+        MenuAction::ResizeSplitDown => Some("resize_split:down,10"),
+        MenuAction::ResizeSplitLeft => Some("resize_split:left,10"),
+        MenuAction::ResizeSplitRight => Some("resize_split:right,10"),
+        MenuAction::About
+        | MenuAction::CheckForUpdates
+        | MenuAction::MakeDefaultTerminal
+        | MenuAction::SessionSwitcher
+        | MenuAction::UseAsDefault
+        | MenuAction::Help => None,
+    }
+}
+
+fn parse_menu_key_equivalent(normalized_trigger: &str) -> Option<(String, NSEventModifierFlags)> {
+    let mut mods = NSEventModifierFlags::empty();
+    let mut rest = normalized_trigger;
+    let key_part = loop {
+        if rest == "+" {
+            break "+";
+        }
+        if let Some(idx) = rest.find('+') {
+            let head = &rest[..idx];
+            if head.is_empty() {
+                break "+";
+            }
+            match head {
+                "super" => mods |= NSCommandKeyMask,
+                "shift" => mods |= NSShiftKeyMask,
+                "alt" => mods |= NSAlternateKeyMask,
+                "ctrl" => mods |= NSControlKeyMask,
+                _ => return None,
+            }
+            rest = &rest[idx + 1..];
+        } else {
+            break rest;
+        }
+    };
+    let key_eq = match key_part {
+        "up" => "\u{F700}".to_owned(),
+        "down" => "\u{F701}".to_owned(),
+        "left" => "\u{F702}".to_owned(),
+        "right" => "\u{F703}".to_owned(),
+        "enter" => "\r".to_owned(),
+        "tab" => "\t".to_owned(),
+        "escape" => "\u{1B}".to_owned(),
+        "backspace" => "\u{7F}".to_owned(),
+        "space" => " ".to_owned(),
+        s if s.chars().count() == 1 => s.to_owned(),
+        _ => return None,
+    };
+    Some((key_eq, mods))
 }
 
 fn new_menu(mtm: MainThreadMarker, title: &str) -> Retained<NSMenu> {
@@ -770,8 +961,24 @@ pub fn install_menu_bar() -> Option<MacMenuState> {
 
     app.setMainMenu(Some(&main_menu));
 
+    let mut action_items = Vec::new();
+    for menu in [&app_menu, &file_menu, &edit_menu, &find_menu, &view_menu, &window_menu, &select_split_menu, &resize_split_menu, &help_menu] {
+        unsafe {
+            let count = menu.numberOfItems();
+            for idx in 0..count {
+                if let Some(item) = menu.itemAtIndex(idx) {
+                    let tag = item.tag();
+                    if let Some(action) = MenuAction::from_tag(tag) {
+                        action_items.push((action, item));
+                    }
+                }
+            }
+        }
+    }
+
     Some(MacMenuState {
         _target: target,
+        action_items,
         secure_input_item,
         readonly_item,
         inspector_item,

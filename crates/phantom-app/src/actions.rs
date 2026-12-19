@@ -345,7 +345,8 @@ pub(crate) fn execute_ghostty_action(
                     p.terminal.title = arg.to_owned();
                 }
                 if ws.window_title_override.is_none() && app.config.window_title.is_none() {
-                    ws.window.set_title(&format!("Phantom — {arg}"));
+                    ws.window
+                        .set_title(&crate::format_window_title(arg, ws.bell_title_marker));
                 }
             }
             app.request_redraw_win(win_id);
@@ -354,7 +355,13 @@ pub(crate) fn execute_ghostty_action(
             if let Some(ws) = app.windows.get_mut(&win_id) {
                 let idx = ws.ui.layout.active_tab;
                 if let Some(tab) = ws.ui.layout.tabs.get_mut(idx) {
-                    tab.title = arg.to_owned();
+                    let tab_id = tab.id;
+                    if arg.is_empty() {
+                        ws.custom_tab_titles.remove(&tab_id);
+                    } else {
+                        tab.title = arg.to_owned();
+                        ws.custom_tab_titles.insert(tab_id);
+                    }
                 }
             }
             app.request_redraw_win(win_id);

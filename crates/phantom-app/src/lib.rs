@@ -6,7 +6,7 @@ mod macos_menu;
 pub mod menu;
 pub mod util;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 use std::io::Read;
 use std::path::PathBuf;
@@ -21,7 +21,7 @@ use actions::{
 };
 use keybinds::{KeybindMatch, KeybindState, format_ghostty_trigger};
 use menu::MenuAction;
-use phantom_config::ghostty::apply_ghostty_cli_args;
+use phantom_config::ghostty::{apply_ghostty_cli_args, apply_ghostty_config_str};
 use phantom_config::themes::{builtin_themes, by_name, resolve_theme};
 use phantom_config::watcher::ConfigWatcher;
 use phantom_config::{Config, CursorShape, SshProfile};
@@ -71,6 +71,7 @@ use winit::window::{CursorIcon, UserAttentionType, Window, WindowId, WindowLevel
 const WINDOW_ICON_RGBA: &[u8] = include_bytes!("../../../assets/icons/window_icon_64.rgba");
 
 const SYNC_OUTPUT_TIMEOUT: Duration = Duration::from_millis(200);
+const RESIZE_SYNC_DEBOUNCE: Duration = Duration::from_millis(80);
 
 static GLOBAL_MOBILE_INSETS: Mutex<(f32, f32, f32, f32)> = Mutex::new((0.0, 0.0, 0.0, 0.0));
 static GLOBAL_PROXY: OnceLock<Mutex<Option<EventLoopProxy<AppEvent>>>> = OnceLock::new();
@@ -105,6 +106,23 @@ pub struct LaunchOptions {
     pub attach_session: Option<u64>,
     pub ssh_profile: Option<String>,
     pub shell_override: Option<String>,
+}
+
+pub fn select_spawn_command<'a>(
+    use_initial_cmd: bool,
+    exec_command: Option<&'a str>,
+    initial_command: Option<&'a str>,
+    shell_override: Option<&'a str>,
+    config_shell: Option<&'a str>,
+) -> Option<&'a str> {
+    if use_initial_cmd {
+        exec_command
+            .or(initial_command)
+            .or(shell_override)
+            .or(config_shell)
+    } else {
+        shell_override.or(config_shell)
+    }
 }
 
 pub fn format_effective_config(
@@ -186,7 +204,10 @@ pub(crate) struct WindowState {
     pub(crate) window_opacity_override: Option<f32>,
     pub(crate) decorations_override: Option<bool>,
     pub(crate) window_title_override: Option<String>,
+    pub(crate) custom_tab_titles: HashSet<phantom_ui::layout::TabId>,
     pub(crate) modifiers: ModifiersState,
+    pub(crate) left_alt_down: bool,
+    pub(crate) right_alt_down: bool,
     pub(crate) mouse_pos: (f32, f32),
     pub(crate) selecting: bool,
     pub(crate) dragging_sash: Option<usize>,
@@ -208,6 +229,7 @@ pub(crate) struct WindowState {
     pub(crate) saved_normal_pos: Option<(i32, i32)>,
     pub(crate) default_window_size: (f64, f64),
     pub(crate) sync_output_deadline: Option<Instant>,
+    pub(crate) pending_resize_sync_at: Option<Instant>,
     pub(crate) pending_close_pane: Option<PaneId>,
     pub(crate) pending_close_tab: bool,
     pub(crate) pending_close_window: bool,
@@ -251,10 +273,11 @@ pub struct PhantomApp {
     proxy: EventLoopProxy<AppEvent>,
     _watcher: Option<ConfigWatcher>,
     start_time: Instant,
-    last_frame_time: Instant,
+    last_anim_tick: Instant,
     next_blink_at: Instant,
     cursor_blink_on: bool,
     secure_input: bool,
+    manual_secure_input: bool,
     #[cfg(target_os = "macos")]
     mac_menu: Option<macos_menu::MacMenuState>,
 }
@@ -392,10 +415,11 @@ impl PhantomApp {
             proxy,
             _watcher: watcher,
             start_time: Instant::now(),
-            last_frame_time: Instant::now(),
+            last_anim_tick: Instant::now(),
             next_blink_at: Instant::now() + Duration::from_millis(530),
             cursor_blink_on: true,
             secure_input: false,
+            manual_secure_input: false,
             #[cfg(target_os = "macos")]
             mac_menu: None,
         };
@@ -457,6 +481,7 @@ impl PhantomApp {
         event_loop: &ActiveEventLoop,
         source_win: Option<WindowId>,
         moved_tab: Option<PendingMovedTab>,
+        is_initial: bool,
     ) -> Option<WindowId> {
         let inherited_cwd = if self.config.window_inherit_working_directory {
             source_win.and_then(|sw| self.active_cwd_in(sw))
@@ -572,7 +597,10 @@ impl PhantomApp {
             window_opacity_override: None,
             decorations_override: None,
             window_title_override: None,
+            custom_tab_titles: HashSet::new(),
             modifiers: ModifiersState::empty(),
+            left_alt_down: false,
+            right_alt_down: false,
             mouse_pos: (0.0, 0.0),
             selecting: false,
             dragging_sash: None,
@@ -594,6 +622,7 @@ impl PhantomApp {
             saved_normal_pos: None,
             default_window_size,
             sync_output_deadline: None,
+            pending_resize_sync_at: None,
             pending_close_pane: None,
             pending_close_tab: false,
             pending_close_window: false,
@@ -609,6 +638,7 @@ impl PhantomApp {
         self.window_order.push(win_id);
         self.active_window = Some(win_id);
 
+        let had_moved_tab = moved_tab.is_some();
         if let Some(moved) = moved_tab {
             let mut moved_ids = Vec::new();
             moved.tab.root.collect_panes(&mut moved_ids);
@@ -618,36 +648,64 @@ impl PhantomApp {
             for pid in moved_ids {
                 self.pane_to_win.insert(pid, win_id);
             }
-        } else {
-            let first_pane = self.windows[&win_id].ui.layout.active_pane();
-            let is_initial = !self.initial_window_created;
-            self.spawn_initial_pane(win_id, first_pane, is_initial, inherited_cwd);
         }
 
         self.apply_config_to_window(win_id);
-        if (self.config.window_width > 0 || self.config.window_height > 0)
-            && let Some(ws) = self.windows.get_mut(&win_id)
+        let mut init_grid: Option<(u16, u16)> = None;
+        if let Some(ws) = self.windows.get_mut(&win_id)
             && let Some(r) = &ws.renderer
         {
             let m = r.atlas.metrics();
             let s = ws.window.scale_factor();
-            let target_w = if self.config.window_width > 0 {
-                (self.config.window_width as f64) * (m.cell_w as f64 / s)
-                    + (self.config.padding_left as f64 + self.config.padding_right as f64)
+            let cell_w_log = (m.cell_w as f64 / s).max(1.0);
+            let cell_h_log = (m.cell_h as f64 / s).max(1.0);
+            let tab_h_log = if self
+                .config
+                .window_show_tab_bar
+                .eq_ignore_ascii_case("always")
+            {
+                32.0
             } else {
-                ws.default_window_size.0
+                0.0
             };
-            let target_h = if self.config.window_height > 0 {
-                (self.config.window_height as f64) * (m.cell_h as f64 / s)
-                    + (self.config.padding_top as f64 + self.config.padding_bottom as f64)
+            let pad_x_log = (self.config.padding_left + self.config.padding_right) as f64;
+            let pad_y_log = (self.config.padding_top + self.config.padding_bottom) as f64;
+            if self.config.window_width > 0 || self.config.window_height > 0 {
+                let target_w = if self.config.window_width > 0 {
+                    (self.config.window_width as f64) * cell_w_log + pad_x_log
+                } else {
+                    ws.default_window_size.0
+                };
+                let target_h = if self.config.window_height > 0 {
+                    (self.config.window_height as f64) * cell_h_log + pad_y_log + tab_h_log
+                } else {
+                    ws.default_window_size.1
+                };
+                ws.default_window_size = (target_w.max(320.0), target_h.max(200.0));
+                let _ = ws.window.request_inner_size(winit::dpi::LogicalSize::new(
+                    ws.default_window_size.0,
+                    ws.default_window_size.1,
+                ));
+                let cols = ((ws.default_window_size.0 - pad_x_log) / cell_w_log)
+                    .floor()
+                    .max(4.0) as u16;
+                let rows = ((ws.default_window_size.1 - pad_y_log - tab_h_log) / cell_h_log)
+                    .floor()
+                    .max(2.0) as u16;
+                init_grid = Some((cols, rows));
             } else {
-                ws.default_window_size.1
-            };
-            ws.default_window_size = (target_w.max(320.0), target_h.max(200.0));
-            let _ = ws.window.request_inner_size(winit::dpi::LogicalSize::new(
-                ws.default_window_size.0,
-                ws.default_window_size.1,
-            ));
+                let cur = ws.window.inner_size().to_logical::<f64>(s);
+                let cols = ((cur.width - pad_x_log) / cell_w_log).floor().max(4.0) as u16;
+                let rows = ((cur.height - pad_y_log - tab_h_log) / cell_h_log)
+                    .floor()
+                    .max(2.0) as u16;
+                init_grid = Some((cols, rows));
+            }
+        }
+
+        if !had_moved_tab {
+            let first_pane = self.windows[&win_id].ui.layout.active_pane();
+            self.spawn_initial_pane(win_id, first_pane, is_initial, inherited_cwd, init_grid);
         }
 
         self.sync_pane_grid_sizes(win_id);
@@ -661,7 +719,7 @@ impl PhantomApp {
         moved_tab: Option<PendingMovedTab>,
         event_loop: &ActiveEventLoop,
     ) {
-        let _ = self.create_window_internal(event_loop, source_win, moved_tab);
+        let _ = self.create_window_internal(event_loop, source_win, moved_tab, false);
     }
 
     pub(crate) fn move_active_tab_to_new_window(
@@ -707,6 +765,7 @@ impl PhantomApp {
         pane_id: PaneId,
         is_first_ever: bool,
         cwd_override: Option<PathBuf>,
+        init_grid: Option<(u16, u16)>,
     ) {
         if is_first_ever
             && let Some(ssh_name) = self.opts.ssh_profile.clone()
@@ -720,7 +779,7 @@ impl PhantomApp {
             self.spawn_ssh_pane(win_id, pane_id, profile);
             return;
         }
-        self.spawn_local_pane(win_id, pane_id, is_first_ever, cwd_override);
+        self.spawn_local_pane(win_id, pane_id, is_first_ever, cwd_override, init_grid);
     }
 
     fn create_terminal_instance(&self, cols: u16, rows: u16) -> Terminal {
@@ -759,9 +818,9 @@ impl PhantomApp {
         pane_id: PaneId,
         use_initial_cmd: bool,
         cwd_override: Option<PathBuf>,
+        init_grid: Option<(u16, u16)>,
     ) {
-        let cols = 100u16;
-        let rows = 30u16;
+        let (cols, rows) = init_grid.unwrap_or((100, 30));
         let (cell_w, cell_h) = self
             .windows
             .get(&win_id)
@@ -780,18 +839,13 @@ impl PhantomApp {
 
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
         let backend = {
-            let cmd_spec = if use_initial_cmd {
-                self.exec_command
-                    .as_deref()
-                    .or(self.config.initial_command.as_deref())
-                    .or(self.opts.shell_override.as_deref())
-                    .or(self.config.shell.as_deref())
-            } else {
-                self.opts
-                    .shell_override
-                    .as_deref()
-                    .or(self.config.shell.as_deref())
-            };
+            let cmd_spec = select_spawn_command(
+                use_initial_cmd,
+                self.exec_command.as_deref(),
+                self.config.initial_command.as_deref(),
+                self.opts.shell_override.as_deref(),
+                self.config.shell.as_deref(),
+            );
             let parts = cmd_spec.map(parse_command_line).unwrap_or_default();
             let exe = parts.first().cloned();
             let args: Vec<String> = parts.into_iter().skip(1).collect();
@@ -1124,6 +1178,7 @@ impl PhantomApp {
         let Some(ws) = self.windows.get_mut(&win_id) else {
             return;
         };
+        ws.pending_resize_sync_at = None;
         let Some(renderer) = &ws.renderer else {
             return;
         };
@@ -1190,6 +1245,27 @@ impl PhantomApp {
         }
     }
 
+    fn compute_pane_grid(&self, win_id: WindowId, pane_id: PaneId) -> Option<(u16, u16)> {
+        let ws = self.windows.get(&win_id)?;
+        let r = ws.renderer.as_ref()?;
+        let (vw, vh) = r.viewport_size();
+        let scale = ws.window.scale_factor() as f32;
+        let metrics = r.atlas.metrics();
+        let dl = ws.ui.build_draw_list_ex(
+            vw as f32,
+            vh as f32,
+            scale,
+            &self.config.theme,
+            self.current_padding(),
+            Some((metrics.cell_w, metrics.cell_h)),
+            self.config.window_padding_balance,
+        );
+        let vp = dl.pane_viewports.iter().find(|v| v.pane_id == pane_id)?;
+        let cols = ((vp.w / metrics.cell_w).floor() as u16).max(4);
+        let rows = ((vp.h / metrics.cell_h).floor() as u16).max(2);
+        Some((cols, rows))
+    }
+
     pub(crate) fn new_tab_in(&mut self, win_id: WindowId) {
         let cwd = if self.config.tab_inherit_working_directory {
             self.active_cwd_in(win_id)
@@ -1204,8 +1280,10 @@ impl PhantomApp {
         } else {
             return;
         }
-        self.spawn_local_pane(win_id, new_id, false, cwd);
+        let init_grid = self.compute_pane_grid(win_id, new_id);
+        self.spawn_local_pane(win_id, new_id, false, cwd, init_grid);
         self.sync_pane_grid_sizes(win_id);
+        self.sync_secure_input();
         self.request_redraw_win(win_id);
     }
 
@@ -1227,8 +1305,10 @@ impl PhantomApp {
         } else {
             return;
         }
-        self.spawn_local_pane(win_id, new_id, false, cwd);
+        let init_grid = self.compute_pane_grid(win_id, new_id);
+        self.spawn_local_pane(win_id, new_id, false, cwd, init_grid);
         self.sync_pane_grid_sizes(win_id);
+        self.sync_secure_input();
         self.request_redraw_win(win_id);
     }
 
@@ -1472,6 +1552,7 @@ impl PhantomApp {
             && let Some(t) = resolve_theme(spec, None, is_dark)
         {
             self.config.theme = t;
+            reapply_explicit_theme_overrides(&mut self.config);
         }
         for ws in self.windows.values_mut() {
             for pane in ws.panes.values_mut() {
@@ -1497,21 +1578,33 @@ impl PhantomApp {
                 .get("theme")
                 .and_then(|v| v.last().cloned())
         });
-        if let Some(spec) = &self.theme_spec
-            && let Some(t) = resolve_theme(spec, None, self.dark_mode)
-        {
-            new_cfg.theme = t;
+        if let Some(spec) = &self.theme_spec {
+            if self.opts.theme_override.is_some() {
+                if let Some(t) = resolve_theme(spec, None, self.dark_mode) {
+                    new_cfg.theme = t;
+                }
+            } else if spec.contains("dark:")
+                && let Some(t) = resolve_theme(spec, None, self.dark_mode)
+            {
+                new_cfg.theme = t;
+                reapply_explicit_theme_overrides(&mut new_cfg);
+            }
         }
         let font_changed = (new_cfg.font_size - self.default_font_size).abs() > f32::EPSILON;
         self.default_font_size = new_cfg.font_size;
         self.mouse_reporting_enabled = new_cfg.mouse_reporting;
         self.config = new_cfg;
         self.keybind_state.rebuild_from_config(&self.config);
+        #[cfg(target_os = "macos")]
+        if let Some(menu) = &self.mac_menu {
+            menu.sync_key_equivalents(&self.keybind_state, self.config.keybinds_cleared);
+        }
         if font_changed {
             for ws in self.windows.values_mut() {
                 ws.window_font_size = self.config.font_size;
             }
         }
+        self.sync_secure_input();
         self.apply_config_to_all_windows();
     }
 
@@ -1589,6 +1682,12 @@ impl PhantomApp {
                 ws.window.set_has_shadow(cfg.macos_window_shadow);
                 ws.window
                     .set_option_as_alt(parse_option_as_alt(&cfg.macos_option_as_alt));
+                if matches!(cfg.macos_titlebar_style.as_str(), "transparent" | "tabs") {
+                    let tb_bg = cfg
+                        .window_titlebar_background
+                        .unwrap_or(cfg.theme.background);
+                    macos_menu::set_window_titlebar_bg(&ws.window, tb_bg, cfg.opacity as f64);
+                }
             }
             if let Some(title) = ws.window_title_override.as_deref().or(cfg.window_title.as_deref())
             {
@@ -1816,8 +1915,10 @@ impl PhantomApp {
                 && ws.window_title_override.is_none()
                 && let Some(active_pane) = ws.panes.get(&ws.ui.layout.active_pane())
             {
-                ws.window
-                    .set_title(&format!("Phantom — {}", active_pane.terminal.title));
+                ws.window.set_title(&format_window_title(
+                    &active_pane.terminal.title,
+                    ws.bell_title_marker,
+                ));
             }
             self.sync_menu_checks(win_id);
             self.request_redraw_win(win_id);
@@ -1879,6 +1980,31 @@ impl PhantomApp {
         self.remote_to_pane.clear();
         self.active_window = None;
         event_loop.exit();
+    }
+
+    pub(crate) fn sync_secure_input(&mut self) {
+        let auto_active = if self.config.macos_auto_secure_input {
+            self.active_window
+                .and_then(|wid| self.windows.get(&wid))
+                .filter(|ws| ws.focused)
+                .and_then(|ws| ws.panes.get(&ws.ui.layout.active_pane()))
+                .is_some_and(|pane| match &pane.backend {
+                    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+                    PaneBackend::Local(pty) => pty.is_password_input_active(),
+                    _ => false,
+                })
+        } else {
+            false
+        };
+        let desired = self.manual_secure_input || auto_active;
+        if self.secure_input != desired {
+            self.secure_input = desired;
+            #[cfg(target_os = "macos")]
+            macos_menu::set_secure_input(desired);
+            if let Some(wid) = self.active_window {
+                self.sync_menu_checks(wid);
+            }
+        }
     }
 
     pub(crate) fn sync_menu_checks(&self, win_id: WindowId) {
@@ -2096,7 +2222,8 @@ impl PhantomApp {
                         pane.terminal.title = prev.clone();
                     }
                     if pane_id == ws.ui.layout.active_pane() && ws.window_title_override.is_none() {
-                        ws.window.set_title(&format!("Phantom — {prev}"));
+                        ws.window
+                            .set_title(&format_window_title(&prev, ws.bell_title_marker));
                     }
                 }
                 UndoEntry::TerminalTitle {
@@ -2214,13 +2341,12 @@ impl PhantomApp {
                 self.execute_palette_action_in(win_id, PaletteAction::ReloadConfig, event_loop);
             }
             MenuAction::ToggleSecureInput => {
-                self.secure_input = !self.secure_input;
-                #[cfg(target_os = "macos")]
-                macos_menu::set_secure_input(self.secure_input);
+                self.manual_secure_input = !self.manual_secure_input;
+                self.sync_secure_input();
                 if self.config.macos_secure_input_indication
                     && let Some(ws) = self.windows.get_mut(&win_id)
                 {
-                    let msg = if self.secure_input {
+                    let msg = if self.manual_secure_input {
                         "Secure keyboard entry enabled"
                     } else {
                         "Secure keyboard entry disabled"
@@ -2354,7 +2480,8 @@ impl PhantomApp {
                             push_undo(ws, UndoEntry::TerminalTitle { pane_id: pid, prev });
                         }
                         if ws.window_title_override.is_none() && self.config.window_title.is_none() {
-                            ws.window.set_title(&format!("Phantom — {next}"));
+                            ws.window
+                                .set_title(&format_window_title(&next, ws.bell_title_marker));
                         }
                     }
                 }
@@ -2372,7 +2499,9 @@ impl PhantomApp {
                         && let Some(tab) = ws.ui.layout.tabs.get_mut(tab_idx)
                     {
                         let prev = tab.title.clone();
+                        let tab_id = tab.id;
                         tab.title = next;
+                        ws.custom_tab_titles.insert(tab_id);
                         push_undo(ws, UndoEntry::TabTitle { tab_idx, prev });
                     }
                 }
@@ -2506,9 +2635,10 @@ impl PhantomApp {
             && let Some(p) = ws.panes.get(&ws.ui.layout.active_pane())
         {
             ws.window
-                .set_title(&format!("Phantom — {}", p.terminal.title));
+                .set_title(&format_window_title(&p.terminal.title, ws.bell_title_marker));
         }
         self.refresh_inspector_lines(win_id);
+        self.sync_secure_input();
         self.sync_menu_checks(win_id);
         self.request_redraw_win(win_id);
     }
@@ -2740,7 +2870,7 @@ impl PhantomApp {
                             let raw = ws.ui.layout.new_tab(&sess.name);
                             Self::remap_pane_in_layout(&mut ws.ui.layout, raw, pid);
                         }
-                        self.spawn_local_pane(win_id, pid, false, None);
+                        self.spawn_local_pane(win_id, pid, false, None, None);
                         self.attach_remote_session(win_id, pid, sess.session_id);
                     }
                     SwitcherTarget::SshHost(prof) => {
@@ -2877,11 +3007,22 @@ impl PhantomApp {
                 }
             }
             sync_active = pane.terminal.modes.sync_output;
+            let pane_title = pane.terminal.title.clone();
+            if !pane_title.is_empty() {
+                for tab in &mut ws.ui.layout.tabs {
+                    if tab.active_pane == pane_id
+                        && !ws.custom_tab_titles.contains(&tab.id)
+                        && tab.title != pane_title
+                    {
+                        tab.title = pane_title.clone();
+                    }
+                }
+            }
             if !custom_title
                 && pane_id == ws.ui.layout.active_pane()
                 && ws.window_title_override.is_none()
             {
-                active_title_update = Some(pane.terminal.title.clone());
+                active_title_update = Some(pane_title);
             }
         }
 
@@ -2972,8 +3113,8 @@ impl PhantomApp {
                 ws.window.set_cursor(icon);
             }
             if let Some(title) = active_title_update {
-                let prefix = if ws.bell_title_marker { "🔔 " } else { "" };
-                ws.window.set_title(&format!("{prefix}Phantom — {title}"));
+                ws.window
+                    .set_title(&format_window_title(&title, ws.bell_title_marker));
             }
             if sync_active {
                 if ws.sync_output_deadline.is_none() {
@@ -3018,6 +3159,9 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
         #[cfg(target_os = "macos")]
         if self.mac_menu.is_none() {
             self.mac_menu = macos_menu::install_menu_bar();
+            if let Some(menu) = &self.mac_menu {
+                menu.sync_key_equivalents(&self.keybind_state, self.config.keybinds_cleared);
+            }
         }
 
         if !self.initial_window_created {
@@ -3027,7 +3171,7 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
                 Some("new_window" | "new_tab" | "toggle_quick_terminal")
             );
             if self.config.initial_window || force_open {
-                let wid = self.create_window_internal(event_loop, None, None);
+                let wid = self.create_window_internal(event_loop, None, None, true);
                 if let (Some(wid), Some(action)) = (wid, self.startup_action.take())
                     && action == "toggle_quick_terminal"
                 {
@@ -3084,6 +3228,7 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
                     }
                 }
                 self.process_terminal_side_effects(win_id, pane_id);
+                self.sync_secure_input();
             }
             AppEvent::PtyExited { pane_id } => {
                 let Some(&win_id) = self.pane_to_win.get(&pane_id) else {
@@ -3234,15 +3379,15 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
                             }
                         }
                     }
+                    if !f {
+                        ws.left_alt_down = false;
+                        ws.right_alt_down = false;
+                    }
                     if !f && ws.quick_terminal && self.config.quick_terminal_autohide {
                         hide_quick = true;
                     }
                 }
-                #[cfg(target_os = "macos")]
-                if self.config.macos_auto_secure_input && self.secure_input != f {
-                    self.secure_input = f;
-                    macos_menu::set_secure_input(f);
-                }
+                self.sync_secure_input();
                 if hide_quick {
                     if let Some(ws) = self.windows.get_mut(&window_id) {
                         ws.quick_terminal = false;
@@ -3263,13 +3408,13 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
             }
             WindowEvent::Occluded(false) => self.request_redraw_win(window_id),
             WindowEvent::Resized(size) => {
-                if let Some(ws) = self.windows.get_mut(&window_id)
-                    && let Some(r) = &mut ws.renderer
-                {
-                    r.resize(size.width, size.height);
+                if let Some(ws) = self.windows.get_mut(&window_id) {
+                    if let Some(r) = &mut ws.renderer {
+                        r.resize(size.width, size.height);
+                    }
+                    ws.pending_resize_sync_at = Some(Instant::now() + RESIZE_SYNC_DEBOUNCE);
+                    ws.window.request_redraw();
                 }
-                self.sync_pane_grid_sizes(window_id);
-                self.request_redraw_win(window_id);
             }
             WindowEvent::ScaleFactorChanged { .. } => {
                 self.apply_font_reconfigure(window_id);
@@ -3278,6 +3423,10 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
             WindowEvent::ModifiersChanged(m) => {
                 if let Some(ws) = self.windows.get_mut(&window_id) {
                     ws.modifiers = m.state();
+                    if !m.state().alt_key() {
+                        ws.left_alt_down = false;
+                        ws.right_alt_down = false;
+                    }
                 }
             }
             WindowEvent::Ime(ime) => self.handle_ime_event(window_id, ime),
@@ -3314,11 +3463,32 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
             return;
         }
 
-        let dt = (now - self.last_frame_time).as_secs_f32();
+        let dt = now
+            .saturating_duration_since(self.last_anim_tick)
+            .as_secs_f32()
+            .min(0.1);
+        self.last_anim_tick = now;
         let mut animating = false;
         let mut earliest_deadline: Option<Instant> = None;
-        for ws in self.windows.values_mut() {
+        let mut due_resize_wins = Vec::new();
+        for (&wid, ws) in &mut self.windows {
+            if let Some(rdl) = ws.pending_resize_sync_at {
+                if now >= rdl {
+                    ws.pending_resize_sync_at = None;
+                    due_resize_wins.push(wid);
+                } else {
+                    earliest_deadline = Some(
+                        earliest_deadline
+                            .map(|d| d.min(rdl))
+                            .unwrap_or(rdl),
+                    );
+                }
+            }
             if ws.ui.step_animations(dt) {
+                ws.window.request_redraw();
+                animating = true;
+            }
+            if ws.shader_enabled && self.config.custom_shader_animation {
                 ws.window.request_redraw();
                 animating = true;
             }
@@ -3335,9 +3505,17 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
                 }
             }
         }
+        for wid in due_resize_wins {
+            self.sync_pane_grid_sizes(wid);
+            self.request_redraw_win(wid);
+        }
         if animating {
-            event_loop.set_control_flow(ControlFlow::Poll);
-            return;
+            let next_tick = now + Duration::from_millis(16);
+            earliest_deadline = Some(
+                earliest_deadline
+                    .map(|d| d.min(next_tick))
+                    .unwrap_or(next_tick),
+            );
         }
 
         let any_focused = self.windows.values().any(|w| w.focused);
@@ -3449,6 +3627,16 @@ impl PhantomApp {
             None => return,
         };
         let mods = self.keybind_state.apply_remaps(raw_mods);
+        if event.logical_key == Key::Named(NamedKey::Alt)
+            && let Some(ws) = self.windows.get_mut(&win_id)
+        {
+            let down = event.state == ElementState::Pressed;
+            match event.location {
+                KeyLocation::Left => ws.left_alt_down = down,
+                KeyLocation::Right => ws.right_alt_down = down,
+                _ => {}
+            }
+        }
 
         if kind == KeyEventKind::Press {
             if self.config.mouse_hide_while_typing
@@ -3545,8 +3733,18 @@ impl PhantomApp {
             return;
         }
 
+        // Prevent unbound Cmd+<key> on macOS from typing literal characters into non-Kitty PTYs.
+        if cfg!(target_os = "macos") && mods.super_key() {
+            let has_kitty = self
+                .active_pane_in(win_id)
+                .is_some_and(|p| !p.terminal.kitty_keyboard_flags().is_empty());
+            if !has_kitty {
+                return;
+            }
+        }
+
         // Determine macOS Option-as-Alt behavior for character input.
-        let opt_as_alt = self.option_as_alt_applies(event.location);
+        let opt_as_alt = self.option_as_alt_applies(win_id);
         let alt_active = mods.alt_key() && opt_as_alt;
 
         if kind != KeyEventKind::Release
@@ -3619,18 +3817,19 @@ impl PhantomApp {
                 text_opt,
             ) {
                 self.write_to_active_pane(win_id, &bytes);
+                self.sync_secure_input();
             }
         }
     }
 
-    fn option_as_alt_applies(&self, location: KeyLocation) -> bool {
+    fn option_as_alt_applies(&self, win_id: WindowId) -> bool {
         if !cfg!(target_os = "macos") {
             return true;
         }
         match self.config.macos_option_as_alt.trim().to_ascii_lowercase().as_str() {
             "true" | "both" => true,
-            "left" => location == KeyLocation::Left,
-            "right" => location == KeyLocation::Right,
+            "left" => self.windows.get(&win_id).is_some_and(|w| w.left_alt_down),
+            "right" => self.windows.get(&win_id).is_some_and(|w| w.right_alt_down),
             _ => false,
         }
     }
@@ -3707,8 +3906,8 @@ impl PhantomApp {
         if let Some(sash_idx) = prev_sash {
             if let Some(ws) = self.windows.get_mut(&win_id) {
                 ws.ui.layout.set_split_ratio_at_sash(sash_idx, mx, my);
+                ws.pending_resize_sync_at = Some(Instant::now() + RESIZE_SYNC_DEBOUNCE);
             }
-            self.sync_pane_grid_sizes(win_id);
             self.request_redraw_win(win_id);
             return;
         }
@@ -3811,12 +4010,17 @@ impl PhantomApp {
         };
 
         if state == ElementState::Released {
+            let mut was_dragging_sash = false;
             let was_selecting = self.windows.get_mut(&win_id).is_some_and(|ws| {
-                ws.dragging_sash = None;
+                was_dragging_sash = ws.dragging_sash.take().is_some();
                 ws.dragging_scrollbar = None;
                 ws.active_mouse_button = None;
                 std::mem::replace(&mut ws.selecting, false)
             });
+            if was_dragging_sash {
+                self.sync_pane_grid_sizes(win_id);
+                self.request_redraw_win(win_id);
+            }
             if let Some((mode, sgr)) = self.should_report_mouse(win_id, mods)
                 && let Some((col, row, _)) = self.hit_test_cell(win_id, mx, my)
                 && let Some(btn) = map_mouse_button(button)
@@ -4427,8 +4631,6 @@ impl PhantomApp {
         let cursor_blink_on = self.cursor_blink_on;
         let time_secs = self.start_time.elapsed().as_secs_f32();
         let now = Instant::now();
-        let dt = (now - self.last_frame_time).as_secs_f32();
-        self.last_frame_time = now;
 
         // Defer rendering while DEC 2026 synchronized output is active (within 200ms timeout).
         if let Some(ws) = self.windows.get(&win_id)
@@ -4449,7 +4651,6 @@ impl PhantomApp {
                 right: insets.3,
             };
         }
-        let _ = ws.ui.step_animations(dt);
         let scrolls: Vec<PaneScrollInfo> = ws
             .panes
             .iter()
@@ -4537,7 +4738,7 @@ impl PhantomApp {
             let box_x = ax.min(((vw as f32) - box_w - 4.0 * scale).max(0.0));
             draw_list.rects.push(UiRectInstance {
                 rect: [box_x, box_y, box_w, box_h],
-                fill_rgba: theme.ui_surface.to_rgba_u32(250),
+                fill_rgba: theme.ui_surface.to_rgba_u32(255),
                 border_rgba: theme.ui_border.to_rgba_u32(255),
                 radius_px: 4.0 * scale,
                 border_width: 1.0,
@@ -4600,6 +4801,42 @@ impl PhantomApp {
         for (id, ps) in pane_list {
             ws.panes.insert(id, ps);
         }
+    }
+}
+
+pub fn format_window_title(title: &str, bell_marker: bool) -> String {
+    let prefix = if bell_marker { "🔔 " } else { "" };
+    let trimmed = title.trim();
+    if trimmed.is_empty() || trimmed == "Phantom" {
+        format!("{prefix}Phantom")
+    } else {
+        format!("{prefix}{trimmed}")
+    }
+}
+
+fn reapply_explicit_theme_overrides(cfg: &mut Config) {
+    let mut snippet = String::new();
+    for key in [
+        "background",
+        "foreground",
+        "cursor-color",
+        "cursor-text",
+        "selection-background",
+        "selection-foreground",
+        "bold-color",
+        "palette",
+    ] {
+        if let Some(vals) = cfg.ghostty_options.get(key) {
+            for val in vals {
+                snippet.push_str(key);
+                snippet.push_str(" = ");
+                snippet.push_str(val);
+                snippet.push('\n');
+            }
+        }
+    }
+    if !snippet.is_empty() {
+        apply_ghostty_config_str(&snippet, cfg);
     }
 }
 

@@ -49,6 +49,37 @@ impl KeybindState {
         self.table_stack.last().map(|(name, _)| name.as_str())
     }
 
+    /// Returns the winning top-level `super+...` trigger bound to `ghostty_action`, if any.
+    pub fn active_super_trigger_for_action(&self, ghostty_action: &str) -> Option<String> {
+        let mut seen = std::collections::HashSet::new();
+        for rule in self.effective_rules.iter().rev() {
+            if rule.key_table.is_some() || rule.sequence.len() > 1 {
+                continue;
+            }
+            let norm = normalize_trigger_token(&rule.trigger);
+            if !seen.insert(norm.clone()) {
+                continue;
+            }
+            if matches!(rule.action.as_str(), "unbind" | "ignore") {
+                continue;
+            }
+            if rule.action == ghostty_action && norm.split('+').any(|p| p == "super") {
+                return Some(norm);
+            }
+        }
+        None
+    }
+
+    /// Returns true if any top-level single-stroke rule explicitly binds or unbinds `trigger`.
+    pub fn is_trigger_bound(&self, trigger: &str) -> bool {
+        let target = normalize_trigger_token(trigger);
+        self.effective_rules.iter().any(|rule| {
+            rule.key_table.is_none()
+                && rule.sequence.len() <= 1
+                && normalize_trigger_token(&rule.trigger) == target
+        })
+    }
+
     pub fn activate_table(&mut self, name: &str, one_shot: bool) {
         let trimmed = name.trim();
         if !trimmed.is_empty() {
