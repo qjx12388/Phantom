@@ -1,15 +1,23 @@
 pub mod anim;
 pub mod layout;
 pub mod mobile_bar;
+pub mod overlay;
 pub mod palette;
 pub mod search_bar;
 pub mod switcher;
 
 use std::collections::HashMap;
+use std::sync::Mutex;
 
 use anim::Spring;
 use layout::{PaneId, PaneViewport, WorkspaceLayout};
 use mobile_bar::MobileBar;
+pub use overlay::{
+    ConfirmDialog, ConfirmDialogAction, ConfirmDialogHit, PaddingResult, PaneScrollInfo,
+    ProgressState, ResizeOverlayMode, ResizeOverlayPosition, ResizeOverlayState, ScrollbarHit,
+    ScrollbarRect, SearchBarHit, TabOverview, compute_balanced_padding, compute_scrollbar_rect,
+};
+use overlay::{CachedConfirmRects, CachedGeometry, CachedRect, CachedSearchRects};
 use palette::CommandPalette;
 use phantom_config::themes::{RgbColor, Theme};
 use phantom_gpu::{UiRectInstance, UiTextRun};
@@ -40,12 +48,32 @@ pub struct UiState {
     pub safe_insets: SafeInsets,
     pub scroll_springs: HashMap<PaneId, Spring>,
     pub status_toast: Option<String>,
+    pub status_toast_remaining_secs: f32,
+    status_toast_timed: bool,
     pub inspector_open: bool,
     pub inspector_lines: Vec<String>,
     pub show_tab_bar: String,
     pub split_divider_color: Option<RgbColor>,
     pub unfocused_split_opacity: f32,
     pub unfocused_split_fill: Option<RgbColor>,
+    pub scrollbar_mode: String,
+    pub pane_scrolls: HashMap<PaneId, PaneScrollInfo>,
+    pub resize_overlay_mode: ResizeOverlayMode,
+    pub resize_overlay_position: ResizeOverlayPosition,
+    pub resize_overlay_duration_secs: f32,
+    pub resize_overlay: Option<ResizeOverlayState>,
+    resize_overlay_seen_first: bool,
+    pub progress_style: bool,
+    pub progress: Option<ProgressState>,
+    pub progress_phase: f32,
+    pub link_previews: bool,
+    pub hovered_url: Option<String>,
+    pub confirm_dialog: Option<ConfirmDialog>,
+    pub tab_overview: TabOverview,
+    pub padding_balance: bool,
+    pub cell_size: Option<(f32, f32)>,
+    pub asymmetric_padding: Option<(f32, f32, f32, f32)>,
+    cached_geometry: Mutex<CachedGeometry>,
 }
 
 impl Default for UiState {
@@ -69,22 +97,148 @@ impl UiState {
             safe_insets: SafeInsets::default(),
             scroll_springs: HashMap::new(),
             status_toast: None,
+            status_toast_remaining_secs: 0.0,
+            status_toast_timed: false,
             inspector_open: false,
             inspector_lines: Vec::new(),
             show_tab_bar: "auto".into(),
             split_divider_color: None,
             unfocused_split_opacity: 0.7,
             unfocused_split_fill: None,
+            scrollbar_mode: "system".into(),
+            pane_scrolls: HashMap::new(),
+            resize_overlay_mode: ResizeOverlayMode::AfterFirst,
+            resize_overlay_position: ResizeOverlayPosition::Center,
+            resize_overlay_duration_secs: 0.75,
+            resize_overlay: None,
+            resize_overlay_seen_first: false,
+            progress_style: true,
+            progress: None,
+            progress_phase: 0.0,
+            link_previews: true,
+            hovered_url: None,
+            confirm_dialog: None,
+            tab_overview: TabOverview::default(),
+            padding_balance: false,
+            cell_size: None,
+            asymmetric_padding: None,
+            cached_geometry: Mutex::new(CachedGeometry::default()),
         }
     }
 
+    pub fn set_scrollbar_mode(&mut self, mode: impl Into<String>) {
+        self.scrollbar_mode = mode.into();
+    }
+
+    pub fn set_pane_scroll(&mut self, info: PaneScrollInfo) {
+        self.pane_scrolls.insert(info.pane_id, info);
+    }
+
+    pub fn set_pane_scrolls(&mut self, infos: impl IntoIterator<Item = PaneScrollInfo>) {
+        self.pane_scrolls.clear();
+        for info in infos {
+            self.pane_scrolls.insert(info.pane_id, info);
+        }
+    }
+
+    pub fn notify_resize(&mut self, cols: u16, rows: u16) {
+        match self.resize_overlay_mode {
+            ResizeOverlayMode::Never => {}
+            ResizeOverlayMode::AfterFirst if !self.resize_overlay_seen_first => {
+                self.resize_overlay_seen_first = true;
+            }
+            ResizeOverlayMode::Always | ResizeOverlayMode::AfterFirst => {
+                self.resize_overlay_seen_first = true;
+                let total = self.resize_overlay_duration_secs.max(0.05);
+                self.resize_overlay = Some(ResizeOverlayState {
+                    cols,
+                    rows,
+                    remaining_secs: total,
+                    total_secs: total,
+                });
+            }
+        }
+    }
+
+    pub fn show_toast(&mut self, message: impl Into<String>, duration_secs: f32) {
+        self.status_toast = Some(message.into());
+        self.status_toast_remaining_secs = duration_secs.max(0.05);
+        self.status_toast_timed = true;
+    }
+
+    pub fn show_confirm_dialog(&mut self, dialog: ConfirmDialog) {
+        self.confirm_dialog = Some(dialog);
+    }
+
+    pub fn confirm_dialog_enter(&mut self) -> Option<(ConfirmDialogHit, ConfirmDialogAction)> {
+        let dialog = self.confirm_dialog.take()?;
+        let hit = if dialog.selected_confirm {
+            ConfirmDialogHit::Confirm
+        } else {
+            ConfirmDialogHit::Cancel
+        };
+        Some((hit, dialog.action))
+    }
+
+    pub fn confirm_dialog_escape(&mut self) -> Option<ConfirmDialogAction> {
+        self.confirm_dialog.take().map(|d| d.action)
+    }
+
+    pub fn toggle_tab_overview(&mut self) {
+        self.tab_overview
+            .toggle(self.layout.active_tab, self.layout.tabs.len());
+    }
+
+    pub fn tab_overview_move(&mut self, delta: isize) {
+        self.tab_overview
+            .move_selection(delta, self.layout.tabs.len());
+    }
+
+    pub fn tab_overview_accept(&mut self) -> Option<usize> {
+        let idx = self.tab_overview.accept(self.layout.tabs.len())?;
+        self.layout.select_tab(idx);
+        Some(idx)
+    }
+
     pub fn step_animations(&mut self, dt_secs: f32) -> bool {
+        let dt = dt_secs.max(0.0);
         let mut active = false;
         for spring in self.scroll_springs.values_mut() {
             if spring.step(dt_secs) {
                 active = true;
             }
         }
+
+        if let Some(ro) = &mut self.resize_overlay {
+            ro.remaining_secs -= dt;
+            if ro.remaining_secs <= 0.0 {
+                self.resize_overlay = None;
+            } else {
+                active = true;
+            }
+        }
+
+        if self.status_toast_timed {
+            if self.status_toast.is_some() {
+                self.status_toast_remaining_secs -= dt;
+                if self.status_toast_remaining_secs <= 0.0 {
+                    self.status_toast = None;
+                    self.status_toast_remaining_secs = 0.0;
+                    self.status_toast_timed = false;
+                } else {
+                    active = true;
+                }
+            } else {
+                self.status_toast_timed = false;
+                self.status_toast_remaining_secs = 0.0;
+            }
+        }
+
+        if self.progress_style && matches!(self.progress, Some(ProgressState::Indeterminate)) {
+            self.progress_phase = (self.progress_phase + dt * 0.9).rem_euclid(1.0);
+            active = true;
+        }
+
         active
     }
 
@@ -93,6 +247,93 @@ impl UiState {
             .get(&pane)
             .map(|s| s.value)
             .unwrap_or(0.0)
+    }
+
+    pub fn hit_test_tab(&self, x: f32, y: f32) -> Option<usize> {
+        let cache = self.cached_geometry.lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .tab_rects
+            .iter()
+            .position(|rect| rect.contains(x, y))
+    }
+
+    pub fn hit_test_sash(&self, x: f32, y: f32) -> Option<usize> {
+        let cache = self.cached_geometry.lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .sash_hit_rects
+            .iter()
+            .position(|rect| rect.contains(x, y))
+    }
+
+    pub fn hit_test_scrollbar(&self, x: f32, y: f32) -> Option<ScrollbarHit> {
+        if self.scrollbar_mode.eq_ignore_ascii_case("never") {
+            return None;
+        }
+        let cache = self.cached_geometry.lock().unwrap_or_else(|e| e.into_inner());
+        cache.scrollbars.iter().find_map(|sb| sb.hit_test(x, y))
+    }
+
+    pub fn hit_test_scrollbar_in(
+        &self,
+        x: f32,
+        y: f32,
+        viewports: &[PaneViewport],
+        scale: f32,
+    ) -> Option<ScrollbarHit> {
+        if self.scrollbar_mode.eq_ignore_ascii_case("never") {
+            return None;
+        }
+        for vp in viewports {
+            if let Some(info) = self.pane_scrolls.get(&vp.pane_id)
+                && let Some(sb) = compute_scrollbar_rect(vp.x, vp.y, vp.w, vp.h, scale, info)
+                && let Some(hit) = sb.hit_test(x, y)
+            {
+                return Some(hit);
+            }
+        }
+        None
+    }
+
+    pub fn hit_test_confirm_dialog(&self, x: f32, y: f32) -> Option<ConfirmDialogHit> {
+        self.confirm_dialog.as_ref()?;
+        let cache = self.cached_geometry.lock().unwrap_or_else(|e| e.into_inner());
+        let rects = cache.confirm_rects?;
+        if rects.confirm_btn.contains(x, y) {
+            Some(ConfirmDialogHit::Confirm)
+        } else if rects.cancel_btn.contains(x, y) {
+            Some(ConfirmDialogHit::Cancel)
+        } else {
+            let _ = rects.card;
+            Some(ConfirmDialogHit::Outside)
+        }
+    }
+
+    pub fn hit_test_search_bar(&self, x: f32, y: f32) -> Option<SearchBarHit> {
+        if !self.search_bar.open {
+            return None;
+        }
+        let cache = self.cached_geometry.lock().unwrap_or_else(|e| e.into_inner());
+        let rects = cache.search_rects?;
+        if rects.regex_btn.contains(x, y) {
+            Some(SearchBarHit::ToggleRegex)
+        } else if rects.case_btn.contains(x, y) {
+            Some(SearchBarHit::ToggleCaseSensitive)
+        } else if rects.bar.contains(x, y) {
+            Some(SearchBarHit::Input)
+        } else {
+            None
+        }
+    }
+
+    pub fn hit_test_tab_overview(&self, x: f32, y: f32) -> Option<usize> {
+        if !self.tab_overview.open {
+            return None;
+        }
+        let cache = self.cached_geometry.lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .tab_overview_rects
+            .iter()
+            .position(|rect| rect.contains(x, y))
     }
 
     pub fn build_draw_list(
@@ -104,8 +345,34 @@ impl UiState {
         padding_x: f32,
         padding_y: f32,
     ) -> UiDrawList {
-        let mut rects = Vec::with_capacity(64);
-        let mut text_runs = Vec::with_capacity(64);
+        let padding = self
+            .asymmetric_padding
+            .unwrap_or((padding_x, padding_x, padding_y, padding_y));
+        self.build_draw_list_ex(
+            viewport_w,
+            viewport_h,
+            scale,
+            theme,
+            padding,
+            self.cell_size,
+            self.padding_balance,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_draw_list_ex(
+        &self,
+        viewport_w: f32,
+        viewport_h: f32,
+        scale: f32,
+        theme: &Theme,
+        padding: (f32, f32, f32, f32),
+        cell_size: Option<(f32, f32)>,
+        padding_balance: bool,
+    ) -> UiDrawList {
+        let mut rects = Vec::with_capacity(96);
+        let mut text_runs = Vec::with_capacity(96);
+        let mut cache = CachedGeometry::default();
 
         let top_inset = self.safe_insets.top;
         let bottom_inset = self.safe_insets.bottom;
@@ -119,12 +386,22 @@ impl UiState {
         };
         let tab_h = if show_tabs { 32.0 * scale } else { 0.0 };
         let mobile_h = self.mobile_bar.height_px(scale);
-        let content_x = left_inset + padding_x * scale;
-        let content_y = top_inset + tab_h + padding_y * scale;
-        let content_w = (viewport_w - left_inset - right_inset - 2.0 * padding_x * scale).max(1.0);
-        let content_h =
-            (viewport_h - top_inset - bottom_inset - tab_h - mobile_h - 2.0 * padding_y * scale)
-                .max(1.0);
+
+        let avail_w = (viewport_w - left_inset - right_inset).max(1.0);
+        let avail_h = (viewport_h - top_inset - bottom_inset - tab_h - mobile_h).max(1.0);
+        let pad = compute_balanced_padding(
+            avail_w,
+            avail_h,
+            scale,
+            padding,
+            cell_size,
+            padding_balance,
+        );
+
+        let content_x = left_inset + pad.left;
+        let content_y = top_inset + tab_h + pad.top;
+        let content_w = (avail_w - pad.left - pad.right).max(1.0);
+        let content_h = (avail_h - pad.top - pad.bottom).max(1.0);
 
         let (pane_viewports, sashes) = self.layout.compute_active_layout(
             content_x,
@@ -139,15 +416,34 @@ impl UiState {
             .split_divider_color
             .unwrap_or(theme.ui_border)
             .to_rgba_u32(255);
+        let grab_pad = (4.0 * scale).max(3.0);
         for sash in sashes {
+            let sw = sash.w.max(1.0);
+            let sh = sash.h.max(1.0);
             rects.push(UiRectInstance {
-                rect: [sash.x, sash.y, sash.w.max(1.0), sash.h.max(1.0)],
+                rect: [sash.x, sash.y, sw, sh],
                 fill_rgba: divider_rgba,
                 border_rgba: 0,
                 radius_px: 0.0,
                 border_width: 0.0,
             });
+            let hit_rect = match sash.axis {
+                layout::SplitAxis::Horizontal => CachedRect {
+                    x: sash.x - grab_pad,
+                    y: sash.y,
+                    w: sw + grab_pad * 2.0,
+                    h: sh,
+                },
+                layout::SplitAxis::Vertical => CachedRect {
+                    x: sash.x,
+                    y: sash.y - grab_pad,
+                    w: sw,
+                    h: sh + grab_pad * 2.0,
+                },
+            };
+            cache.sash_hit_rects.push(hit_rect);
         }
+
         if pane_viewports.len() > 1 {
             let dim_opacity = self.unfocused_split_opacity.clamp(0.15, 1.0);
             let veil_alpha = ((1.0 - dim_opacity) * 255.0).round() as u8;
@@ -174,6 +470,36 @@ impl UiState {
             }
         }
 
+        // Per-pane proportional right-edge scrollbars
+        if !self.scrollbar_mode.eq_ignore_ascii_case("never") {
+            for vp in &pane_viewports {
+                if let Some(info) = self.pane_scrolls.get(&vp.pane_id)
+                    && let Some(sb) =
+                        compute_scrollbar_rect(vp.x, vp.y, vp.w, vp.h, scale, info)
+                {
+                    rects.push(UiRectInstance {
+                        rect: [sb.track_x, sb.track_y, sb.track_w, sb.track_h],
+                        fill_rgba: theme.ui_surface.to_rgba_u32(45),
+                        border_rgba: 0,
+                        radius_px: sb.track_w * 0.5,
+                        border_width: 0.0,
+                    });
+                    rects.push(UiRectInstance {
+                        rect: [sb.track_x, sb.thumb_y, sb.track_w, sb.thumb_h],
+                        fill_rgba: if vp.focused {
+                            theme.foreground.to_rgba_u32(130)
+                        } else {
+                            theme.foreground.to_rgba_u32(80)
+                        },
+                        border_rgba: 0,
+                        radius_px: sb.track_w * 0.5,
+                        border_width: 0.0,
+                    });
+                    cache.scrollbars.push(sb);
+                }
+            }
+        }
+
         // Smooth top tab strip
         if tab_h > 0.0 {
             rects.push(UiRectInstance {
@@ -195,8 +521,9 @@ impl UiState {
                 let active = idx == self.layout.active_tab;
                 let tx = left_inset + 6.0 * scale + (idx as f32) * (tw + 4.0 * scale);
                 let ty = top_inset + 4.0 * scale;
+                let th = tab_h - 8.0 * scale;
                 rects.push(UiRectInstance {
-                    rect: [tx, ty, tw, tab_h - 8.0 * scale],
+                    rect: [tx, ty, tw, th],
                     fill_rgba: if active {
                         theme.background.to_rgba_u32(255)
                     } else {
@@ -209,6 +536,12 @@ impl UiState {
                     },
                     radius_px: 6.0 * scale,
                     border_width: 1.0,
+                });
+                cache.tab_rects.push(CachedRect {
+                    x: tx,
+                    y: ty,
+                    w: tw,
+                    h: th,
                 });
                 text_runs.push(UiTextRun {
                     x: tx + 10.0 * scale,
@@ -224,9 +557,79 @@ impl UiState {
             }
         }
 
-        // Floating Search Bar (top right)
+        // Thin top progress bar (Ghostty progress-style / OSC 9;4)
+        if self.progress_style
+            && let Some(progress) = self.progress
+        {
+            let bar_x = left_inset;
+            let bar_y = top_inset + tab_h;
+            let bar_w = avail_w;
+            let bar_h = (3.0 * scale).max(2.0);
+            rects.push(UiRectInstance {
+                rect: [bar_x, bar_y, bar_w, bar_h],
+                fill_rgba: theme.ui_border.to_rgba_u32(70),
+                border_rgba: 0,
+                radius_px: 0.0,
+                border_width: 0.0,
+            });
+            match progress {
+                ProgressState::Normal(pct) => {
+                    let frac = pct.min(100) as f32 / 100.0;
+                    if frac > 0.0 {
+                        rects.push(UiRectInstance {
+                            rect: [bar_x, bar_y, bar_w * frac, bar_h],
+                            fill_rgba: theme.accent.to_rgba_u32(245),
+                            border_rgba: 0,
+                            radius_px: 0.0,
+                            border_width: 0.0,
+                        });
+                    }
+                }
+                ProgressState::Error(pct) => {
+                    let frac = if pct == 0 {
+                        1.0
+                    } else {
+                        pct.min(100) as f32 / 100.0
+                    };
+                    rects.push(UiRectInstance {
+                        rect: [bar_x, bar_y, bar_w * frac, bar_h],
+                        fill_rgba: RgbColor::new(235, 87, 87).to_rgba_u32(245),
+                        border_rgba: 0,
+                        radius_px: 0.0,
+                        border_width: 0.0,
+                    });
+                }
+                ProgressState::Paused(pct) => {
+                    let frac = pct.min(100) as f32 / 100.0;
+                    if frac > 0.0 {
+                        rects.push(UiRectInstance {
+                            rect: [bar_x, bar_y, bar_w * frac, bar_h],
+                            fill_rgba: RgbColor::new(235, 185, 65).to_rgba_u32(245),
+                            border_rgba: 0,
+                            radius_px: 0.0,
+                            border_width: 0.0,
+                        });
+                    }
+                }
+                ProgressState::Indeterminate => {
+                    let seg_w = (bar_w * 0.28).max(24.0 * scale).min(bar_w);
+                    let travel = (bar_w - seg_w).max(0.0);
+                    let phase = self.progress_phase.clamp(0.0, 1.0);
+                    let t = 0.5 - 0.5 * (phase * std::f32::consts::TAU).cos();
+                    rects.push(UiRectInstance {
+                        rect: [bar_x + travel * t, bar_y, seg_w, bar_h],
+                        fill_rgba: theme.accent.to_rgba_u32(245),
+                        border_rgba: 0,
+                        radius_px: 0.0,
+                        border_width: 0.0,
+                    });
+                }
+            }
+        }
+
+        // Floating Search Bar (top right) with clickable [.*] and [Aa] toggles
         if self.search_bar.open {
-            let bw = (360.0 * scale).min(viewport_w * 0.85);
+            let bw = (380.0 * scale).min(viewport_w * 0.85);
             let bh = 38.0 * scale;
             let bx = viewport_w - right_inset - bw - 14.0 * scale;
             let by = content_y + 8.0 * scale;
@@ -237,6 +640,75 @@ impl UiState {
                 radius_px: 8.0 * scale,
                 border_width: 1.5,
             });
+
+            let regex_btn = CachedRect {
+                x: bx + 8.0 * scale,
+                y: by + 6.0 * scale,
+                w: 34.0 * scale,
+                h: bh - 12.0 * scale,
+            };
+            let case_btn = CachedRect {
+                x: bx + 46.0 * scale,
+                y: by + 6.0 * scale,
+                w: 32.0 * scale,
+                h: bh - 12.0 * scale,
+            };
+            let case_sensitive = !self.search_bar.case_insensitive;
+
+            rects.push(UiRectInstance {
+                rect: [regex_btn.x, regex_btn.y, regex_btn.w, regex_btn.h],
+                fill_rgba: if self.search_bar.use_regex {
+                    theme.accent.to_rgba_u32(215)
+                } else {
+                    theme.background.to_rgba_u32(200)
+                },
+                border_rgba: if self.search_bar.use_regex {
+                    theme.accent.to_rgba_u32(255)
+                } else {
+                    theme.ui_border.to_rgba_u32(170)
+                },
+                radius_px: 4.0 * scale,
+                border_width: 1.0,
+            });
+            text_runs.push(UiTextRun {
+                x: regex_btn.x + 4.0 * scale,
+                y: regex_btn.y + 6.0 * scale,
+                text: "[.*]".into(),
+                px_size: 11.5 * scale,
+                rgba: if self.search_bar.use_regex {
+                    theme.background.to_rgba_u32(255)
+                } else {
+                    theme.foreground.to_rgba_u32(190)
+                },
+            });
+
+            rects.push(UiRectInstance {
+                rect: [case_btn.x, case_btn.y, case_btn.w, case_btn.h],
+                fill_rgba: if case_sensitive {
+                    theme.accent.to_rgba_u32(215)
+                } else {
+                    theme.background.to_rgba_u32(200)
+                },
+                border_rgba: if case_sensitive {
+                    theme.accent.to_rgba_u32(255)
+                } else {
+                    theme.ui_border.to_rgba_u32(170)
+                },
+                radius_px: 4.0 * scale,
+                border_width: 1.0,
+            });
+            text_runs.push(UiTextRun {
+                x: case_btn.x + 4.0 * scale,
+                y: case_btn.y + 6.0 * scale,
+                text: "[Aa]".into(),
+                px_size: 11.5 * scale,
+                rgba: if case_sensitive {
+                    theme.background.to_rgba_u32(255)
+                } else {
+                    theme.foreground.to_rgba_u32(190)
+                },
+            });
+
             let count_txt = if let Some(err) = &self.search_bar.error {
                 format!("err: {err}")
             } else if self.search_bar.matches.is_empty() {
@@ -248,65 +720,118 @@ impl UiState {
                     self.search_bar.matches.len()
                 )
             };
-            let mode_tag = if self.search_bar.use_regex {
-                "[.*]"
-            } else {
-                "[Ab]"
-            };
             text_runs.push(UiTextRun {
-                x: bx + 12.0 * scale,
+                x: bx + 86.0 * scale,
                 y: by + 11.0 * scale,
-                text: format!("{mode_tag} {}   ({count_txt})", self.search_bar.query),
+                text: format!("{}   ({count_txt})", self.search_bar.query),
                 px_size: 13.0 * scale,
                 rgba: theme.foreground.to_rgba_u32(255),
+            });
+
+            cache.search_rects = Some(CachedSearchRects {
+                bar: CachedRect {
+                    x: bx,
+                    y: by,
+                    w: bw,
+                    h: bh,
+                },
+                regex_btn,
+                case_btn,
             });
         }
 
         // Floating Command Palette OR Session/SSH Switcher
         if self.palette.open {
             let pw = (540.0 * scale).min(viewport_w * 0.9);
-            let items = self.palette.filtered();
-            let shown = items.len().min(8);
+            let use_unified =
+                self.palette.show_all_entries || !self.palette.custom_entries.is_empty();
             let row_h = 30.0 * scale;
-            let ph = 52.0 * scale + (shown as f32) * row_h;
             let px = (viewport_w - pw) * 0.5;
             let py = content_y + 28.0 * scale;
-            rects.push(UiRectInstance {
-                rect: [px, py, pw, ph],
-                fill_rgba: theme.ui_surface.to_rgba_u32(248),
-                border_rgba: theme.accent.to_rgba_u32(240),
-                radius_px: 10.0 * scale,
-                border_width: 1.5,
-            });
-            text_runs.push(UiTextRun {
-                x: px + 14.0 * scale,
-                y: py + 12.0 * scale,
-                text: format!("> {}", self.palette.query),
-                px_size: 14.0 * scale,
-                rgba: theme.accent.to_rgba_u32(255),
-            });
-            for (i, (_, entry)) in items.into_iter().take(8).enumerate() {
-                let ry = py + 44.0 * scale + (i as f32) * row_h;
-                if i == self.palette.selected {
-                    rects.push(UiRectInstance {
-                        rect: [px + 8.0 * scale, ry, pw - 16.0 * scale, row_h - 2.0 * scale],
-                        fill_rgba: theme.selection_bg.to_rgba_u32(240),
-                        border_rgba: 0,
-                        radius_px: 6.0 * scale,
-                        border_width: 0.0,
+
+            if use_unified {
+                let items = self.palette.filtered_items();
+                let shown = items.len().min(8);
+                let ph = 52.0 * scale + (shown as f32) * row_h;
+                rects.push(UiRectInstance {
+                    rect: [px, py, pw, ph],
+                    fill_rgba: theme.ui_surface.to_rgba_u32(248),
+                    border_rgba: theme.accent.to_rgba_u32(240),
+                    radius_px: 10.0 * scale,
+                    border_width: 1.5,
+                });
+                text_runs.push(UiTextRun {
+                    x: px + 14.0 * scale,
+                    y: py + 12.0 * scale,
+                    text: format!("> {}", self.palette.query),
+                    px_size: 14.0 * scale,
+                    rgba: theme.accent.to_rgba_u32(255),
+                });
+                for (i, (_, item)) in items.into_iter().take(8).enumerate() {
+                    let ry = py + 44.0 * scale + (i as f32) * row_h;
+                    if i == self.palette.selected {
+                        rects.push(UiRectInstance {
+                            rect: [px + 8.0 * scale, ry, pw - 16.0 * scale, row_h - 2.0 * scale],
+                            fill_rgba: theme.selection_bg.to_rgba_u32(240),
+                            border_rgba: 0,
+                            radius_px: 6.0 * scale,
+                            border_width: 0.0,
+                        });
+                    }
+                    let line = if !item.shortcut.is_empty() {
+                        format!("{}   [{}]", item.label, item.shortcut)
+                    } else {
+                        item.label
+                    };
+                    text_runs.push(UiTextRun {
+                        x: px + 16.0 * scale,
+                        y: ry + 7.0 * scale,
+                        text: line,
+                        px_size: 13.0 * scale,
+                        rgba: theme.foreground.to_rgba_u32(255),
                     });
                 }
-                text_runs.push(UiTextRun {
-                    x: px + 16.0 * scale,
-                    y: ry + 7.0 * scale,
-                    text: if entry.shortcut.is_empty() {
-                        entry.label.to_owned()
-                    } else {
-                        format!("{}   [{}]", entry.label, entry.shortcut)
-                    },
-                    px_size: 13.0 * scale,
-                    rgba: theme.foreground.to_rgba_u32(255),
+            } else {
+                let items = self.palette.filtered();
+                let shown = items.len().min(8);
+                let ph = 52.0 * scale + (shown as f32) * row_h;
+                rects.push(UiRectInstance {
+                    rect: [px, py, pw, ph],
+                    fill_rgba: theme.ui_surface.to_rgba_u32(248),
+                    border_rgba: theme.accent.to_rgba_u32(240),
+                    radius_px: 10.0 * scale,
+                    border_width: 1.5,
                 });
+                text_runs.push(UiTextRun {
+                    x: px + 14.0 * scale,
+                    y: py + 12.0 * scale,
+                    text: format!("> {}", self.palette.query),
+                    px_size: 14.0 * scale,
+                    rgba: theme.accent.to_rgba_u32(255),
+                });
+                for (i, (_, entry)) in items.into_iter().take(8).enumerate() {
+                    let ry = py + 44.0 * scale + (i as f32) * row_h;
+                    if i == self.palette.selected {
+                        rects.push(UiRectInstance {
+                            rect: [px + 8.0 * scale, ry, pw - 16.0 * scale, row_h - 2.0 * scale],
+                            fill_rgba: theme.selection_bg.to_rgba_u32(240),
+                            border_rgba: 0,
+                            radius_px: 6.0 * scale,
+                            border_width: 0.0,
+                        });
+                    }
+                    text_runs.push(UiTextRun {
+                        x: px + 16.0 * scale,
+                        y: ry + 7.0 * scale,
+                        text: if entry.shortcut.is_empty() {
+                            entry.label.to_owned()
+                        } else {
+                            format!("{}   [{}]", entry.label, entry.shortcut)
+                        },
+                        px_size: 13.0 * scale,
+                        rgba: theme.foreground.to_rgba_u32(255),
+                    });
+                }
             }
         } else if self.switcher.open {
             let pw = (540.0 * scale).min(viewport_w * 0.9);
@@ -386,6 +911,71 @@ impl UiState {
             }
         }
 
+        // Link Preview Pill (bottom-left)
+        let mut toast_bottom_offset = 14.0 * scale;
+        if self.link_previews
+            && let Some(url) = self.hovered_url.as_deref()
+            && !url.is_empty()
+        {
+            let max_chars = ((viewport_w * 0.72) / (6.8 * scale.max(0.5)))
+                .floor()
+                .clamp(24.0, 140.0) as usize;
+            let display_url = truncate_chars(url, max_chars);
+            let pill_w = ((display_url.chars().count() as f32 * 6.8 + 22.0) * scale)
+                .min((avail_w - 20.0 * scale).max(60.0));
+            let pill_h = 26.0 * scale;
+            let px = left_inset + 10.0 * scale;
+            let py = (mobile_bar_y - pill_h - 10.0 * scale).max(content_y);
+            rects.push(UiRectInstance {
+                rect: [px, py, pill_w, pill_h],
+                fill_rgba: theme.ui_surface.to_rgba_u32(245),
+                border_rgba: theme.ui_border.to_rgba_u32(220),
+                radius_px: 6.0 * scale,
+                border_width: 1.0,
+            });
+            text_runs.push(UiTextRun {
+                x: px + 10.0 * scale,
+                y: py + 6.5 * scale,
+                text: display_url,
+                px_size: 11.5 * scale,
+                rgba: theme.foreground.to_rgba_u32(245),
+            });
+            toast_bottom_offset = 46.0 * scale;
+        }
+
+        // Status Toast Banner (bottom-center, timed fade when shown via show_toast)
+        if let Some(toast) = self.status_toast.as_deref()
+            && !toast.is_empty()
+        {
+            let alpha_f = if self.status_toast_timed {
+                (self.status_toast_remaining_secs / 0.3).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            if alpha_f > 0.01 {
+                let display_toast = truncate_chars(toast, 96);
+                let tw = ((display_toast.chars().count() as f32 * 7.2 + 28.0) * scale)
+                    .min((avail_w - 24.0 * scale).max(80.0));
+                let th = 30.0 * scale;
+                let tx = left_inset + (avail_w - tw) * 0.5;
+                let ty = (mobile_bar_y - th - toast_bottom_offset).max(content_y + 8.0 * scale);
+                rects.push(UiRectInstance {
+                    rect: [tx, ty, tw, th],
+                    fill_rgba: theme.ui_surface.to_rgba_u32((244.0 * alpha_f).round() as u8),
+                    border_rgba: theme.accent.to_rgba_u32((220.0 * alpha_f).round() as u8),
+                    radius_px: 8.0 * scale,
+                    border_width: 1.25,
+                });
+                text_runs.push(UiTextRun {
+                    x: tx + 14.0 * scale,
+                    y: ty + 8.0 * scale,
+                    text: display_toast,
+                    px_size: 12.0 * scale,
+                    rgba: theme.foreground.to_rgba_u32((255.0 * alpha_f).round() as u8),
+                });
+            }
+        }
+
         // Terminal Inspector HUD (bottom right)
         if self.inspector_open && !self.inspector_lines.is_empty() {
             let max_chars = self
@@ -426,6 +1016,274 @@ impl UiState {
             }
         }
 
+        // Timed Resize Overlay Pill (`cols × rows`)
+        if self.resize_overlay_mode != ResizeOverlayMode::Never
+            && let Some(ro) = self.resize_overlay
+        {
+            let alpha_f = ro.alpha();
+            if alpha_f > 0.01 {
+                let label = format!("{} × {}", ro.cols, ro.rows);
+                let pill_w = ((label.chars().count() as f32 * 9.5 + 32.0) * scale)
+                    .max(110.0 * scale)
+                    .min(content_w);
+                let pill_h = (38.0 * scale).min(content_h);
+                let (rx, ry) = self.resize_overlay_position.place_rect(
+                    content_x,
+                    content_y,
+                    content_w,
+                    content_h,
+                    pill_w,
+                    pill_h,
+                    16.0 * scale,
+                );
+                rects.push(UiRectInstance {
+                    rect: [rx, ry, pill_w, pill_h],
+                    fill_rgba: theme.ui_surface.to_rgba_u32((235.0 * alpha_f).round() as u8),
+                    border_rgba: theme.accent.to_rgba_u32((235.0 * alpha_f).round() as u8),
+                    radius_px: 10.0 * scale,
+                    border_width: 1.5,
+                });
+                text_runs.push(UiTextRun {
+                    x: rx + 18.0 * scale,
+                    y: ry + 11.0 * scale,
+                    text: label,
+                    px_size: 14.0 * scale,
+                    rgba: theme.foreground.to_rgba_u32((255.0 * alpha_f).round() as u8),
+                });
+            }
+        }
+
+        // Tab Overview Grid Overlay
+        if self.tab_overview.open && !self.layout.tabs.is_empty() {
+            rects.push(UiRectInstance {
+                rect: [0.0, 0.0, viewport_w, viewport_h],
+                fill_rgba: RgbColor::new(0, 0, 0).to_rgba_u32(145),
+                border_rgba: 0,
+                radius_px: 0.0,
+                border_width: 0.0,
+            });
+            let count = self.layout.tabs.len();
+            let cols = (count as f32).sqrt().ceil().clamp(1.0, 4.0) as usize;
+            let rows = count.div_ceil(cols);
+            let grid_gap = 14.0 * scale;
+            let outer_pad = 20.0 * scale;
+            let panel_w = (viewport_w * 0.84).min(880.0 * scale).max(220.0 * scale);
+            let panel_h = (viewport_h * 0.78)
+                .min(54.0 * scale + outer_pad + (rows as f32) * (110.0 * scale + grid_gap))
+                .max(160.0 * scale);
+            let panel_x = (viewport_w - panel_w) * 0.5;
+            let panel_y = (viewport_h - panel_h) * 0.5;
+
+            rects.push(UiRectInstance {
+                rect: [panel_x, panel_y, panel_w, panel_h],
+                fill_rgba: theme.ui_surface.to_rgba_u32(248),
+                border_rgba: theme.ui_border.to_rgba_u32(240),
+                radius_px: 12.0 * scale,
+                border_width: 1.5,
+            });
+            text_runs.push(UiTextRun {
+                x: panel_x + outer_pad,
+                y: panel_y + 16.0 * scale,
+                text: format!("Tab Overview ({count})"),
+                px_size: 14.0 * scale,
+                rgba: theme.accent.to_rgba_u32(255),
+            });
+
+            let grid_x = panel_x + outer_pad;
+            let grid_y = panel_y + 46.0 * scale;
+            let grid_w = (panel_w - outer_pad * 2.0).max(1.0);
+            let grid_h = (panel_h - 46.0 * scale - outer_pad).max(1.0);
+            let card_w = ((grid_w - grid_gap * (cols.saturating_sub(1) as f32)) / cols as f32)
+                .max(40.0 * scale);
+            let card_h = ((grid_h - grid_gap * (rows.saturating_sub(1) as f32)) / rows as f32)
+                .max(40.0 * scale);
+
+            for (idx, tab) in self.layout.tabs.iter().enumerate() {
+                let col = idx % cols;
+                let row = idx / cols;
+                let cx = grid_x + (col as f32) * (card_w + grid_gap);
+                let cy = grid_y + (row as f32) * (card_h + grid_gap);
+                let is_selected = idx == self.tab_overview.selected;
+                let is_active = idx == self.layout.active_tab;
+
+                rects.push(UiRectInstance {
+                    rect: [cx, cy, card_w, card_h],
+                    fill_rgba: if is_active {
+                        theme.background.to_rgba_u32(255)
+                    } else {
+                        theme.background.to_rgba_u32(215)
+                    },
+                    border_rgba: if is_selected {
+                        theme.accent.to_rgba_u32(255)
+                    } else if is_active {
+                        theme.accent.to_rgba_u32(150)
+                    } else {
+                        theme.ui_border.to_rgba_u32(180)
+                    },
+                    radius_px: 8.0 * scale,
+                    border_width: if is_selected { 2.0 } else { 1.0 },
+                });
+                cache.tab_overview_rects.push(CachedRect {
+                    x: cx,
+                    y: cy,
+                    w: card_w,
+                    h: card_h,
+                });
+
+                let mut panes = Vec::new();
+                tab.root.collect_panes(&mut panes);
+                let meta = if tab.zoomed_pane.is_some() {
+                    format!(
+                        "{} pane{} · zoomed",
+                        panes.len(),
+                        if panes.len() == 1 { "" } else { "s" }
+                    )
+                } else {
+                    format!(
+                        "{} pane{}",
+                        panes.len(),
+                        if panes.len() == 1 { "" } else { "s" }
+                    )
+                };
+                text_runs.push(UiTextRun {
+                    x: cx + 12.0 * scale,
+                    y: cy + 12.0 * scale,
+                    text: format!("{}: {}", idx + 1, tab.title),
+                    px_size: 13.0 * scale,
+                    rgba: theme.foreground.to_rgba_u32(255),
+                });
+                text_runs.push(UiTextRun {
+                    x: cx + 12.0 * scale,
+                    y: cy + 34.0 * scale,
+                    text: meta,
+                    px_size: 11.5 * scale,
+                    rgba: RgbColor::new(160, 168, 188).to_rgba_u32(235),
+                });
+            }
+        }
+
+        // Confirmation / Paste Protection Modal (topmost)
+        if let Some(dialog) = &self.confirm_dialog {
+            rects.push(UiRectInstance {
+                rect: [0.0, 0.0, viewport_w, viewport_h],
+                fill_rgba: RgbColor::new(0, 0, 0).to_rgba_u32(140),
+                border_rgba: 0,
+                radius_px: 0.0,
+                border_width: 0.0,
+            });
+            let wrapped = wrap_lines(&dialog.message, 52, 5);
+            let cw = (440.0 * scale).min(viewport_w * 0.88).max(220.0 * scale);
+            let ch = 128.0 * scale + (wrapped.len().saturating_sub(1) as f32) * 18.0 * scale;
+            let cx = (viewport_w - cw) * 0.5;
+            let cy = (viewport_h - ch) * 0.5;
+            rects.push(UiRectInstance {
+                rect: [cx, cy, cw, ch],
+                fill_rgba: theme.ui_surface.to_rgba_u32(252),
+                border_rgba: theme.accent.to_rgba_u32(240),
+                radius_px: 12.0 * scale,
+                border_width: 1.5,
+            });
+            text_runs.push(UiTextRun {
+                x: cx + 20.0 * scale,
+                y: cy + 18.0 * scale,
+                text: dialog.title.clone(),
+                px_size: 15.0 * scale,
+                rgba: theme.accent.to_rgba_u32(255),
+            });
+            for (i, line) in wrapped.into_iter().enumerate() {
+                text_runs.push(UiTextRun {
+                    x: cx + 20.0 * scale,
+                    y: cy + 48.0 * scale + (i as f32) * 18.0 * scale,
+                    text: line,
+                    px_size: 12.5 * scale,
+                    rgba: theme.foreground.to_rgba_u32(245),
+                });
+            }
+
+            let btn_w = 104.0 * scale;
+            let btn_h = 32.0 * scale;
+            let btn_y = cy + ch - btn_h - 18.0 * scale;
+            let confirm_btn = CachedRect {
+                x: cx + cw - btn_w - 20.0 * scale,
+                y: btn_y,
+                w: btn_w,
+                h: btn_h,
+            };
+            let cancel_btn = CachedRect {
+                x: confirm_btn.x - btn_w - 12.0 * scale,
+                y: btn_y,
+                w: btn_w,
+                h: btn_h,
+            };
+
+            rects.push(UiRectInstance {
+                rect: [cancel_btn.x, cancel_btn.y, cancel_btn.w, cancel_btn.h],
+                fill_rgba: if !dialog.selected_confirm {
+                    theme.accent.to_rgba_u32(225)
+                } else {
+                    theme.background.to_rgba_u32(235)
+                },
+                border_rgba: if !dialog.selected_confirm {
+                    theme.accent.to_rgba_u32(255)
+                } else {
+                    theme.ui_border.to_rgba_u32(220)
+                },
+                radius_px: 6.0 * scale,
+                border_width: 1.0,
+            });
+            text_runs.push(UiTextRun {
+                x: cancel_btn.x + 18.0 * scale,
+                y: cancel_btn.y + 9.0 * scale,
+                text: dialog.cancel_label.clone(),
+                px_size: 12.5 * scale,
+                rgba: if !dialog.selected_confirm {
+                    theme.background.to_rgba_u32(255)
+                } else {
+                    theme.foreground.to_rgba_u32(245)
+                },
+            });
+
+            rects.push(UiRectInstance {
+                rect: [confirm_btn.x, confirm_btn.y, confirm_btn.w, confirm_btn.h],
+                fill_rgba: if dialog.selected_confirm {
+                    theme.accent.to_rgba_u32(235)
+                } else {
+                    theme.background.to_rgba_u32(235)
+                },
+                border_rgba: if dialog.selected_confirm {
+                    theme.accent.to_rgba_u32(255)
+                } else {
+                    theme.ui_border.to_rgba_u32(220)
+                },
+                radius_px: 6.0 * scale,
+                border_width: 1.0,
+            });
+            text_runs.push(UiTextRun {
+                x: confirm_btn.x + 18.0 * scale,
+                y: confirm_btn.y + 9.0 * scale,
+                text: dialog.confirm_label.clone(),
+                px_size: 12.5 * scale,
+                rgba: if dialog.selected_confirm {
+                    theme.background.to_rgba_u32(255)
+                } else {
+                    theme.foreground.to_rgba_u32(245)
+                },
+            });
+
+            cache.confirm_rects = Some(CachedConfirmRects {
+                card: CachedRect {
+                    x: cx,
+                    y: cy,
+                    w: cw,
+                    h: ch,
+                },
+                confirm_btn,
+                cancel_btn,
+            });
+        }
+
+        *self.cached_geometry.lock().unwrap_or_else(|e| e.into_inner()) = cache;
+
         UiDrawList {
             rects,
             text_runs,
@@ -433,4 +1291,50 @@ impl UiState {
             mobile_bar_y,
         }
     }
+}
+
+fn truncate_chars(input: &str, max_chars: usize) -> String {
+    if input.chars().count() <= max_chars {
+        return input.to_owned();
+    }
+    let take = max_chars.saturating_sub(1);
+    let mut out: String = input.chars().take(take).collect();
+    out.push('…');
+    out
+}
+
+fn wrap_lines(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let word_len = word.chars().count();
+        let cur_len = current.chars().count();
+        if !current.is_empty() && cur_len + 1 + word_len > max_chars {
+            lines.push(std::mem::take(&mut current));
+            if lines.len() >= max_lines {
+                if let Some(last) = lines.last_mut() {
+                    *last = truncate_chars(last, max_chars);
+                }
+                return lines;
+            }
+        }
+        if !current.is_empty() {
+            current.push(' ');
+        }
+        if word_len > max_chars {
+            current.push_str(&truncate_chars(word, max_chars));
+        } else {
+            current.push_str(word);
+        }
+    }
+    if !current.is_empty() && lines.len() < max_lines {
+        lines.push(current);
+    }
+    if lines.is_empty() {
+        lines.push(truncate_chars(text, max_chars));
+    }
+    lines
 }

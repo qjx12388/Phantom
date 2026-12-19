@@ -55,4 +55,12 @@ impl SearchBar {
         self.selected = (self.selected + 1) % self.matches.len();
         self.matches.get(self.selected)
     }
+
+    pub fn toggle_regex(&mut self) {
+        self.use_regex = !self.use_regex;
+    }
+
+    pub fn toggle_case_sensitive(&mut self) {
+        self.case_insensitive = !self.case_insensitive;
+    }
 }
