@@ -235,6 +235,7 @@ fn sgr_cursor_search_bold_bright_and_opacity_cells_parity() {
             selected: true,
         }],
         hovered_hyperlink_id: Some(1),
+        use_clear_bg_override: false,
     };
 
     let mut cells = Vec::new();

@@ -94,6 +94,9 @@ pub struct SearchHighlightRange {
 pub struct PaneRenderExtras {
     pub search_matches: Vec<SearchHighlightRange>,
     pub hovered_hyperlink_id: Option<u16>,
+    /// When true, the render pass clear color already applies this pane's OSC 11 background
+    /// override so default-background cells stay transparent and let `background-image` show.
+    pub use_clear_bg_override: bool,
 }
 
 /// Converts a single sRGB channel (`0..=255`) to linear light (`0.0..=1.0`).

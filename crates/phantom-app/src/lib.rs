@@ -4582,6 +4582,7 @@ impl PhantomApp {
                         Vec::new()
                     },
                     hovered_hyperlink_id: if is_active { hovered_hid } else { None },
+                    use_clear_bg_override: false,
                 });
             }
         }

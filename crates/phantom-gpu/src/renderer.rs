@@ -1309,7 +1309,6 @@ impl Renderer {
 
         let metrics = self.atlas.metrics();
         let vp = [self.config.width as f32, self.config.height as f32];
-        let default_extras = PaneRenderExtras::default();
 
         // Update cursor tracking state for Shadertoy custom shaders from pane 0.
         if let Some(first_pane) = panes.first() {
@@ -1351,16 +1350,20 @@ impl Renderer {
             .first()
             .and_then(|p| p.terminal.effective_bg_override());
 
+        let single_pane = panes.len() == 1;
         for (p_idx, pane) in panes.iter_mut().enumerate() {
             let start = all_cells.len() as u32;
             pane_cursor_overrides.push(pane.terminal.effective_cursor_override());
-            let pane_extra = extras.get(p_idx).unwrap_or(&default_extras);
+            let mut pane_extra = extras.get(p_idx).cloned().unwrap_or_default();
+            if single_pane {
+                pane_extra.use_clear_bg_override = true;
+            }
             build_pane_cells_ex(
                 pane.terminal,
                 theme,
                 self.faint_opacity,
                 &self.style_options,
-                pane_extra,
+                &pane_extra,
                 opacity,
                 &mut self.atlas,
                 &mut all_cells,
@@ -1916,7 +1919,8 @@ pub fn build_pane_cells_ex(
                 theme,
                 &palette_overrides,
             );
-            let mut is_default_bg = style.bg == Color::Default && bg_override.is_none();
+            let mut is_default_bg =
+                style.bg == Color::Default && (extras.use_clear_bg_override || bg_override.is_none());
 
             if style.flags.contains(StyleFlags::INVERSE) {
                 core::mem::swap(&mut fg_rgb, &mut bg_rgb);
