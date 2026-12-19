@@ -826,3 +826,70 @@ fn kitty_keyboard_full_and_kitty_graphics_extended() {
             .is_some_and(|r| String::from_utf8_lossy(&r).contains("ENOSPC"))
     );
 }
+
+#[test]
+fn shrink_fresh_terminal_trims_trailing_blank_rows_without_fake_scrollback() {
+    let mut term = Terminal::new(100, 30);
+    term.feed(b"hello world");
+    term.resize(80, 20);
+    assert_eq!(term.max_scroll_offset(), 0);
+    assert_eq!(term.rows(), 20);
+    assert_eq!(term.cols(), 80);
+
+    // Content below the new height is preserved in scrollback.
+    let mut term2 = Terminal::new(80, 30);
+    for i in 0..25 {
+        term2.feed(format!("line {i}\r\n").as_bytes());
+    }
+    term2.resize(80, 20);
+    assert!(term2.max_scroll_offset() > 0);
+}
+
+#[test]
+fn narrowing_fresh_terminal_does_not_create_fake_scrollback() {
+    let mut term = Terminal::new(100, 30);
+    term.feed(b"prompt$ ");
+    term.resize(49, 30);
+    assert_eq!(term.screen().ring.total_rows(), 30);
+    assert_eq!(term.max_scroll_offset(), 0);
+}
+
+#[test]
+fn resize_reflow_tracks_cursor_on_wrapped_prompt_and_scrollback_pull() {
+    // 1. Full screen with a prompt + right-aligned RPROMPT at the bottom row.
+    // Narrowing wraps the RPROMPT onto extra rows; cursor must stay on the prompt start row
+    // so `\r\x1b[J` clears both the prompt start and its wrapped tail cleanly.
+    let mut term = Terminal::new(40, 6);
+    for i in 0..5 {
+        term.feed(format!("out {i}\r\n").as_bytes());
+    }
+    term.feed(b"~ ");
+    term.feed(b"\x1b[28C07:33:21\x1b[36D");
+    assert_eq!(term.screen().cursor.row, 5);
+    assert_eq!(term.screen().cursor.col, 2);
+
+    term.resize(20, 6);
+    // Prompt line (40 chars) wrapped onto 2 rows at width 20; cursor col 2 is on the first of those 2 rows (row 4).
+    assert_eq!(term.screen().cursor.row, 4);
+    assert_eq!(term.screen().cursor.col, 2);
+    term.feed(b"\r\x1b[J");
+    assert_eq!(
+        term.visible_row(4).unwrap().1.iter().filter(|c| !c.is_empty_space()).count(),
+        0
+    );
+    assert_eq!(
+        term.visible_row(5).unwrap().1.iter().filter(|c| !c.is_empty_space()).count(),
+        0
+    );
+
+    // 2. Growing height pulls scrollback lines into view and moves cursor.row down onto the prompt row.
+    let mut term2 = Terminal::new(40, 5);
+    for i in 0..8 {
+        term2.feed(format!("line {i}\r\n").as_bytes());
+    }
+    term2.feed(b"prompt$ ");
+    assert_eq!(term2.screen().cursor.row, 4);
+    term2.resize(40, 10);
+    assert_eq!(term2.screen().cursor.row, 8);
+    assert_eq!(term2.screen().cursor.col, 8);
+}

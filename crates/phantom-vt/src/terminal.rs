@@ -189,21 +189,32 @@ impl Screen {
             self.cols = new_cols;
             self.rows = new_rows;
             self.ring.reset(new_cols, new_rows);
+            self.cursor.col = self.cursor.col.min(new_cols - 1);
+            self.cursor.row = self.cursor.row.min(new_rows - 1);
         } else {
-            let old_base = self.viewport_base_abs_row();
-            let old_total = self.ring.total_rows();
-            self.ring.resize_reflow(new_cols, new_rows, 0);
+            let old_cursor_abs = self.abs_row(self.cursor.row);
+            let old_cursor_col = self.cursor.col;
+            self.ring.trim_trailing_blank_rows(old_cursor_abs + 1);
+            let (new_cursor_abs, new_cursor_col) = self.ring.resize_reflow_with_cursor(
+                new_cols,
+                new_rows,
+                0,
+                old_cursor_abs,
+                old_cursor_col,
+            );
             self.cols = new_cols;
             self.rows = new_rows;
-            let _ = (old_base, old_total);
+            let new_base = self.viewport_base_abs_row();
+            self.cursor.row = new_cursor_abs
+                .saturating_sub(new_base)
+                .min(new_rows.saturating_sub(1) as usize) as u16;
+            self.cursor.col = new_cursor_col.min(new_cols - 1);
         }
         self.tab_stops = default_tab_stops(new_cols);
         self.scroll_top = 0;
         self.scroll_bottom = new_rows - 1;
         self.scroll_left = 0;
         self.scroll_right = new_cols - 1;
-        self.cursor.col = self.cursor.col.min(new_cols - 1);
-        self.cursor.row = self.cursor.row.min(new_rows - 1);
         self.cursor.pending_wrap = false;
     }
 }

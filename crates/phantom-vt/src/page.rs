@@ -482,23 +482,79 @@ impl PageRing {
         }
     }
 
+    pub fn trim_trailing_blank_rows(&mut self, min_total_rows: usize) {
+        let floor = min_total_rows.max(1);
+        while self.total_rows > floor {
+            let Some(back) = self.hot_pages.back_mut() else {
+                break;
+            };
+            if back.is_empty() {
+                self.hot_pages.pop_back();
+                continue;
+            }
+            let r = back.len() - 1;
+            let meta = back.row_meta(r);
+            let blank = !meta.is_wrapped()
+                && !back.row_cells(r).iter().any(|c| {
+                    !c.is_empty_space() || c.style_id != 0 || c.extra != 0
+                });
+            if !blank {
+                break;
+            }
+            let cols = back.cols as usize;
+            let new_len = back.cells.len().saturating_sub(cols);
+            back.cells.truncate(new_len);
+            back.metas.pop();
+            back.row_count -= 1;
+            self.total_rows -= 1;
+            self.hot_row_count -= 1;
+            if back.is_empty()
+                && let Some(empty) = self.hot_pages.pop_back()
+                && self.free_pages.len() < 8
+            {
+                self.free_pages.push(empty);
+            }
+        }
+    }
+
     /// Rebuilds the ring with a new column count while preserving existing lines with soft-wrap reflow.
     pub fn resize_reflow(&mut self, new_cols: u16, min_visible_rows: u16, default_style: u16) {
+        let _ = self.resize_reflow_with_cursor(new_cols, min_visible_rows, default_style, 0, 0);
+    }
+
+    /// Rebuilds the ring with a new column count while preserving existing lines with soft-wrap reflow
+    /// and returning the updated `(cursor_abs_row, cursor_col)` position.
+    pub fn resize_reflow_with_cursor(
+        &mut self,
+        new_cols: u16,
+        min_visible_rows: u16,
+        default_style: u16,
+        cursor_abs_row: usize,
+        cursor_col: u16,
+    ) -> (usize, u16) {
         let new_cols = new_cols.max(1);
         if new_cols == self.cols {
             while self.total_rows < min_visible_rows as usize {
                 self.push_blank_row(default_style, SemanticZone::None);
             }
-            return;
+            return (
+                cursor_abs_row.min(self.total_rows.saturating_sub(1)),
+                cursor_col.min(new_cols - 1),
+            );
         }
 
-        // Collect logical lines cleanly from cold + hot pages.
-        let mut logical_lines: Vec<(Vec<Cell>, u8)> = Vec::with_capacity(self.total_rows);
+        // Collect logical lines cleanly from cold + hot pages while tracking cursor offset.
+        let mut logical_lines: Vec<(Vec<Cell>, u8, Option<usize>)> =
+            Vec::with_capacity(self.total_rows);
         let mut current_line: Vec<Cell> = Vec::new();
         let mut current_zone: u8 = 0;
+        let mut current_cursor_off: Option<usize> = None;
 
-        self.visit_all_rows(|_abs, meta, cells| {
+        self.visit_all_rows(|abs, meta, cells| {
             let len_hint = (meta.len_hint as usize).min(cells.len());
+            if abs == cursor_abs_row {
+                current_cursor_off = Some(current_line.len() + cursor_col as usize);
+            }
             if current_line.is_empty() {
                 current_zone = meta.semantic_zone;
             }
@@ -513,13 +569,17 @@ impl PageRing {
                 {
                     current_line.pop();
                 }
-                logical_lines.push((core::mem::take(&mut current_line), current_zone));
+                logical_lines.push((
+                    core::mem::take(&mut current_line),
+                    current_zone,
+                    current_cursor_off.take(),
+                ));
                 current_zone = 0;
             }
             true
         });
-        if !current_line.is_empty() {
-            logical_lines.push((current_line, current_zone));
+        if !current_line.is_empty() || current_cursor_off.is_some() {
+            logical_lines.push((current_line, current_zone, current_cursor_off));
         }
 
         // Re-emit wrapped lines at `new_cols`.
@@ -532,7 +592,11 @@ impl PageRing {
         self.cold_row_count = 0;
 
         let cols_usize = new_cols as usize;
-        for (line, zone_u8) in logical_lines {
+        let mut cursor_seen = false;
+        let mut rows_after_cursor = 0usize;
+        let mut new_cursor_col = cursor_col.min(new_cols - 1);
+
+        for (line, zone_u8, cur_off) in logical_lines {
             let zone = match zone_u8 {
                 1 => SemanticZone::Prompt,
                 2 => SemanticZone::Input,
@@ -541,9 +605,24 @@ impl PageRing {
             };
             if line.is_empty() {
                 self.push_blank_row(default_style, zone);
+                if cursor_seen {
+                    rows_after_cursor += 1;
+                } else if let Some(off) = cur_off {
+                    cursor_seen = true;
+                    new_cursor_col = (off as u16).min(new_cols - 1);
+                }
                 continue;
             }
+            let num_chunks = line.len().div_ceil(cols_usize);
+            let target = cur_off.map(|off| {
+                if off / cols_usize >= num_chunks {
+                    (num_chunks - 1, new_cols - 1)
+                } else {
+                    (off / cols_usize, (off % cols_usize) as u16)
+                }
+            });
             let mut pos = 0;
+            let mut chunk_idx = 0usize;
             while pos < line.len() {
                 let abs = self.push_blank_row(default_style, zone);
                 let end = (pos + cols_usize).min(line.len());
@@ -558,13 +637,30 @@ impl PageRing {
                             .any(|c| (c.payload & crate::cell::FLAG_COMPLEX) != 0),
                     );
                 }
+                if cursor_seen {
+                    rows_after_cursor += 1;
+                } else if let Some((t_chunk, t_col)) = target
+                    && t_chunk == chunk_idx
+                {
+                    cursor_seen = true;
+                    new_cursor_col = t_col;
+                }
                 pos = end;
+                chunk_idx += 1;
             }
         }
+
+        let new_cursor_abs = if cursor_seen {
+            self.total_rows.saturating_sub(1 + rows_after_cursor)
+        } else {
+            self.total_rows.saturating_sub(1)
+        };
 
         while self.total_rows < min_visible_rows as usize {
             self.push_blank_row(default_style, SemanticZone::None);
         }
+
+        (new_cursor_abs, new_cursor_col)
     }
 
     pub fn memory_stats(&self) -> PageMemoryStats {
