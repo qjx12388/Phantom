@@ -7,8 +7,10 @@ license.workspace = true
 [dependencies]
 bytemuck.workspace = true
 cosmic-text.workspace = true
+naga = { version = "31", features = ["wgsl-in"] }
 phantom-config.workspace = true
 phantom-vt.workspace = true
+png = "0.18"
 pollster.workspace = true
 swash.workspace = true
 thiserror.workspace = true

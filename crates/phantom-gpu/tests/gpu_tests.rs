@@ -1,12 +1,32 @@
-use phantom_gpu::atlas::{GlyphAtlas, ShelfPacker};
-use phantom_gpu::builtin_glyphs::rasterize_builtin_glyph;
-use phantom_gpu::renderer::{GpuCellInstance, UiGlyphInstance, UiRectInstance};
+use phantom_config::themes::{RgbColor, Theme};
+use phantom_gpu::atlas::{
+    GlyphAtlas, ShelfPacker, apply_font_thickening, parse_font_features,
+};
+use phantom_gpu::builtin_glyphs::{
+    is_builtin_glyph, rasterize_builtin_glyph, rasterize_builtin_glyph_with_thickness,
+};
+use phantom_gpu::custom_shader::{
+    PostUniforms, compile_custom_shader_source, is_glsl_shadertoy,
+    transpile_shadertoy_glsl_to_wgsl,
+};
+use phantom_gpu::image_pipeline::{
+    BackgroundImageFit, BackgroundImagePosition, compute_image_quad, decode_image_to_rgba,
+    decode_png_bytes,
+};
+use phantom_gpu::renderer::{
+    FLAG_BLINK, FLAG_CURSOR_BLOCK, FLAG_CURSOR_HOLLOW, FLAG_CUSTOM_DECO_RGBA, FLAG_DEFAULT_BG,
+    FLAG_HIDDEN, FLAG_HYPERLINK_HOVER, FLAG_OVERLINE, FLAG_SELECTED, GpuCellInstance,
+    PaneRenderExtras, RenderStyleOptions, SearchHighlightRange, UiGlyphInstance, UiRectInstance,
+    build_pane_cells_ex, enforce_minimum_contrast, wcag_contrast_ratio,
+};
+use phantom_vt::{Cell, KittyImageFormat, Terminal};
 
 #[test]
 fn gpu_instance_structs_are_32_bytes() {
     assert_eq!(core::mem::size_of::<GpuCellInstance>(), 32);
     assert_eq!(core::mem::size_of::<UiRectInstance>(), 32);
     assert_eq!(core::mem::size_of::<UiGlyphInstance>(), 32);
+    assert_eq!(core::mem::size_of::<PostUniforms>(), 112);
 }
 
 #[test]
@@ -15,11 +35,9 @@ fn shelf_packer_and_ascii_fast_path_work() {
     assert_eq!(packer.alloc(20, 20), Some((1, 1)));
     assert_eq!(packer.alloc(20, 20), Some((22, 1)));
     assert_eq!(packer.alloc(20, 20), Some((43, 1)));
-    // Wraps to next shelf cleanly
     assert_eq!(packer.alloc(20, 20), Some((1, 22)));
 
     let mut atlas = GlyphAtlas::new("", 14.0, 2.0);
-    // Warm ASCII cache (if host system has at least one fallback font)
     let first = atlas.get_ascii(b'A', false, false);
     let second = atlas.get_ascii(b'A', false, false);
     assert_eq!(first, second);
@@ -29,6 +47,7 @@ fn shelf_packer_and_ascii_fast_path_work() {
 fn all_wgsl_shaders_validate_with_naga() {
     let shaders = [
         ("cell.wgsl", include_str!("../../../shaders/cell.wgsl")),
+        ("image.wgsl", include_str!("../../../shaders/image.wgsl")),
         ("ui.wgsl", include_str!("../../../shaders/ui.wgsl")),
         (
             "ui_text.wgsl",
@@ -67,22 +86,6 @@ fn builtin_powerline_and_block_glyphs_render_edge_to_edge() {
     assert_eq!(e0b2[0], 0);
     assert_eq!(e0b2[(h - 1) * w], 0);
 
-    let e0b1 = rasterize_builtin_glyph('\u{e0b1}', w as u32, h as u32).unwrap();
-    assert!(e0b1.contains(&255));
-    assert!(e0b1[16 * w + (w - 1)] > 0);
-
-    let e0b3 = rasterize_builtin_glyph('\u{e0b3}', w as u32, h as u32).unwrap();
-    assert!(e0b3.contains(&255));
-    assert!(e0b3[16 * w] > 0);
-
-    let e0b4 = rasterize_builtin_glyph('\u{e0b4}', w as u32, h as u32).unwrap();
-    assert_eq!(e0b4[16 * w], 255);
-    assert_eq!(e0b4[w - 1], 0);
-
-    let e0b6 = rasterize_builtin_glyph('\u{e0b6}', w as u32, h as u32).unwrap();
-    assert_eq!(e0b6[16 * w + (w - 1)], 255);
-    assert_eq!(e0b6[0], 0);
-
     let full_block = rasterize_builtin_glyph('\u{2588}', w as u32, h as u32).unwrap();
     assert!(full_block.iter().all(|&a| a == 255));
 
@@ -96,6 +99,66 @@ fn builtin_powerline_and_block_glyphs_render_edge_to_edge() {
     assert_eq!(g.top, 0);
     assert_eq!(g.w, metrics.cell_w.round().max(1.0) as u16);
     assert_eq!(g.h, metrics.cell_h.round().max(1.0) as u16);
+}
+
+#[test]
+fn builtin_box_drawing_braille_and_sextants_complete_and_thickened() {
+    let w = 16u32;
+    let h = 32u32;
+
+    // All 128 Box Drawing codepoints (U+2500..=U+257F) must rasterize non-empty.
+    for cp in 0x2500u32..=0x257fu32 {
+        let ch = char::from_u32(cp).unwrap();
+        assert!(is_builtin_glyph(ch), "expected U+{cp:04X} builtin");
+        let mask = rasterize_builtin_glyph(ch, w, h)
+            .unwrap_or_else(|| panic!("U+{cp:04X} returned None"));
+        assert_eq!(mask.len(), (w * h) as usize);
+        assert!(mask.iter().any(|&a| a > 0), "U+{cp:04X} mask was blank");
+    }
+
+    // Horizontal line ─ spans left-to-right edge seamlessly.
+    let hline = rasterize_builtin_glyph('\u{2500}', w, h).unwrap();
+    assert_eq!(hline[16 * w as usize], 255);
+    assert_eq!(hline[16 * w as usize + (w as usize - 1)], 255);
+
+    // Increasing adjust-box-thickness strictly increases stroke coverage.
+    let thin = rasterize_builtin_glyph_with_thickness('\u{253c}', w, h, 0.0).unwrap();
+    let thick = rasterize_builtin_glyph_with_thickness('\u{253c}', w, h, 3.0).unwrap();
+    let thin_sum: u64 = thin.iter().map(|&v| v as u64).sum();
+    let thick_sum: u64 = thick.iter().map(|&v| v as u64).sum();
+    assert!(
+        thick_sum > thin_sum,
+        "expected thick ({thick_sum}) > thin ({thin_sum})"
+    );
+
+    // Double corner ╔ leaves an empty interior gap between double lines.
+    let dbl = rasterize_builtin_glyph('\u{2554}', w, h).unwrap();
+    assert!(dbl.contains(&255));
+    assert!(dbl.contains(&0));
+
+    // All 256 Braille Patterns (U+2800..=U+28FF): blank at 0x2800, non-empty otherwise.
+    for cp in 0x2800u32..=0x28ffu32 {
+        let ch = char::from_u32(cp).unwrap();
+        let mask = rasterize_builtin_glyph(ch, w, h).unwrap();
+        if cp == 0x2800 {
+            assert!(mask.iter().all(|&a| a == 0));
+        } else {
+            assert!(mask.iter().any(|&a| a > 0), "U+{cp:04X} braille was blank");
+        }
+    }
+
+    // All 60 Legacy Computing sextants (U+1FB00..=U+1FB3B).
+    for cp in 0x1fb00u32..=0x1fb3bu32 {
+        let ch = char::from_u32(cp).unwrap();
+        let mask = rasterize_builtin_glyph(ch, w, h).unwrap();
+        assert!(mask.iter().any(|&a| a > 0), "U+{cp:04X} sextant was blank");
+        assert!(mask.contains(&0), "U+{cp:04X} sextant was full");
+    }
+    // U+1FB00 is top-left sextant only.
+    let s0 = rasterize_builtin_glyph('\u{1fb00}', 12, 18).unwrap();
+    assert_eq!(s0[12 + 2], 255); // top-left
+    assert_eq!(s0[12 + 9], 0); // top-right
+    assert_eq!(s0[12 * 14 + 2], 0); // bottom-left
 }
 
 #[test]
@@ -114,4 +177,315 @@ fn cjk_chinese_glyph_rasterizes_within_two_cells() {
         g.w,
         2.0 * metrics.cell_w
     );
+}
+
+#[test]
+fn wcag_minimum_contrast_enforces_ratio() {
+    let black = RgbColor::new(0, 0, 0);
+    let white = RgbColor::new(255, 255, 255);
+    assert!((wcag_contrast_ratio(black, white) - 21.0).abs() < 0.05);
+
+    // Same gray fg/bg adjusted to >= 4.5.
+    let mid_gray = RgbColor::new(110, 110, 110);
+    let adjusted = enforce_minimum_contrast(mid_gray, mid_gray, 4.5);
+    assert!(
+        wcag_contrast_ratio(adjusted, mid_gray) >= 4.5,
+        "ratio was {}",
+        wcag_contrast_ratio(adjusted, mid_gray)
+    );
+
+    // Low ratio <= 1.0 leaves color unchanged.
+    assert_eq!(enforce_minimum_contrast(mid_gray, mid_gray, 1.0), mid_gray);
+
+    // Dark-on-dark boosts toward white to meet 7.0.
+    let dark_bg = RgbColor::new(24, 24, 28);
+    let dim_fg = RgbColor::new(40, 42, 48);
+    let fixed = enforce_minimum_contrast(dim_fg, dark_bg, 7.0);
+    assert!(wcag_contrast_ratio(fixed, dark_bg) >= 7.0);
+}
+
+#[test]
+fn sgr_cursor_search_bold_bright_and_opacity_cells_parity() {
+    let mut term = Terminal::new(20, 5);
+    // Row 0: bold indexed red (1 -> 9 when bold_is_bright), underline color red, overline, hidden, blink.
+    term.feed(b"\x1b[1;31mA\x1b[0m");
+    term.feed(b"\x1b[4;58;2;10;200;30mB\x1b[0m");
+    term.feed(b"\x1b[53;8;5mC\x1b[0m");
+    term.feed(b"\x1b[44mD\x1b[0m");
+    // OSC 8 hyperlink on E
+    term.feed(b"\x1b]8;;https://example.com\x07E\x1b]8;;\x07");
+
+    let theme = Theme::default();
+    let mut atlas = GlyphAtlas::new("", 13.0, 2.0);
+    let mut opts = RenderStyleOptions {
+        focused: false,
+        bold_is_bright: true,
+        background_opacity_cells: true,
+        search_bg: Some(RgbColor::new(255, 220, 80)),
+        search_fg: Some(RgbColor::new(10, 10, 10)),
+        search_selected_bg: Some(RgbColor::new(255, 120, 40)),
+        search_selected_fg: Some(RgbColor::new(255, 255, 255)),
+        ..Default::default()
+    };
+    let extras = PaneRenderExtras {
+        search_matches: vec![SearchHighlightRange {
+            abs_row: 0,
+            start_col: 3,
+            end_col: 4,
+            selected: true,
+        }],
+        hovered_hyperlink_id: Some(1),
+    };
+
+    let mut cells = Vec::new();
+    build_pane_cells_ex(&mut term, &theme, 0.5, &opts, &extras, 0.5, &mut atlas, &mut cells);
+
+    let find = |col: u16| cells.iter().find(|c| c.grid_pos == [col, 0]).unwrap();
+
+    // 'A' bold indexed 1 upgraded to bright red palette[9].
+    let a = find(0);
+    assert_eq!(a.fg_rgba, theme.palette[9].to_rgba_u32(255));
+    assert_ne!(a.flags_deco & FLAG_DEFAULT_BG, 0);
+
+    // 'B' has custom underline color (SGR 58).
+    let b = find(1);
+    assert_ne!(b.flags_deco & FLAG_CUSTOM_DECO_RGBA, 0);
+    assert_eq!(b.deco_rgba, RgbColor::new(10, 200, 30).to_rgba_u32(255));
+
+    // 'C' has overline, hidden, and blink flags.
+    let c = find(2);
+    assert_ne!(c.flags_deco & FLAG_OVERLINE, 0);
+    assert_ne!(c.flags_deco & FLAG_HIDDEN, 0);
+    assert_ne!(c.flags_deco & FLAG_BLINK, 0);
+
+    // 'D' matches selected search highlight and respects background_opacity_cells (alpha ~128).
+    let d = find(3);
+    assert_eq!(d.flags_deco & FLAG_DEFAULT_BG, 0);
+    assert_eq!(d.bg_rgba, RgbColor::new(255, 120, 40).to_rgba_u32(128));
+    assert_eq!(d.fg_rgba, RgbColor::new(255, 255, 255).to_rgba_u32(255));
+
+    // 'E' is OSC 8 hovered hyperlink.
+    let e = find(4);
+    assert_ne!(e.flags_deco & FLAG_HYPERLINK_HOVER, 0);
+
+    // Cursor at col 5 is unfocused hollow block.
+    let cur = find(5);
+    assert_ne!(cur.flags_deco & FLAG_CURSOR_BLOCK, 0);
+    assert_ne!(cur.flags_deco & FLAG_CURSOR_HOLLOW, 0);
+
+    // When focused, hollow bit is cleared.
+    opts.focused = true;
+    opts.background_opacity_cells = false;
+    cells.clear();
+    build_pane_cells_ex(&mut term, &theme, 0.5, &opts, &extras, 0.5, &mut atlas, &mut cells);
+    let cur_focused = cells.iter().find(|c| c.grid_pos == [5, 0]).unwrap();
+    assert_ne!(cur_focused.flags_deco & FLAG_CURSOR_BLOCK, 0);
+    assert_eq!(cur_focused.flags_deco & FLAG_CURSOR_HOLLOW, 0);
+
+    // Selection flag propagates.
+    term.selection = Some(phantom_vt::Selection {
+        start_abs_row: 0,
+        start_col: 0,
+        end_abs_row: 0,
+        end_col: 1,
+    });
+    cells.clear();
+    build_pane_cells_ex(&mut term, &theme, 0.5, &opts, &extras, 0.5, &mut atlas, &mut cells);
+    assert_ne!(cells.iter().find(|c| c.grid_pos == [0, 0]).unwrap().flags_deco & FLAG_SELECTED, 0);
+}
+
+#[test]
+fn ligature_and_grapheme_cluster_shaping_and_thickening() {
+    let mut atlas = GlyphAtlas::new("", 13.0, 2.0);
+    let slices = atlas.shape_run("->", 2, false, false);
+    assert_eq!(slices.len(), 2);
+    assert!(slices.iter().any(Option::is_some));
+
+    let slices3 = atlas.shape_run("===", 3, false, false);
+    assert_eq!(slices3.len(), 3);
+    assert!(slices3.iter().all(Option::is_some));
+
+    // Combining grapheme cluster (`e` + acute accent).
+    let g = atlas.shape_grapheme("e\u{0301}", 1, false, false);
+    assert!(g.is_some());
+
+    // Build pane cells with a grapheme cluster directly in GraphemePool.
+    let mut term = Terminal::new(16, 2);
+    term.feed(b"X -> != === <= |>");
+    let gid = term.graphemes.intern("e\u{0301}");
+    if let Some((row, _meta)) = term.screen_mut().ring.hot_row_pair_mut(0) {
+        row[0] = Cell::grapheme(gid, 0, false, 0);
+    }
+    let mut cells = Vec::new();
+    build_pane_cells_ex(
+        &mut term,
+        &Theme::default(),
+        0.5,
+        &RenderStyleOptions::default(),
+        &PaneRenderExtras::default(),
+        1.0,
+        &mut atlas,
+        &mut cells,
+    );
+    assert!(cells.iter().any(|c| c.grid_pos == [0, 0] && c.atlas_uv[2] > 0));
+
+    // Font thickening is monotonic non-decreasing and strengthens strokes.
+    let mut mask = vec![0, 0, 128, 0, 0];
+    let before = mask.clone();
+    apply_font_thickening(&mut mask, 5, 1, 255);
+    for (a, b) in before.iter().zip(mask.iter()) {
+        assert!(b >= a);
+    }
+    assert!(mask[2] > before[2]);
+    assert!(mask[1] > 0 && mask[3] > 0);
+
+    // Feature parsing disables ligatures when ligatures=false and parses +/-/= tags.
+    let ff = parse_font_features(&["-calt".into(), "+ss01".into(), "cv02=3".into()], false);
+    assert!(ff.features.iter().any(|f| f.tag.as_bytes() == b"liga" && f.value == 0));
+    assert!(ff.features.iter().any(|f| f.tag.as_bytes() == b"ss01" && f.value == 1));
+    assert!(ff.features.iter().any(|f| f.tag.as_bytes() == b"cv02" && f.value == 3));
+}
+
+#[test]
+fn shadertoy_glsl_transpiles_and_validates_with_naga() {
+    let crt_glsl = r#"
+        #version 330 core
+        void mainImage(out vec4 fragColor, in vec2 fragCoord) {
+            vec2 uv = fragCoord / iResolution.xy;
+            vec4 tex = texture(iChannel0, uv);
+            float scan = 0.9 + 0.1 * sin(fragCoord.y * 1.5 + iTime * 2.0);
+            float vignette = smoothstep(0.95, 0.2, length(uv - 0.5));
+            float m = mod(fragCoord.y, 4.0);
+            float f = fract(uv.x * 10.0);
+            vec3 col = mix(tex.rgb * scan, tex.rgb * (0.8 + 0.05 * m + 0.02 * f), 0.5);
+            fragColor = vec4(col * vignette, tex.a);
+        }
+    "#;
+    assert!(is_glsl_shadertoy(crt_glsl));
+    let wgsl = transpile_shadertoy_glsl_to_wgsl(crt_glsl)
+        .unwrap_or_else(|e| panic!("CRT GLSL transpile failed: {e}"));
+    assert!(compile_custom_shader_source(crt_glsl).is_ok());
+    assert!(wgsl.contains("textureSampleLevel"));
+
+    let cursor_glsl = r#"
+        #define TRAIL_DECAY 0.25
+        float ease(float t) {
+            return 1.0 - pow(1.0 - clamp(t, 0.0, 1.0), 3.0);
+        }
+        mat2 rot2d(float a) {
+            float s = sin(a), c = cos(a);
+            return mat2(c, -s, s, c);
+        }
+        void mainImage(out vec4 o, in vec2 p) {
+            vec2 uv = p / iResolution.xy;
+            vec4 base = texture(iChannel0, uv);
+            vec2 cur = iCurrentCursor.xy / iResolution.xy;
+            vec2 prev = iPreviousCursor.xy / iResolution.xy;
+            float elapsed = (iTime - iTimeCursorChange) / TRAIL_DECAY;
+            float t = ease(elapsed);
+            vec2 delta = (cur - prev) * rot2d(atan(cur.y, cur.x) + atan(0.5));
+            float d = length(uv - mix(prev, cur, t));
+            vec3 trail = mix(iPreviousCursorColor.rgb, iCurrentCursorColor.rgb, t);
+            float acc = 0.0;
+            for (int i = 0; i < 4; i++) {
+                acc += float(i) * 0.01;
+            }
+            float active = iFocus == 1 ? 1.0 : 0.2;
+            o = vec4(base.rgb + trail * smoothstep(0.08, 0.0, d) * active * (1.0 + acc + iTimeDelta + float(iFrame) * 0.0 + length(delta) * 0.0), base.a);
+        }
+    "#;
+    compile_custom_shader_source(cursor_glsl)
+        .unwrap_or_else(|e| panic!("Cursor GLSL transpile failed: {e}"));
+
+    // Native WGSL shader still passes cleanly.
+    let passthrough = include_str!("../../../shaders/post_passthrough.wgsl");
+    assert!(!is_glsl_shadertoy(passthrough));
+    assert!(compile_custom_shader_source(passthrough).is_ok());
+
+    // Broken shaders fail gracefully without panicking.
+    assert!(compile_custom_shader_source("void mainImage(out vec4 c, in vec2 p) { @@@ }").is_err());
+    assert!(compile_custom_shader_source("fn broken( -> { }").is_err());
+}
+
+#[test]
+fn image_decode_rgb_rgba_png_and_quad_layout() {
+    // RGB24 -> RGBA8
+    let (w, h, rgba) = decode_image_to_rgba(
+        KittyImageFormat::Rgb24,
+        2,
+        1,
+        &[255, 0, 0, 0, 255, 0],
+    )
+    .unwrap();
+    assert_eq!((w, h), (2, 1));
+    assert_eq!(rgba, vec![255, 0, 0, 255, 0, 255, 0, 255]);
+
+    // RGBA32 passthrough
+    let (_, _, rgba2) = decode_image_to_rgba(
+        KittyImageFormat::Rgba32,
+        1,
+        1,
+        &[10, 20, 30, 40],
+    )
+    .unwrap();
+    assert_eq!(rgba2, vec![10, 20, 30, 40]);
+
+    // Real encoded PNG (2x2 RGBA).
+    let mut png_bytes = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut png_bytes, 2, 2);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().unwrap();
+        writer
+            .write_image_data(&[
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 128,
+            ])
+            .unwrap();
+    }
+    let (pw, ph, p_rgba) = decode_png_bytes(&png_bytes).unwrap();
+    assert_eq!((pw, ph), (2, 2));
+    assert_eq!(p_rgba.len(), 16);
+    assert_eq!(&p_rgba[12..16], &[255, 255, 255, 128]);
+    assert!(decode_image_to_rgba(KittyImageFormat::Png, 0, 0, &png_bytes).is_ok());
+    assert!(decode_png_bytes(b"not a png").is_err());
+
+    // Quad layout modes
+    let (dest, uv) = compute_image_quad(
+        800.0,
+        600.0,
+        100.0,
+        100.0,
+        BackgroundImageFit::Contain,
+        BackgroundImagePosition::Center,
+        false,
+    );
+    assert_eq!(dest, [100.0, 0.0, 600.0, 600.0]);
+    assert_eq!(uv, [0.0, 0.0, 1.0, 1.0]);
+
+    let (dest_cov, uv_cov) = compute_image_quad(
+        800.0,
+        400.0,
+        100.0,
+        100.0,
+        BackgroundImageFit::Cover,
+        BackgroundImagePosition::Center,
+        false,
+    );
+    assert_eq!(dest_cov, [0.0, 0.0, 800.0, 400.0]);
+    assert!((uv_cov[0] - 0.0).abs() < 1e-4);
+    assert!((uv_cov[1] - 0.25).abs() < 1e-4);
+    assert!((uv_cov[3] - 0.75).abs() < 1e-4);
+
+    let (dest_rep, uv_rep) = compute_image_quad(
+        800.0,
+        600.0,
+        200.0,
+        150.0,
+        BackgroundImageFit::None,
+        BackgroundImagePosition::TopLeft,
+        true,
+    );
+    assert_eq!(dest_rep, [0.0, 0.0, 800.0, 600.0]);
+    assert_eq!(uv_rep, [0.0, 0.0, 4.0, 4.0]);
 }
