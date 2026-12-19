@@ -8,6 +8,29 @@ pub struct SpawnOptions<'a> {
     pub term: Option<&'a str>,
 }
 
+/// Extended spawn options supporting initial PTY pixel dimensions and shell-integration features.
+/// Kept separate from `SpawnOptions` so existing struct literals remain source-compatible.
+#[derive(Clone, Debug, Default)]
+pub struct FullSpawnOptions<'a> {
+    pub working_directory: Option<&'a std::path::Path>,
+    pub term: Option<&'a str>,
+    pub pixel_width: u16,
+    pub pixel_height: u16,
+    pub shell_integration_features: Option<&'a str>,
+}
+
+impl<'a> From<SpawnOptions<'a>> for FullSpawnOptions<'a> {
+    fn from(opts: SpawnOptions<'a>) -> Self {
+        Self {
+            working_directory: opts.working_directory,
+            term: opts.term,
+            pixel_width: 0,
+            pixel_height: 0,
+            shell_integration_features: None,
+        }
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum PtyError {
     #[error("local PTY is not supported on this platform")]
@@ -27,7 +50,7 @@ mod native {
     use portable_pty::{Child, ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
     use crate::PtyError;
-    use crate::shell_integration::prepare_shell_env;
+    use crate::shell_integration::prepare_shell_launch;
 
     pub struct LocalPty {
         master: Mutex<Box<dyn MasterPty + Send>>,
@@ -77,13 +100,33 @@ mod native {
             enable_shell_integration: bool,
             opts: crate::SpawnOptions<'_>,
         ) -> Result<(Self, Box<dyn Read + Send>), PtyError> {
+            Self::spawn_with_full_options(
+                shell_override,
+                args,
+                cols,
+                rows,
+                extra_env,
+                enable_shell_integration,
+                crate::FullSpawnOptions::from(opts),
+            )
+        }
+
+        pub fn spawn_with_full_options(
+            shell_override: Option<&str>,
+            args: &[String],
+            cols: u16,
+            rows: u16,
+            extra_env: &[(String, String)],
+            enable_shell_integration: bool,
+            opts: crate::FullSpawnOptions<'_>,
+        ) -> Result<(Self, Box<dyn Read + Send>), PtyError> {
             let pty_system = native_pty_system();
             let pair = pty_system
                 .openpty(PtySize {
                     rows: rows.max(1),
                     cols: cols.max(1),
-                    pixel_width: 0,
-                    pixel_height: 0,
+                    pixel_width: opts.pixel_width,
+                    pixel_height: opts.pixel_height,
                 })
                 .map_err(|e| PtyError::Spawn(e.to_string()))?;
 
@@ -102,14 +145,36 @@ mod native {
             {
                 cmd.cwd(home);
             }
-            #[cfg(target_os = "macos")]
-            if args.is_empty() {
-                let shell_name = std::path::Path::new(&shell)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("");
-                if matches!(shell_name, "zsh" | "bash" | "fish") {
-                    cmd.arg("-l");
+
+            let login_shell = cfg!(target_os = "macos")
+                && args.is_empty()
+                && matches!(
+                    std::path::Path::new(&shell)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(""),
+                    "zsh" | "bash" | "fish"
+                );
+            let shell_launch = if enable_shell_integration && args.is_empty() {
+                Some(prepare_shell_launch(
+                    &shell,
+                    opts.shell_integration_features,
+                    login_shell,
+                ))
+            } else {
+                None
+            };
+
+            if login_shell
+                && shell_launch
+                    .as_ref()
+                    .is_none_or(|launch| !launch.replaces_login_flag)
+            {
+                cmd.arg("-l");
+            }
+            if let Some(launch) = &shell_launch {
+                for arg in &launch.extra_args {
+                    cmd.arg(arg);
                 }
             }
             for arg in args {
@@ -135,8 +200,8 @@ mod native {
                 }
             }
 
-            if enable_shell_integration && args.is_empty() {
-                for (k, v) in prepare_shell_env(&shell) {
+            if let Some(launch) = shell_launch {
+                for (k, v) in launch.env {
                     cmd.env(k, v);
                 }
             }
@@ -187,6 +252,16 @@ mod native {
         }
 
         pub fn resize(&self, cols: u16, rows: u16) -> Result<(), PtyError> {
+            self.resize_with_pixels(cols, rows, 0, 0)
+        }
+
+        pub fn resize_with_pixels(
+            &self,
+            cols: u16,
+            rows: u16,
+            pixel_width: u16,
+            pixel_height: u16,
+        ) -> Result<(), PtyError> {
             let m = self
                 .master
                 .lock()
@@ -194,8 +269,8 @@ mod native {
             m.resize(PtySize {
                 rows: rows.max(1),
                 cols: cols.max(1),
-                pixel_width: 0,
-                pixel_height: 0,
+                pixel_width,
+                pixel_height,
             })
             .map_err(|e| PtyError::Spawn(e.to_string()))
         }
@@ -276,11 +351,33 @@ impl LocalPty {
         Err(PtyError::UnsupportedPlatform)
     }
 
+    pub fn spawn_with_full_options(
+        _shell_override: Option<&str>,
+        _args: &[String],
+        _cols: u16,
+        _rows: u16,
+        _extra_env: &[(String, String)],
+        _enable_shell_integration: bool,
+        _opts: crate::FullSpawnOptions<'_>,
+    ) -> Result<(Self, Box<dyn std::io::Read + Send>), PtyError> {
+        Err(PtyError::UnsupportedPlatform)
+    }
+
     pub fn write_bytes(&self, _bytes: &[u8]) -> Result<(), PtyError> {
         Err(PtyError::UnsupportedPlatform)
     }
 
     pub fn resize(&self, _cols: u16, _rows: u16) -> Result<(), PtyError> {
+        Err(PtyError::UnsupportedPlatform)
+    }
+
+    pub fn resize_with_pixels(
+        &self,
+        _cols: u16,
+        _rows: u16,
+        _pixel_width: u16,
+        _pixel_height: u16,
+    ) -> Result<(), PtyError> {
         Err(PtyError::UnsupportedPlatform)
     }
 
