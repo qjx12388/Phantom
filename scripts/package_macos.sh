@@ -32,7 +32,7 @@ if [[ -n "$TARGET" ]]; then
   CARGO_TARGET_ARGS=(--target "$TARGET")
   TARGET_RELEASE_DIR="$ROOT/target/$TARGET/release"
 fi
-cargo build --release "${CARGO_TARGET_ARGS[@]}" -p phantom-desktop -p phantomd
+cargo build --release ${CARGO_TARGET_ARGS[@]+"${CARGO_TARGET_ARGS[@]}"} -p phantom-desktop -p phantomd
 
 echo "=== Assembling ${APP_DIR} ==="
 rm -rf "$APP_DIR"
