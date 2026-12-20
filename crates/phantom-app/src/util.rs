@@ -136,7 +136,24 @@ pub fn parse_osc7_cwd(cwd: &str) -> Option<PathBuf> {
     }
     let path_str = if let Some(rest) = trimmed.strip_prefix("file://") {
         let idx = rest.find('/')?;
-        percent_decode(&rest[idx..])
+        let decoded = percent_decode(&rest[idx..]);
+        #[cfg(windows)]
+        {
+            let bytes = decoded.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0] == b'/'
+                && bytes[1].is_ascii_alphabetic()
+                && bytes[2] == b':'
+            {
+                decoded[1..].to_owned()
+            } else {
+                decoded
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            decoded
+        }
     } else {
         trimmed.to_owned()
     };

@@ -282,7 +282,13 @@ fn util_helpers_style_options_paste_guard_and_word_bounds() {
     assert!(!is_unsafe_paste("echo ok\n", true, true));
     assert!(is_unsafe_paste("echo ok\n", true, false));
     assert!(is_unsafe_paste("hi\x1b[201~evil", true, true));
-    assert!(parse_osc7_cwd("file://localhost/tmp").is_some());
+    let tmp_norm = std::env::temp_dir().to_string_lossy().replace('\\', "/");
+    let osc7 = if tmp_norm.starts_with('/') {
+        format!("file://localhost{tmp_norm}")
+    } else {
+        format!("file://localhost/{tmp_norm}")
+    };
+    assert!(parse_osc7_cwd(&osc7).is_some(), "failed to parse {osc7}");
 
     let cp_map = parse_codepoint_map(&[("U+E000-U+E0FF,U+2764".into(), "Symbols Nerd Font".into())]);
     assert_eq!(cp_map.len(), 2);
