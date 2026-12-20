@@ -1,9 +1,8 @@
 use std::path::PathBuf;
 
-use phantom_config::themes::RgbColor;
 use phantom_ui::layout::{FocusDir, SplitAxis};
 use phantom_ui::palette::PaletteAction;
-use phantom_vt::{Color, Selection, StyleFlags, Terminal};
+use phantom_vt::Selection;
 use winit::event_loop::ActiveEventLoop;
 use winit::window::{Fullscreen, WindowId, WindowLevel};
 
@@ -71,7 +70,7 @@ pub(crate) fn execute_ghostty_action(
             app.request_redraw_win(win_id);
         }
         "copy_to_clipboard" => {
-            return app.copy_selection_in(win_id);
+            return app.copy_selection_formatted_in(win_id, arg);
         }
         "paste_from_clipboard" | "paste_from_selection" => {
             let Some(txt) = get_clipboard_text() else {
@@ -490,11 +489,17 @@ pub(crate) fn execute_ghostty_action(
         }
         "inspector" => {
             if let Some(ws) = app.windows.get_mut(&win_id) {
-                ws.ui.inspector_open = match arg {
+                let next = match arg {
                     "show" => true,
                     "hide" => false,
-                    _ => !ws.ui.inspector_open,
+                    _ => !ws.ui.inspector.open,
                 };
+                ws.ui.inspector.open = next;
+                ws.ui.inspector_open = next;
+                let pid = ws.ui.layout.active_pane();
+                if let Some(pane) = ws.panes.get_mut(&pid) {
+                    pane.terminal.inspector_recording = next;
+                }
             }
             app.refresh_inspector_lines(win_id);
             app.sync_menu_checks(win_id);
@@ -728,21 +733,23 @@ fn write_buffer_file(
     let Some(pane) = app.active_pane_mut_in(win_id) else {
         return false;
     };
+    let kind = match format.as_str() {
+        "vt" => phantom_vt::formatter::FormatKind::Vt,
+        "html" => phantom_vt::formatter::FormatKind::Html,
+        _ => phantom_vt::formatter::FormatKind::Plain,
+    };
     let content = match scope {
         BufferScope::Selection => {
-            let Some(text) = pane.terminal.selected_text() else {
+            let Some(sel) = pane.terminal.selection else {
                 return false;
             };
-            match format.as_str() {
-                "html" => wrap_html(&text, theme.background, theme.foreground),
-                _ => text,
-            }
+            phantom_vt::formatter::format_selection(&pane.terminal, sel, kind)
         }
-        BufferScope::Screen => export_terminal_rows(&mut pane.terminal, false, &format, &theme),
-        BufferScope::Scrollback => {
-            export_terminal_rows(&mut pane.terminal, true, &format, &theme)
+        BufferScope::Screen | BufferScope::Scrollback => {
+            phantom_vt::formatter::format_screen(&pane.terminal, kind)
         }
     };
+    let _ = theme;
 
     let ext = match format.as_str() {
         "html" => "html",
@@ -776,115 +783,6 @@ fn write_buffer_file(
         }
     }
     true
-}
-
-fn export_terminal_rows(
-    term: &mut Terminal,
-    include_scrollback: bool,
-    format: &str,
-    theme: &phantom_config::themes::Theme,
-) -> String {
-    let cols = term.cols() as usize;
-    let total = term.screen().ring.total_rows();
-    let vis_rows = term.rows() as usize;
-    let start_row = if include_scrollback {
-        0
-    } else {
-        total.saturating_sub(vis_rows)
-    };
-    let styles = term.styles.clone();
-    let mut out = String::new();
-
-    if format == "html" {
-        out.push_str(&format!(
-            "<!doctype html><html><body style=\"background:{};color:{};font-family:monospace;white-space:pre;\">",
-            theme.background.to_hex(),
-            theme.foreground.to_hex()
-        ));
-    }
-
-    for abs_row in start_row..total {
-        let Some((_meta, cells)) = term.screen_mut().ring.read_row(abs_row) else {
-            continue;
-        };
-        let line_cells: Vec<_> = cells.iter().take(cols).copied().collect();
-        match format {
-            "vt" => {
-                let mut prev_style = 0u16;
-                for c in line_cells {
-                    if c.is_wide_spacer() {
-                        continue;
-                    }
-                    if c.style_id != prev_style {
-                        let st = styles.get(c.style_id);
-                        out.push_str("\x1b[0");
-                        if st.flags.contains(StyleFlags::BOLD) {
-                            out.push_str(";1");
-                        }
-                        if st.flags.contains(StyleFlags::ITALIC) {
-                            out.push_str(";3");
-                        }
-                        if let Color::Rgb(r, g, b) = st.fg {
-                            out.push_str(&format!(";38;2;{r};{g};{b}"));
-                        }
-                        if let Color::Rgb(r, g, b) = st.bg {
-                            out.push_str(&format!(";48;2;{r};{g};{b}"));
-                        }
-                        out.push('m');
-                        prev_style = c.style_id;
-                    }
-                    out.push(c.as_char().unwrap_or(' '));
-                }
-                if prev_style != 0 {
-                    out.push_str("\x1b[0m");
-                }
-                out.push('\n');
-            }
-            "html" => {
-                for c in line_cells {
-                    if c.is_wide_spacer() {
-                        continue;
-                    }
-                    let ch = c.as_char().unwrap_or(' ');
-                    match ch {
-                        '<' => out.push_str("&lt;"),
-                        '>' => out.push_str("&gt;"),
-                        '&' => out.push_str("&amp;"),
-                        other => out.push(other),
-                    }
-                }
-                out.push('\n');
-            }
-            _ => {
-                let mut line = String::new();
-                for c in line_cells {
-                    if c.is_wide_spacer() {
-                        continue;
-                    }
-                    line.push(c.as_char().unwrap_or(' '));
-                }
-                out.push_str(line.trim_end());
-                out.push('\n');
-            }
-        }
-    }
-
-    if format == "html" {
-        out.push_str("</body></html>\n");
-    }
-    out
-}
-
-fn wrap_html(text: &str, bg: RgbColor, fg: RgbColor) -> String {
-    let escaped = text
-        .replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
-    format!(
-        "<!doctype html><html><body style=\"background:{};color:{};font-family:monospace;white-space:pre;\">{escaped}</body></html>\n",
-        bg.to_hex(),
-        fg.to_hex()
-    )
 }
 
 pub(crate) fn push_undo(ws: &mut crate::WindowState, entry: UndoEntry) {
@@ -934,6 +832,7 @@ pub(crate) fn is_window_fullscreen(win: &winit::window::Window) -> bool {
     win.fullscreen().is_some()
 }
 
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn apply_quick_terminal_geometry(
     win: &winit::window::Window,
     position: &str,

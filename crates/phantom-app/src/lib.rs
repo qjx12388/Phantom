@@ -1,5 +1,6 @@
 mod actions;
 pub mod cli;
+pub mod ipc;
 pub mod keybinds;
 #[cfg(target_os = "macos")]
 mod macos_menu;
@@ -15,19 +16,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+#[cfg(not(target_os = "macos"))]
+use actions::apply_quick_terminal_geometry;
 use actions::{
-    apply_quick_terminal_geometry, execute_ghostty_action, is_window_fullscreen,
-    map_fullscreen_enter, map_fullscreen_exit, push_undo,
+    execute_ghostty_action, is_window_fullscreen, map_fullscreen_enter, map_fullscreen_exit,
+    push_undo,
 };
-use keybinds::{KeybindMatch, KeybindState, format_ghostty_trigger};
+use keybinds::{KeybindMatch, KeybindState, format_ghostty_trigger, format_physical_trigger};
 use menu::MenuAction;
 use phantom_config::ghostty::{apply_ghostty_cli_args, apply_ghostty_config_str};
 use phantom_config::themes::{builtin_themes, by_name, resolve_theme};
 use phantom_config::watcher::ConfigWatcher;
 use phantom_config::{Config, CursorShape, SshProfile};
 use phantom_gpu::{
-    BackgroundImageFit, BackgroundImagePosition, PaneRenderExtras, PaneRenderView, Renderer,
-    SearchHighlightRange, UiRectInstance, UiTextRun,
+    AlphaBlending, BackgroundImageFit, BackgroundImagePosition, PaneRenderExtras, PaneRenderView,
+    Renderer, SearchHighlightRange, UiRectInstance, UiTextRun,
 };
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 use phantom_pty::{FullSpawnOptions, LocalPty};
@@ -43,8 +46,8 @@ use phantom_ui::mobile_bar::{MobileBar, MobileKey};
 use phantom_ui::palette::{CustomPaletteEntry, PaletteAction, PaletteCommand};
 use phantom_ui::switcher::{SwitcherEntry, SwitcherTarget};
 use phantom_ui::{
-    ConfirmDialog, ConfirmDialogHit, PaneScrollInfo, ProgressState, ResizeOverlayMode,
-    ResizeOverlayPosition, SearchBarHit, UiState,
+    ConfirmDialog, ConfirmDialogHit, InspectorHit, OverlayListHit, PaneScrollInfo, ProgressState,
+    ResizeOverlayMode, ResizeOverlayPosition, SearchBarHit, UiState,
 };
 use phantom_vt::protocols::{
     KeyEventKind, KeyMods, KittyKeyboardFlags, MouseButtonKind, TermKey, encode_key_event_full,
@@ -54,10 +57,10 @@ use phantom_vt::{GraphemeWidthMethod, MouseTrackingMode, ProgressReport, Selecti
 use tokio::sync::mpsc as tokio_mpsc;
 use tracing::{info, warn};
 use util::{
-    base64_decode, base64_encode, build_render_style_options, decode_input_entry, detect_link_at,
-    is_unsafe_paste, map_pointer_shape, open_path_or_url, parse_command_line, parse_osc7_cwd,
-    play_bell_audio, send_desktop_notification, sync_terminal_theme, visible_row_text,
-    word_bounds_at,
+    base64_decode, base64_encode, build_render_style_options, decode_input_entry,
+    detect_link_at_with_rules, is_unsafe_paste, map_pointer_shape, open_path_or_url,
+    parse_command_line, parse_osc7_cwd, play_bell_audio, send_desktop_notification,
+    sync_terminal_theme, visible_row_text, word_bounds_at,
 };
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
@@ -65,6 +68,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, KeyLocation, ModifiersState, NamedKey};
 #[cfg(target_os = "macos")]
 use winit::platform::macos::{OptionAsAlt, WindowAttributesExtMacOS, WindowExtMacOS};
+use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 use winit::window::{CursorIcon, UserAttentionType, Window, WindowId, WindowLevel};
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -146,6 +150,8 @@ pub enum AppEvent {
     SyncIncoming(SyncMessage),
     SyncDisconnected(String),
     MenuAction(MenuAction),
+    IpcAction(String),
+    GlobalHotkey(String),
     Redraw,
 }
 
@@ -212,6 +218,8 @@ pub(crate) struct WindowState {
     pub(crate) selecting: bool,
     pub(crate) dragging_sash: Option<usize>,
     pub(crate) dragging_scrollbar: Option<PaneId>,
+    pub(crate) dragging_overlay_scrollbar: bool,
+    pub(crate) overlay_scroll_accum: f32,
     pub(crate) last_click_time: Option<Instant>,
     pub(crate) last_click_pos: (f32, f32),
     pub(crate) click_count: u8,
@@ -271,6 +279,7 @@ pub struct PhantomApp {
     identity: DeviceIdentity,
     runtime: tokio::runtime::Runtime,
     proxy: EventLoopProxy<AppEvent>,
+    ipc_socket_path: Option<PathBuf>,
     _watcher: Option<ConfigWatcher>,
     start_time: Instant,
     last_anim_tick: Instant,
@@ -280,6 +289,8 @@ pub struct PhantomApp {
     manual_secure_input: bool,
     #[cfg(target_os = "macos")]
     mac_menu: Option<macos_menu::MacMenuState>,
+    #[cfg(target_os = "macos")]
+    global_hotkeys: macos_menu::GlobalHotkeyManager,
 }
 
 impl PhantomApp {
@@ -329,6 +340,10 @@ impl PhantomApp {
             self.keybind_state.rebuild_from_config(&self.config);
         }
         self.exec_command = exec_command;
+        if self.exec_command.is_some() {
+            self.config.quit_after_last_window_closed = true;
+            self.config.quit_after_last_window_closed_delay_ms = None;
+        }
         self.startup_action = startup_action;
     }
 
@@ -413,6 +428,7 @@ impl PhantomApp {
             identity,
             runtime,
             proxy,
+            ipc_socket_path: None,
             _watcher: watcher,
             start_time: Instant::now(),
             last_anim_tick: Instant::now(),
@@ -422,6 +438,8 @@ impl PhantomApp {
             manual_secure_input: false,
             #[cfg(target_os = "macos")]
             mac_menu: None,
+            #[cfg(target_os = "macos")]
+            global_hotkeys: macos_menu::GlobalHotkeyManager::new(),
         };
 
         if app.config.sync.enabled {
@@ -605,6 +623,8 @@ impl PhantomApp {
             selecting: false,
             dragging_sash: None,
             dragging_scrollbar: None,
+            dragging_overlay_scrollbar: false,
+            overlay_scroll_accum: 0.0,
             last_click_time: None,
             last_click_pos: (0.0, 0.0),
             click_count: 0,
@@ -1594,10 +1614,18 @@ impl PhantomApp {
         self.default_font_size = new_cfg.font_size;
         self.mouse_reporting_enabled = new_cfg.mouse_reporting;
         self.config = new_cfg;
+        if self.exec_command.is_some() {
+            self.config.quit_after_last_window_closed = true;
+            self.config.quit_after_last_window_closed_delay_ms = None;
+        }
         self.keybind_state.rebuild_from_config(&self.config);
         #[cfg(target_os = "macos")]
-        if let Some(menu) = &self.mac_menu {
-            menu.sync_key_equivalents(&self.keybind_state, self.config.keybinds_cleared);
+        {
+            if let Some(menu) = &self.mac_menu {
+                menu.sync_key_equivalents(&self.keybind_state, self.config.keybinds_cleared);
+            }
+            let globals = self.keybind_state.global_bindings();
+            self.global_hotkeys.sync_bindings(&globals, &self.proxy);
         }
         if font_changed {
             for ws in self.windows.values_mut() {
@@ -1630,6 +1658,10 @@ impl PhantomApp {
             })
             .collect();
 
+        let action_shortcuts = self
+            .keybind_state
+            .action_shortcuts_map(cfg!(target_os = "macos"), cfg.keybinds_cleared);
+
         if let Some(ws) = self.windows.get_mut(&win_id) {
             ws.ui.show_tab_bar = cfg.window_show_tab_bar.clone();
             ws.ui.split_divider_color = cfg.split_divider_color;
@@ -1652,6 +1684,7 @@ impl PhantomApp {
             ws.ui.padding_balance = cfg.window_padding_balance;
             ws.ui.asymmetric_padding = Some(padding);
             ws.ui.palette.set_custom_entries(palette_entries);
+            ws.ui.palette.set_action_shortcuts(action_shortcuts);
             ws.ui.palette.show_all_entries = !cfg.command_palette_cleared;
 
             let cursor_style = map_cursor_shape(cfg.cursor_style);
@@ -1679,15 +1712,25 @@ impl PhantomApp {
 
             #[cfg(target_os = "macos")]
             {
-                ws.window.set_has_shadow(cfg.macos_window_shadow);
                 ws.window
                     .set_option_as_alt(parse_option_as_alt(&cfg.macos_option_as_alt));
+                macos_menu::configure_window_style(
+                    &ws.window,
+                    &cfg.macos_titlebar_style,
+                    cfg.macos_window_shadow,
+                    &cfg.macos_window_buttons,
+                );
                 if matches!(cfg.macos_titlebar_style.as_str(), "transparent" | "tabs") {
                     let tb_bg = cfg
                         .window_titlebar_background
                         .unwrap_or(cfg.theme.background);
                     macos_menu::set_window_titlebar_bg(&ws.window, tb_bg, cfg.opacity as f64);
                 }
+                macos_menu::set_window_background_blur(
+                    &ws.window,
+                    &cfg.background_blur_style,
+                    cfg.opacity,
+                );
             }
             if let Some(title) = ws.window_title_override.as_deref().or(cfg.window_title.as_deref())
             {
@@ -1697,6 +1740,32 @@ impl PhantomApp {
             if let Some(r) = &mut ws.renderer {
                 r.set_faint_opacity(cfg.faint_opacity);
                 r.set_vsync(cfg.window_vsync);
+                r.set_alpha_blending(AlphaBlending::from_ghostty_str(&cfg.alpha_blending));
+                r.set_font_variations(cfg.font_variation.clone());
+                let (mut sb, mut si, mut sbi) = (true, true, true);
+                for tok in &cfg.font_synthetic_style {
+                    match tok.trim().to_ascii_lowercase().as_str() {
+                        "bold" => sb = true,
+                        "no-bold" => sb = false,
+                        "italic" => si = true,
+                        "no-italic" => si = false,
+                        "bold-italic" => sbi = true,
+                        "no-bold-italic" => sbi = false,
+                        "false" => {
+                            sb = false;
+                            si = false;
+                            sbi = false;
+                        }
+                        "true" => {
+                            sb = true;
+                            si = true;
+                            sbi = true;
+                        }
+                        _ => {}
+                    }
+                }
+                r.set_synthetic_styles(sb, si, sbi);
+                r.set_shader_focus(ws.focused);
                 let _ = r.atlas.set_cell_adjust(
                     cfg.adjust_cell_width.px,
                     cfg.adjust_cell_width.percent,
@@ -1979,6 +2048,9 @@ impl PhantomApp {
         self.pane_to_win.clear();
         self.remote_to_pane.clear();
         self.active_window = None;
+        if let Some(path) = self.ipc_socket_path.take() {
+            let _ = std::fs::remove_file(path);
+        }
         event_loop.exit();
     }
 
@@ -2032,53 +2104,71 @@ impl PhantomApp {
         let Some(ws) = self.windows.get_mut(&win_id) else {
             return;
         };
-        if !ws.ui.inspector_open {
+        if !ws.ui.inspector_open && !ws.ui.inspector.open {
             return;
         }
         let active = ws.ui.layout.active_pane();
-        let mut lines = Vec::new();
-        if let Some(pane) = ws.panes.get(&active) {
+        let mut screen_lines = Vec::new();
+        let mut modes_lines = Vec::new();
+        let mut vt_log = Vec::new();
+        if let Some(pane) = ws.panes.get_mut(&active) {
+            pane.terminal.inspector_recording = ws.ui.inspector.open;
             let s = pane.terminal.screen();
             let stats = pane.terminal.memory_stats();
-            lines.push(format!(
-                "Pane #{} | Grid {}x{} | Zoom: {}",
+            screen_lines.push(format!(
+                "Pane #{} | {}x{} | Zoom: {}",
                 active.0,
                 pane.terminal.cols(),
                 pane.terminal.rows(),
                 ws.ui.layout.is_zoomed()
             ));
-            lines.push(format!(
-                "Cursor ({}, {}) | Style {:?} | Readonly: {}",
+            screen_lines.push(format!(
+                "Cursor ({}, {}) {:?} | RO: {}",
                 s.cursor.col, s.cursor.row, s.cursor.style, pane.readonly
             ));
-            lines.push(format!(
-                "Modes: alt={} bp={} app={} sync={} mouse={:?}",
-                pane.terminal.using_alt,
-                pane.terminal.modes.bracketed_paste,
-                pane.terminal.modes.app_cursor_keys,
-                pane.terminal.modes.sync_output,
-                pane.terminal.modes.mouse_mode
-            ));
-            lines.push(format!(
-                "Scrollback: hot={} cold={} ({} KiB, {:.1}x LZ4)",
+            if let Some(cell_info) = pane.terminal.inspect_cell(s.cursor.col, s.cursor.row) {
+                screen_lines.push(format!("Cell: {cell_info}"));
+            }
+            screen_lines.push(format!(
+                "Scroll: hot={} cold={} ({} KiB, {:.1}x)",
                 stats.hot_rows,
                 stats.cold_rows,
                 stats.total_resident_bytes / 1024,
                 stats.compression_ratio
             ));
+            screen_lines.push(format!(
+                "Images: {} (anim: {})",
+                pane.terminal.graphics.images().len(),
+                pane.terminal.graphics.has_active_animations(),
+            ));
+            screen_lines.push(format!("Title: {}", pane.terminal.title));
+            modes_lines.extend(pane.terminal.modes_summary());
+            modes_lines.push(format!(
+                "Theme: {theme_name} | Table: {tbl}",
+            ));
+            modes_lines.push(format!(
+                "Sync: {} | Secure: {sec}",
+                if sync_online { "connected" } else { "offline" }
+            ));
+            vt_log = pane.terminal.vt_event_log.iter().rev().cloned().collect();
         }
         if let Some(r) = &ws.renderer {
             let m = r.atlas.metrics();
-            lines.push(format!(
-                "GPU: cell {:.1}x{:.1}px | font {:.1}pt | atlas {}px",
+            screen_lines.push(format!(
+                "GPU: {:.1}x{:.1}px | {:.1}pt | atlas {}",
                 m.cell_w, m.cell_h, ws.window_font_size, r.atlas.mask_packer.size
             ));
+            screen_lines.push(format!("Blend: {:?}", r.alpha_blending()));
         }
-        lines.push(format!(
+        ws.ui.inspector.screen_lines = screen_lines.clone();
+        ws.ui.inspector.modes_lines = modes_lines;
+        ws.ui.inspector.set_vt_log(vt_log);
+        let mut legacy = screen_lines;
+        legacy.push(format!(
             "Theme: {theme_name} | Table: {tbl} | Sync: {} | Secure: {sec}",
             if sync_online { "connected" } else { "offline" }
         ));
-        ws.ui.inspector_lines = lines;
+        ws.ui.inspector_lines = legacy;
     }
 
     pub(crate) fn paste_text_into_window(&mut self, win_id: WindowId, txt: &str) {
@@ -2094,23 +2184,23 @@ impl PhantomApp {
         });
         if let Some((true, _, _)) = open_overlay {
             if let Some(ws) = self.windows.get_mut(&win_id) {
-                ws.ui.palette.query.push_str(txt);
-                ws.ui.palette.selected = 0;
+                ws.ui.palette.push_query(txt);
+                ws.overlay_scroll_accum = 0.0;
                 ws.window.request_redraw();
             }
             return;
         }
         if let Some((_, true, _)) = open_overlay {
             if let Some(ws) = self.windows.get_mut(&win_id) {
-                ws.ui.switcher.query.push_str(txt);
-                ws.ui.switcher.selected = 0;
+                ws.ui.switcher.push_query(txt);
+                ws.overlay_scroll_accum = 0.0;
                 ws.window.request_redraw();
             }
             return;
         }
         if let Some((_, _, true)) = open_overlay {
             if let Some(ws) = self.windows.get_mut(&win_id) {
-                ws.ui.search_bar.query.push_str(txt);
+                ws.ui.search_bar.push_query(txt);
             }
             self.refresh_search_matches(win_id);
             return;
@@ -2165,15 +2255,25 @@ impl PhantomApp {
     }
 
     pub(crate) fn copy_selection_in(&mut self, win_id: WindowId) -> bool {
+        self.copy_selection_formatted_in(win_id, "plain")
+    }
+
+    pub(crate) fn copy_selection_formatted_in(&mut self, win_id: WindowId, fmt: &str) -> bool {
         let trim = self.config.clipboard_trim_trailing_spaces;
         let clear = self.config.selection_clear_on_copy;
         let Some(p) = self.active_pane_mut_in(win_id) else {
             return false;
         };
-        let Some(mut txt) = p.terminal.selected_text() else {
+        let Some(sel) = p.terminal.selection else {
             return false;
         };
-        if trim {
+        let kind = match fmt.trim().to_ascii_lowercase().as_str() {
+            "vt" => phantom_vt::formatter::FormatKind::Vt,
+            "html" => phantom_vt::formatter::FormatKind::Html,
+            _ => phantom_vt::formatter::FormatKind::Plain,
+        };
+        let mut txt = phantom_vt::formatter::format_selection(&p.terminal, sel, kind);
+        if trim && matches!(kind, phantom_vt::formatter::FormatKind::Plain) {
             txt = txt
                 .lines()
                 .map(str::trim_end)
@@ -2284,6 +2384,10 @@ impl PhantomApp {
 
     pub(crate) fn toggle_quick_terminal_in(&mut self, win_id: WindowId) {
         let pos = self.config.quick_terminal_position.clone();
+        #[cfg(target_os = "macos")]
+        let size_spec = self.config.quick_terminal_size.clone();
+        #[cfg(target_os = "macos")]
+        let space_beh = self.config.quick_terminal_space_behavior.clone();
         if let Some(ws) = self.windows.get_mut(&win_id) {
             ws.quick_terminal = !ws.quick_terminal;
             let scale = ws.window.scale_factor();
@@ -2295,7 +2399,16 @@ impl PhantomApp {
                     ws.saved_normal_pos = Some((lp.x, lp.y));
                 }
                 ws.window.set_visible(true);
+                #[cfg(target_os = "macos")]
+                macos_menu::configure_quick_terminal_window(
+                    &ws.window,
+                    &pos,
+                    &size_spec,
+                    &space_beh,
+                );
+                #[cfg(not(target_os = "macos"))]
                 apply_quick_terminal_geometry(&ws.window, &pos);
+                let _ = &pos;
                 ws.window.focus_window();
             } else {
                 if let Some((w, h)) = ws.saved_normal_size.take() {
@@ -2380,14 +2493,51 @@ impl PhantomApp {
             MenuAction::Undo => self.apply_undo_in(win_id, false),
             MenuAction::Redo => self.apply_undo_in(win_id, true),
             MenuAction::Copy => {
-                let _ = self.copy_selection_in(win_id);
+                let overlay_query = self.windows.get(&win_id).and_then(|ws| {
+                    if ws.ui.palette.open {
+                        Some(ws.ui.palette.query.clone())
+                    } else if ws.ui.switcher.open {
+                        Some(ws.ui.switcher.query.clone())
+                    } else if ws.ui.search_bar.open {
+                        Some(ws.ui.search_bar.query.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(q) = overlay_query {
+                    if !q.is_empty() {
+                        set_clipboard_text(&q);
+                    }
+                } else {
+                    let _ = self.copy_selection_in(win_id);
+                }
             }
             MenuAction::Paste | MenuAction::PasteSelection => {
                 if let Some(txt) = get_clipboard_text() {
                     self.paste_text_into_window(win_id, &txt);
                 }
             }
-            MenuAction::SelectAll => self.select_all_in(win_id),
+            MenuAction::SelectAll => {
+                let handled_overlay = self.windows.get_mut(&win_id).is_some_and(|ws| {
+                    if ws.ui.palette.open {
+                        ws.ui.palette.select_all_query();
+                        true
+                    } else if ws.ui.switcher.open {
+                        ws.ui.switcher.select_all_query();
+                        true
+                    } else if ws.ui.search_bar.open {
+                        ws.ui.search_bar.select_all_query();
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if handled_overlay {
+                    self.request_redraw_win(win_id);
+                } else {
+                    self.select_all_in(win_id);
+                }
+            }
             MenuAction::Find => {
                 if let Some(ws) = self.windows.get_mut(&win_id) {
                     ws.ui.search_bar.open_bar();
@@ -2513,7 +2663,13 @@ impl PhantomApp {
             }
             MenuAction::ToggleInspector => {
                 if let Some(ws) = self.windows.get_mut(&win_id) {
-                    ws.ui.inspector_open = !ws.ui.inspector_open;
+                    let next = !ws.ui.inspector.open;
+                    ws.ui.inspector.open = next;
+                    ws.ui.inspector_open = next;
+                    let pid = ws.ui.layout.active_pane();
+                    if let Some(pane) = ws.panes.get_mut(&pid) {
+                        pane.terminal.inspector_recording = next;
+                    }
                 }
                 self.refresh_inspector_lines(win_id);
             }
@@ -2700,6 +2856,7 @@ impl PhantomApp {
     fn handle_overlay_key(
         &mut self,
         win_id: WindowId,
+        mods: ModifiersState,
         event: &winit::event::KeyEvent,
         event_loop: &ActiveEventLoop,
     ) -> bool {
@@ -2714,6 +2871,24 @@ impl PhantomApp {
                 ),
                 None => return false,
             };
+
+        let primary = if cfg!(target_os = "macos") {
+            mods.super_key()
+        } else {
+            mods.control_key()
+        };
+        let ctrl_emacs = cfg!(target_os = "macos")
+            && mods.control_key()
+            && !mods.super_key()
+            && !mods.alt_key();
+        let unmod_char = match event.key_without_modifiers() {
+            Key::Character(s) => Some(s.to_ascii_lowercase()),
+            _ => match &event.logical_key {
+                Key::Character(s) => Some(s.to_ascii_lowercase()),
+                _ => None,
+            },
+        };
+        let unmod_str = unmod_char.as_deref();
 
         if has_confirm {
             match &event.logical_key {
@@ -2776,55 +2951,226 @@ impl PhantomApp {
 
         if has_palette {
             let mut accepted_cmd: Option<PaletteCommand> = None;
+            let mut copy_query: Option<String> = None;
+            let mut paste_into = false;
             if let Some(ws) = self.windows.get_mut(&win_id) {
                 let unified =
                     ws.ui.palette.show_all_entries || !ws.ui.palette.custom_entries.is_empty();
-                match &event.logical_key {
-                    Key::Named(NamedKey::Escape) => ws.ui.palette.open = false,
-                    Key::Named(NamedKey::ArrowUp) => {
-                        if unified {
-                            ws.ui.palette.move_selection_items(-1);
-                        } else {
-                            ws.ui.palette.move_selection(-1);
+                let visible = ws.ui.overlay_visible_rows();
+                let close_shortcut = matches!(&event.logical_key, Key::Named(NamedKey::Escape))
+                    || (ctrl_emacs && matches!(unmod_str, Some("c" | "g" | "[")))
+                    || (primary && mods.shift_key() && unmod_str == Some("p"));
+                if close_shortcut {
+                    ws.ui.palette.open = false;
+                    ws.ui.palette.query_selected_all = false;
+                    ws.ime_preedit.clear();
+                    ws.ime_cursor = None;
+                    ws.window.set_ime_allowed(false);
+                    ws.window.set_ime_allowed(true);
+                    ws.overlay_scroll_accum = 0.0;
+                    ws.dragging_overlay_scrollbar = false;
+                } else if primary && !mods.shift_key() && !mods.alt_key() {
+                    match &event.logical_key {
+                        Key::Named(NamedKey::Backspace) => {
+                            ws.ui.palette.clear_query();
+                            ws.overlay_scroll_accum = 0.0;
                         }
-                    }
-                    Key::Named(NamedKey::ArrowDown) => {
-                        if unified {
-                            ws.ui.palette.move_selection_items(1);
-                        } else {
-                            ws.ui.palette.move_selection(1);
+                        Key::Named(NamedKey::ArrowUp) => {
+                            if unified {
+                                ws.ui.palette.jump_to_edge_items_in_view(false, visible);
+                            } else {
+                                ws.ui.palette.jump_to_edge_in_view(false, visible);
+                            }
                         }
+                        Key::Named(NamedKey::ArrowDown) => {
+                            if unified {
+                                ws.ui.palette.jump_to_edge_items_in_view(true, visible);
+                            } else {
+                                ws.ui.palette.jump_to_edge_in_view(true, visible);
+                            }
+                        }
+                        _ => match unmod_str {
+                            Some("a") => ws.ui.palette.select_all_query(),
+                            Some("c") if !ws.ui.palette.query.is_empty() => {
+                                copy_query = Some(ws.ui.palette.query.clone());
+                            }
+                            Some("x") if !ws.ui.palette.query.is_empty() => {
+                                copy_query = Some(ws.ui.palette.query.clone());
+                                ws.ui.palette.clear_query();
+                                ws.overlay_scroll_accum = 0.0;
+                            }
+                            Some("v") => paste_into = true,
+                            _ => {}
+                        },
                     }
-                    Key::Named(NamedKey::Enter) => {
-                        accepted_cmd = if unified {
-                            ws.ui.palette.accept_command()
-                        } else {
-                            ws.ui.palette.accept().map(PaletteCommand::Builtin)
-                        };
+                } else if ctrl_emacs {
+                    match unmod_str {
+                        Some("n") => {
+                            if unified {
+                                ws.ui.palette.move_selection_items_in_view(1, visible);
+                            } else {
+                                ws.ui.palette.move_selection_in_view(1, visible);
+                            }
+                        }
+                        Some("p") => {
+                            if unified {
+                                ws.ui.palette.move_selection_items_in_view(-1, visible);
+                            } else {
+                                ws.ui.palette.move_selection_in_view(-1, visible);
+                            }
+                        }
+                        Some("u") => {
+                            ws.ui.palette.clear_query();
+                            ws.overlay_scroll_accum = 0.0;
+                        }
+                        Some("w") => {
+                            ws.ui.palette.pop_query_word();
+                            ws.overlay_scroll_accum = 0.0;
+                        }
+                        Some("h") => {
+                            ws.ui.palette.pop_query();
+                            ws.overlay_scroll_accum = 0.0;
+                        }
+                        Some("m" | "j") => {
+                            accepted_cmd = if unified {
+                                ws.ui.palette.accept_command()
+                            } else {
+                                ws.ui.palette.accept().map(PaletteCommand::Builtin)
+                            };
+                            ws.overlay_scroll_accum = 0.0;
+                            ws.dragging_overlay_scrollbar = false;
+                        }
+                        _ => {}
                     }
-                    Key::Named(NamedKey::Backspace) => {
-                        ws.ui.palette.query.pop();
-                        ws.ui.palette.selected = 0;
+                } else {
+                    match &event.logical_key {
+                        Key::Named(NamedKey::Home) => {
+                            if unified {
+                                ws.ui.palette.jump_to_edge_items_in_view(false, visible);
+                            } else {
+                                ws.ui.palette.jump_to_edge_in_view(false, visible);
+                            }
+                        }
+                        Key::Named(NamedKey::End) => {
+                            if unified {
+                                ws.ui.palette.jump_to_edge_items_in_view(true, visible);
+                            } else {
+                                ws.ui.palette.jump_to_edge_in_view(true, visible);
+                            }
+                        }
+                        Key::Named(NamedKey::ArrowUp) if mods.alt_key() => {
+                            if unified {
+                                ws.ui
+                                    .palette
+                                    .page_selection_items_in_view(-(visible as isize), visible);
+                            } else {
+                                ws.ui
+                                    .palette
+                                    .page_selection_in_view(-(visible as isize), visible);
+                            }
+                        }
+                        Key::Named(NamedKey::ArrowDown) if mods.alt_key() => {
+                            if unified {
+                                ws.ui
+                                    .palette
+                                    .page_selection_items_in_view(visible as isize, visible);
+                            } else {
+                                ws.ui
+                                    .palette
+                                    .page_selection_in_view(visible as isize, visible);
+                            }
+                        }
+                        Key::Named(NamedKey::ArrowUp) => {
+                            if unified {
+                                ws.ui.palette.move_selection_items_in_view(-1, visible);
+                            } else {
+                                ws.ui.palette.move_selection_in_view(-1, visible);
+                            }
+                        }
+                        Key::Named(NamedKey::ArrowDown) => {
+                            if unified {
+                                ws.ui.palette.move_selection_items_in_view(1, visible);
+                            } else {
+                                ws.ui.palette.move_selection_in_view(1, visible);
+                            }
+                        }
+                        Key::Named(NamedKey::Tab) => {
+                            let delta = if mods.shift_key() { -1 } else { 1 };
+                            if unified {
+                                ws.ui.palette.move_selection_items_in_view(delta, visible);
+                            } else {
+                                ws.ui.palette.move_selection_in_view(delta, visible);
+                            }
+                        }
+                        Key::Named(NamedKey::PageUp) => {
+                            if unified {
+                                ws.ui
+                                    .palette
+                                    .page_selection_items_in_view(-(visible as isize), visible);
+                            } else {
+                                ws.ui
+                                    .palette
+                                    .page_selection_in_view(-(visible as isize), visible);
+                            }
+                        }
+                        Key::Named(NamedKey::PageDown) => {
+                            if unified {
+                                ws.ui
+                                    .palette
+                                    .page_selection_items_in_view(visible as isize, visible);
+                            } else {
+                                ws.ui
+                                    .palette
+                                    .page_selection_in_view(visible as isize, visible);
+                            }
+                        }
+                        Key::Named(NamedKey::Enter) => {
+                            accepted_cmd = if unified {
+                                ws.ui.palette.accept_command()
+                            } else {
+                                ws.ui.palette.accept().map(PaletteCommand::Builtin)
+                            };
+                            ws.ime_preedit.clear();
+                            ws.ime_cursor = None;
+                            ws.window.set_ime_allowed(false);
+                            ws.window.set_ime_allowed(true);
+                            ws.overlay_scroll_accum = 0.0;
+                            ws.dragging_overlay_scrollbar = false;
+                        }
+                        Key::Named(NamedKey::Backspace) => {
+                            if ws.ime_preedit.is_empty() {
+                                if mods.alt_key() {
+                                    ws.ui.palette.pop_query_word();
+                                } else {
+                                    ws.ui.palette.pop_query();
+                                }
+                                ws.overlay_scroll_accum = 0.0;
+                            }
+                        }
+                        Key::Character(s)
+                            if !mods.super_key()
+                                && !mods.control_key()
+                                && !s.chars().all(|c| c.is_control()) =>
+                        {
+                            ws.ui.palette.push_query(s);
+                            ws.overlay_scroll_accum = 0.0;
+                        }
+                        _ => {}
                     }
-                    Key::Character(s) => {
-                        ws.ui.palette.query.push_str(s);
-                        ws.ui.palette.selected = 0;
-                    }
-                    _ => {}
                 }
             }
+            if let Some(q) = copy_query {
+                set_clipboard_text(&q);
+            }
+            if paste_into
+                && let Some(txt) = get_clipboard_text()
+                && let Some(ws) = self.windows.get_mut(&win_id)
+            {
+                ws.ui.palette.push_query(&txt);
+                ws.overlay_scroll_accum = 0.0;
+            }
             if let Some(cmd) = accepted_cmd {
-                match cmd {
-                    PaletteCommand::Builtin(a) => {
-                        self.execute_palette_action_in(win_id, a, event_loop)
-                    }
-                    PaletteCommand::Ghostty { action, .. } => {
-                        let _ = execute_ghostty_action(self, win_id, action, event_loop);
-                    }
-                    PaletteCommand::Custom(entry) => {
-                        let _ = execute_ghostty_action(self, win_id, &entry.action, event_loop);
-                    }
-                }
+                self.execute_palette_command(win_id, cmd, event_loop);
             }
             self.request_redraw_win(win_id);
             return true;
@@ -2832,57 +3178,148 @@ impl PhantomApp {
 
         if has_switcher {
             let mut accepted: Option<SwitcherTarget> = None;
+            let mut copy_query: Option<String> = None;
+            let mut paste_into = false;
             if let Some(ws) = self.windows.get_mut(&win_id) {
-                match &event.logical_key {
-                    Key::Named(NamedKey::Escape) => ws.ui.switcher.open = false,
-                    Key::Named(NamedKey::ArrowUp) => ws.ui.switcher.move_selection(-1),
-                    Key::Named(NamedKey::ArrowDown) => ws.ui.switcher.move_selection(1),
-                    Key::Named(NamedKey::Enter) => accepted = ws.ui.switcher.accept(),
-                    Key::Named(NamedKey::Backspace) => {
-                        ws.ui.switcher.query.pop();
-                        ws.ui.switcher.selected = 0;
+                let visible = ws.ui.overlay_visible_rows();
+                let close_shortcut = matches!(&event.logical_key, Key::Named(NamedKey::Escape))
+                    || (ctrl_emacs && matches!(unmod_str, Some("c" | "g" | "[")))
+                    || (primary && mods.shift_key() && unmod_str == Some("k"));
+                if close_shortcut {
+                    ws.ui.switcher.open = false;
+                    ws.ui.switcher.query_selected_all = false;
+                    ws.ime_preedit.clear();
+                    ws.ime_cursor = None;
+                    ws.window.set_ime_allowed(false);
+                    ws.window.set_ime_allowed(true);
+                    ws.overlay_scroll_accum = 0.0;
+                    ws.dragging_overlay_scrollbar = false;
+                } else if primary && !mods.shift_key() && !mods.alt_key() {
+                    match &event.logical_key {
+                        Key::Named(NamedKey::Backspace) => {
+                            ws.ui.switcher.clear_query();
+                            ws.overlay_scroll_accum = 0.0;
+                        }
+                        Key::Named(NamedKey::ArrowUp) => {
+                            ws.ui.switcher.jump_to_edge_in_view(false, visible);
+                        }
+                        Key::Named(NamedKey::ArrowDown) => {
+                            ws.ui.switcher.jump_to_edge_in_view(true, visible);
+                        }
+                        _ => match unmod_str {
+                            Some("a") => ws.ui.switcher.select_all_query(),
+                            Some("c") if !ws.ui.switcher.query.is_empty() => {
+                                copy_query = Some(ws.ui.switcher.query.clone());
+                            }
+                            Some("x") if !ws.ui.switcher.query.is_empty() => {
+                                copy_query = Some(ws.ui.switcher.query.clone());
+                                ws.ui.switcher.clear_query();
+                                ws.overlay_scroll_accum = 0.0;
+                            }
+                            Some("v") => paste_into = true,
+                            _ => {}
+                        },
                     }
-                    Key::Character(s) => {
-                        ws.ui.switcher.query.push_str(s);
-                        ws.ui.switcher.selected = 0;
+                } else if ctrl_emacs {
+                    match unmod_str {
+                        Some("n") => ws.ui.switcher.move_selection_in_view(1, visible),
+                        Some("p") => ws.ui.switcher.move_selection_in_view(-1, visible),
+                        Some("u") => {
+                            ws.ui.switcher.clear_query();
+                            ws.overlay_scroll_accum = 0.0;
+                        }
+                        Some("w") => {
+                            ws.ui.switcher.pop_query_word();
+                            ws.overlay_scroll_accum = 0.0;
+                        }
+                        Some("h") => {
+                            ws.ui.switcher.pop_query();
+                            ws.overlay_scroll_accum = 0.0;
+                        }
+                        Some("m" | "j") => {
+                            accepted = ws.ui.switcher.accept();
+                            ws.overlay_scroll_accum = 0.0;
+                            ws.dragging_overlay_scrollbar = false;
+                        }
+                        _ => {}
                     }
-                    _ => {}
-                }
-            }
-            if let Some(target) = accepted {
-                match target {
-                    SwitcherTarget::LocalPane(pid) => {
-                        if let Some(ws) = self.windows.get_mut(&win_id) {
-                            for (tidx, tab) in ws.ui.layout.tabs.iter_mut().enumerate() {
-                                let mut ids = Vec::new();
-                                tab.root.collect_panes(&mut ids);
-                                if ids.contains(&pid) {
-                                    tab.active_pane = pid;
-                                    ws.ui.layout.active_tab = tidx;
-                                    break;
+                } else {
+                    match &event.logical_key {
+                        Key::Named(NamedKey::Home) => {
+                            ws.ui.switcher.jump_to_edge_in_view(false, visible);
+                        }
+                        Key::Named(NamedKey::End) => {
+                            ws.ui.switcher.jump_to_edge_in_view(true, visible);
+                        }
+                        Key::Named(NamedKey::ArrowUp) if mods.alt_key() => {
+                            ws.ui
+                                .switcher
+                                .page_selection_in_view(-(visible as isize), visible);
+                        }
+                        Key::Named(NamedKey::ArrowDown) if mods.alt_key() => {
+                            ws.ui
+                                .switcher
+                                .page_selection_in_view(visible as isize, visible);
+                        }
+                        Key::Named(NamedKey::ArrowUp) => {
+                            ws.ui.switcher.move_selection_in_view(-1, visible);
+                        }
+                        Key::Named(NamedKey::ArrowDown) => {
+                            ws.ui.switcher.move_selection_in_view(1, visible);
+                        }
+                        Key::Named(NamedKey::Tab) => {
+                            let delta = if mods.shift_key() { -1 } else { 1 };
+                            ws.ui.switcher.move_selection_in_view(delta, visible);
+                        }
+                        Key::Named(NamedKey::PageUp) => {
+                            ws.ui
+                                .switcher
+                                .page_selection_in_view(-(visible as isize), visible);
+                        }
+                        Key::Named(NamedKey::PageDown) => {
+                            ws.ui
+                                .switcher
+                                .page_selection_in_view(visible as isize, visible);
+                        }
+                        Key::Named(NamedKey::Enter) => {
+                            accepted = ws.ui.switcher.accept();
+                            ws.overlay_scroll_accum = 0.0;
+                            ws.dragging_overlay_scrollbar = false;
+                        }
+                        Key::Named(NamedKey::Backspace) => {
+                            if ws.ime_preedit.is_empty() {
+                                if mods.alt_key() {
+                                    ws.ui.switcher.pop_query_word();
+                                } else {
+                                    ws.ui.switcher.pop_query();
                                 }
+                                ws.overlay_scroll_accum = 0.0;
                             }
                         }
-                    }
-                    SwitcherTarget::RemoteSession(sess) => {
-                        let pid = self.alloc_pane_id();
-                        if let Some(ws) = self.windows.get_mut(&win_id) {
-                            let raw = ws.ui.layout.new_tab(&sess.name);
-                            Self::remap_pane_in_layout(&mut ws.ui.layout, raw, pid);
+                        Key::Character(s)
+                            if !mods.super_key()
+                                && !mods.control_key()
+                                && !s.chars().all(|c| c.is_control()) =>
+                        {
+                            ws.ui.switcher.push_query(s);
+                            ws.overlay_scroll_accum = 0.0;
                         }
-                        self.spawn_local_pane(win_id, pid, false, None, None);
-                        self.attach_remote_session(win_id, pid, sess.session_id);
-                    }
-                    SwitcherTarget::SshHost(prof) => {
-                        let pid = self.alloc_pane_id();
-                        if let Some(ws) = self.windows.get_mut(&win_id) {
-                            let raw = ws.ui.layout.new_tab(&prof.name);
-                            Self::remap_pane_in_layout(&mut ws.ui.layout, raw, pid);
-                        }
-                        self.spawn_ssh_pane(win_id, pid, prof);
+                        _ => {}
                     }
                 }
-                self.sync_pane_grid_sizes(win_id);
+            }
+            if let Some(q) = copy_query {
+                set_clipboard_text(&q);
+            }
+            if paste_into
+                && let Some(txt) = get_clipboard_text()
+                && let Some(ws) = self.windows.get_mut(&win_id)
+            {
+                ws.ui.switcher.push_query(&txt);
+                ws.overlay_scroll_accum = 0.0;
+            }
+            if let Some(target) = accepted {
+                self.execute_switcher_target(win_id, target);
             }
             self.request_redraw_win(win_id);
             return true;
@@ -2890,33 +3327,100 @@ impl PhantomApp {
 
         if has_search {
             let mut need_refresh = false;
+            let mut copy_query: Option<String> = None;
+            let mut paste_into = false;
             if let Some(ws) = self.windows.get_mut(&win_id) {
-                match &event.logical_key {
-                    Key::Named(NamedKey::Escape) => ws.ui.search_bar.close_bar(),
-                    Key::Named(NamedKey::Enter) => {
-                        let step = if ws.modifiers.shift_key() {
-                            ws.ui.search_bar.step_prev().cloned()
-                        } else {
-                            ws.ui.search_bar.step_next().cloned()
-                        };
-                        if let Some(m) = step {
-                            let pid = ws.ui.layout.active_pane();
-                            if let Some(p) = ws.panes.get_mut(&pid) {
-                                let base = p.terminal.screen().viewport_base_abs_row();
-                                p.terminal.viewport_scroll = base.saturating_sub(m.abs_row);
+                let close_shortcut = matches!(&event.logical_key, Key::Named(NamedKey::Escape))
+                    || (ctrl_emacs && matches!(unmod_str, Some("c" | "g" | "[")));
+                if close_shortcut {
+                    ws.ui.search_bar.close_bar();
+                    ws.ime_preedit.clear();
+                    ws.ime_cursor = None;
+                    ws.window.set_ime_allowed(false);
+                    ws.window.set_ime_allowed(true);
+                } else if primary && !mods.shift_key() && !mods.alt_key() {
+                    match &event.logical_key {
+                        Key::Named(NamedKey::Backspace) => {
+                            ws.ui.search_bar.clear_query();
+                            need_refresh = true;
+                        }
+                        _ => match unmod_str {
+                            Some("a") => ws.ui.search_bar.select_all_query(),
+                            Some("c") if !ws.ui.search_bar.query.is_empty() => {
+                                copy_query = Some(ws.ui.search_bar.query.clone());
+                            }
+                            Some("x") if !ws.ui.search_bar.query.is_empty() => {
+                                copy_query = Some(ws.ui.search_bar.query.clone());
+                                ws.ui.search_bar.clear_query();
+                                need_refresh = true;
+                            }
+                            Some("v") => paste_into = true,
+                            _ => {}
+                        },
+                    }
+                } else if ctrl_emacs {
+                    match unmod_str {
+                        Some("u") => {
+                            ws.ui.search_bar.clear_query();
+                            need_refresh = true;
+                        }
+                        Some("w") => {
+                            ws.ui.search_bar.pop_query_word();
+                            need_refresh = true;
+                        }
+                        Some("h") => {
+                            ws.ui.search_bar.pop_query();
+                            need_refresh = true;
+                        }
+                        _ => {}
+                    }
+                } else {
+                    match &event.logical_key {
+                        Key::Named(NamedKey::Enter) => {
+                            let step = if mods.shift_key() {
+                                ws.ui.search_bar.step_prev().cloned()
+                            } else {
+                                ws.ui.search_bar.step_next().cloned()
+                            };
+                            if let Some(m) = step {
+                                let pid = ws.ui.layout.active_pane();
+                                if let Some(p) = ws.panes.get_mut(&pid) {
+                                    let base = p.terminal.screen().viewport_base_abs_row();
+                                    p.terminal.viewport_scroll = base.saturating_sub(m.abs_row);
+                                }
                             }
                         }
+                        Key::Named(NamedKey::Backspace) => {
+                            if ws.ime_preedit.is_empty() {
+                                if mods.alt_key() {
+                                    ws.ui.search_bar.pop_query_word();
+                                } else {
+                                    ws.ui.search_bar.pop_query();
+                                }
+                                need_refresh = true;
+                            }
+                        }
+                        Key::Character(s)
+                            if !mods.super_key()
+                                && !mods.control_key()
+                                && !s.chars().all(|c| c.is_control()) =>
+                        {
+                            ws.ui.search_bar.push_query(s);
+                            need_refresh = true;
+                        }
+                        _ => {}
                     }
-                    Key::Named(NamedKey::Backspace) => {
-                        ws.ui.search_bar.query.pop();
-                        need_refresh = true;
-                    }
-                    Key::Character(s) => {
-                        ws.ui.search_bar.query.push_str(s);
-                        need_refresh = true;
-                    }
-                    _ => {}
                 }
+            }
+            if let Some(q) = copy_query {
+                set_clipboard_text(&q);
+            }
+            if paste_into
+                && let Some(txt) = get_clipboard_text()
+                && let Some(ws) = self.windows.get_mut(&win_id)
+            {
+                ws.ui.search_bar.push_query(&txt);
+                need_refresh = true;
             }
             if need_refresh {
                 self.refresh_search_matches(win_id);
@@ -3028,15 +3532,28 @@ impl PhantomApp {
 
         // Enforce OSC 52 clipboard write policy & byte limit.
         if let Some(raw_bytes) = osc52_write {
-            let allow_write = matches!(
-                self.config.clipboard_write.trim().to_ascii_lowercase().as_str(),
-                "allow" | "true" | "ask"
-            );
-            if allow_write {
-                let decoded = base64_decode(&raw_bytes).unwrap_or(raw_bytes);
-                if decoded.len() <= self.config.clipboard_write_limit_bytes
-                    && let Ok(text) = String::from_utf8(decoded)
-                {
+            let policy = self.config.clipboard_write.trim().to_ascii_lowercase();
+            let decoded = base64_decode(&raw_bytes).unwrap_or(raw_bytes);
+            if decoded.len() <= self.config.clipboard_write_limit_bytes
+                && let Ok(text) = String::from_utf8(decoded)
+            {
+                let allowed = match policy.as_str() {
+                    "allow" | "true" => true,
+                    "ask" => {
+                        #[cfg(target_os = "macos")]
+                        {
+                            macos_menu::confirm_clipboard_dialog(
+                                "Allow clipboard write?",
+                                "A terminal program requested to write text to your clipboard.",
+                                &text,
+                            )
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        true
+                    }
+                    _ => false,
+                };
+                if allowed {
                     set_clipboard_text(&text);
                 }
             }
@@ -3044,10 +3561,23 @@ impl PhantomApp {
 
         // Enforce OSC 52 clipboard read policy.
         if let Some(sel) = osc52_read_sel {
-            let allow_read = matches!(
-                self.config.clipboard_read.trim().to_ascii_lowercase().as_str(),
-                "allow" | "true"
-            );
+            let policy = self.config.clipboard_read.trim().to_ascii_lowercase();
+            let allow_read = match policy.as_str() {
+                "allow" | "true" => true,
+                "ask" => {
+                    #[cfg(target_os = "macos")]
+                    {
+                        macos_menu::confirm_clipboard_dialog(
+                            "Allow clipboard read?",
+                            "A terminal program requested to read your clipboard.",
+                            "",
+                        )
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    false
+                }
+                _ => false,
+            };
             if allow_read
                 && let Some(text) = get_clipboard_text()
             {
@@ -3059,6 +3589,63 @@ impl PhantomApp {
                 {
                     Self::send_backend_bytes(&pane.backend, sync_conn, reply.as_bytes());
                 }
+            }
+        }
+
+        // Drain OSC 5522 Kitty Clipboard & tmux DCS 1000p events.
+        let (kitty_cb_events, tmux_events) = if let Some(ws) = self.windows.get_mut(&win_id)
+            && let Some(pane) = ws.panes.get_mut(&pane_id)
+        {
+            (
+                std::mem::take(&mut pane.terminal.pending_kitty_clipboard),
+                std::mem::take(&mut pane.terminal.pending_tmux_events),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        for ev in kitty_cb_events {
+            use phantom_vt::protocols::KittyClipboardEvent;
+            match ev {
+                KittyClipboardEvent::WriteData { mime, data, .. }
+                    if mime.as_deref().is_some_and(|m| m.starts_with("text/"))
+                        && matches!(
+                            self.config.clipboard_write.trim().to_ascii_lowercase().as_str(),
+                            "allow" | "true"
+                        )
+                        && data.len() <= self.config.clipboard_write_limit_bytes =>
+                {
+                    if let Ok(s) = String::from_utf8(data) {
+                        set_clipboard_text(&s);
+                    }
+                }
+                KittyClipboardEvent::Read { id, .. }
+                    if matches!(
+                        self.config.clipboard_read.trim().to_ascii_lowercase().as_str(),
+                        "allow" | "true"
+                    ) =>
+                {
+                    if let Some(text) = get_clipboard_text() {
+                        let b64 = base64_encode(text.as_bytes());
+                        let id_part = id.map(|v| format!(";id={v}")).unwrap_or_default();
+                        let reply = format!("\x1b]5522;type=rdata;mime=text/plain{id_part};{b64}\x1b\\");
+                        let sync_conn = self.sync_conn.as_ref();
+                        if let Some(ws) = self.windows.get(&win_id)
+                            && let Some(pane) = ws.panes.get(&pane_id)
+                        {
+                            Self::send_backend_bytes(&pane.backend, sync_conn, reply.as_bytes());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        for tev in tmux_events {
+            if let phantom_vt::tmux::TmuxEvent::WindowRenamed { name, .. } = tev
+                && !custom_title
+                && let Some(ws) = self.windows.get(&win_id)
+            {
+                ws.window
+                    .set_title(&format_window_title(&name, ws.bell_title_marker));
             }
         }
 
@@ -3162,10 +3749,13 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
             if let Some(menu) = &self.mac_menu {
                 menu.sync_key_equivalents(&self.keybind_state, self.config.keybinds_cleared);
             }
+            let globals = self.keybind_state.global_bindings();
+            self.global_hotkeys.sync_bindings(&globals, &self.proxy);
         }
 
         if !self.initial_window_created {
             self.initial_window_created = true;
+            self.ipc_socket_path = ipc::start_ipc_server(self.proxy.clone());
             let force_open = matches!(
                 self.startup_action.as_deref(),
                 Some("new_window" | "new_tab" | "toggle_quick_terminal")
@@ -3342,6 +3932,20 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
                     self.shutdown_and_exit(event_loop);
                 }
             }
+            AppEvent::IpcAction(action) | AppEvent::GlobalHotkey(action) => {
+                if let Some(wid) = self.active_window.or_else(|| self.window_order.last().copied())
+                {
+                    let _ = execute_ghostty_action(self, wid, &action, event_loop);
+                } else if action == "new_window" || action == "toggle_quick_terminal" {
+                    if let Some(wid) = self.create_window_internal(event_loop, None, None, false)
+                        && action == "toggle_quick_terminal"
+                    {
+                        self.toggle_quick_terminal_in(wid);
+                    }
+                } else if action == "quit" {
+                    self.shutdown_and_exit(event_loop);
+                }
+            }
             AppEvent::Redraw => {
                 for ws in self.windows.values() {
                     ws.window.request_redraw();
@@ -3361,12 +3965,16 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
         }
         match event {
             WindowEvent::CloseRequested => self.request_close_window(window_id, event_loop),
+            WindowEvent::Destroyed => self.close_window_now(window_id, event_loop),
             WindowEvent::Focused(f) => {
                 let mut hide_quick = false;
                 let sync_conn = self.sync_conn.as_ref();
                 if let Some(ws) = self.windows.get_mut(&window_id) {
                     let changed = ws.focused != f;
                     ws.focused = f;
+                    if let Some(r) = &mut ws.renderer {
+                        r.set_shader_focus(f);
+                    }
                     if f {
                         self.active_window = Some(window_id);
                         ws.bell_title_marker = false;
@@ -3492,6 +4100,19 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
                 ws.window.request_redraw();
                 animating = true;
             }
+            let dt_ms = (dt * 1000.0).round() as u32;
+            let mut kitty_anim = false;
+            for pane in ws.panes.values_mut() {
+                if pane.terminal.graphics.tick_animations(dt_ms) {
+                    kitty_anim = true;
+                } else if pane.terminal.graphics.has_active_animations() {
+                    animating = true;
+                }
+            }
+            if kitty_anim {
+                ws.window.request_redraw();
+                animating = true;
+            }
             if let Some(sync_dl) = ws.sync_output_deadline {
                 if now >= sync_dl {
                     ws.sync_output_deadline = None;
@@ -3566,15 +4187,15 @@ impl PhantomApp {
                     ws.ime_preedit.clear();
                     ws.ime_cursor = None;
                     if ws.ui.palette.open {
-                        ws.ui.palette.query.push_str(&text);
-                        ws.ui.palette.selected = 0;
+                        ws.ui.palette.push_query(&text);
+                        ws.overlay_scroll_accum = 0.0;
                         1
                     } else if ws.ui.switcher.open {
-                        ws.ui.switcher.query.push_str(&text);
-                        ws.ui.switcher.selected = 0;
+                        ws.ui.switcher.push_query(&text);
+                        ws.overlay_scroll_accum = 0.0;
                         1
                     } else if ws.ui.search_bar.open {
-                        ws.ui.search_bar.query.push_str(&text);
+                        ws.ui.search_bar.push_query(&text);
                         2
                     } else {
                         0
@@ -3627,6 +4248,15 @@ impl PhantomApp {
             None => return,
         };
         let mods = self.keybind_state.apply_remaps(raw_mods);
+        if let Some(ws) = self.windows.get_mut(&win_id)
+            && ws.ui.inspector.open
+        {
+            let trig = format_ghostty_trigger(mods, &event.logical_key)
+                .unwrap_or_else(|| format!("{:?}", event.logical_key));
+            ws.ui
+                .inspector
+                .push_keyboard_event(format!("{kind:?} {trig}"));
+        }
         if event.logical_key == Key::Named(NamedKey::Alt)
             && let Some(ws) = self.windows.get_mut(&win_id)
         {
@@ -3638,14 +4268,21 @@ impl PhantomApp {
             }
         }
 
+        if has_overlay {
+            if matches!(kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                if self.handle_overlay_key(win_id, mods, event, event_loop) {
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+
         if kind == KeyEventKind::Press {
             if self.config.mouse_hide_while_typing
                 && let Some(ws) = self.windows.get(&win_id)
             {
                 ws.window.set_cursor_visible(false);
-            }
-            if has_overlay && self.handle_overlay_key(win_id, event, event_loop) {
-                return;
             }
             if self.try_dispatch_config_keybind(win_id, mods, event, event_loop) {
                 return;
@@ -3841,10 +4478,31 @@ impl PhantomApp {
         event: &winit::event::KeyEvent,
         event_loop: &ActiveEventLoop,
     ) -> bool {
-        let Some(trigger) = format_ghostty_trigger(mods, &event.logical_key) else {
-            return false;
+        let mut candidates: Vec<String> = Vec::with_capacity(4);
+        let mut push_unique = |t: Option<String>| {
+            if let Some(s) = t
+                && !candidates.contains(&s)
+            {
+                candidates.push(s);
+            }
         };
-        let rule = match self.keybind_state.match_trigger(&trigger) {
+        push_unique(format_physical_trigger(mods, event.physical_key));
+        push_unique(format_ghostty_trigger(mods, &event.logical_key));
+        push_unique(format_ghostty_trigger(mods, &event.key_without_modifiers()));
+        if mods.shift_key()
+            && matches!(
+                &event.logical_key,
+                Key::Character(s)
+                    if s.chars().count() == 1
+                        && !s.chars().next().is_some_and(char::is_alphanumeric)
+            )
+        {
+            push_unique(format_ghostty_trigger(
+                mods - ModifiersState::SHIFT,
+                &event.logical_key,
+            ));
+        }
+        let rule = match self.keybind_state.match_trigger_candidates(&candidates) {
             KeybindMatch::PendingSequence => return true,
             KeybindMatch::Rule(r) => r,
             KeybindMatch::None => return false,
@@ -3885,23 +4543,122 @@ impl PhantomApp {
         Some((mode, pane.terminal.modes.mouse_sgr))
     }
 
-    fn handle_cursor_moved(&mut self, win_id: WindowId, mx: f32, my: f32) {
-        let (prev_sash, prev_sb, selecting, mods, active_btn) = match self.windows.get_mut(&win_id) {
-            Some(ws) => {
-                ws.mouse_pos = (mx, my);
-                if self.config.mouse_hide_while_typing {
-                    ws.window.set_cursor_visible(true);
-                }
-                (
-                    ws.dragging_sash,
-                    ws.dragging_scrollbar,
-                    ws.selecting,
-                    ws.modifiers,
-                    ws.active_mouse_button,
-                )
+    fn execute_palette_command(
+        &mut self,
+        win_id: WindowId,
+        cmd: PaletteCommand,
+        event_loop: &ActiveEventLoop,
+    ) {
+        match cmd {
+            PaletteCommand::Builtin(a) => self.execute_palette_action_in(win_id, a, event_loop),
+            PaletteCommand::Ghostty { action, .. } => {
+                let _ = execute_ghostty_action(self, win_id, action, event_loop);
             }
-            None => return,
-        };
+            PaletteCommand::Custom(entry) => {
+                let _ = execute_ghostty_action(self, win_id, &entry.action, event_loop);
+            }
+        }
+    }
+
+    fn execute_switcher_target(&mut self, win_id: WindowId, target: SwitcherTarget) {
+        match target {
+            SwitcherTarget::LocalPane(pid) => {
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    for (tidx, tab) in ws.ui.layout.tabs.iter_mut().enumerate() {
+                        let mut ids = Vec::new();
+                        tab.root.collect_panes(&mut ids);
+                        if ids.contains(&pid) {
+                            tab.active_pane = pid;
+                            ws.ui.layout.active_tab = tidx;
+                            break;
+                        }
+                    }
+                }
+            }
+            SwitcherTarget::RemoteSession(sess) => {
+                let pid = self.alloc_pane_id();
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    let raw = ws.ui.layout.new_tab(&sess.name);
+                    Self::remap_pane_in_layout(&mut ws.ui.layout, raw, pid);
+                }
+                self.spawn_local_pane(win_id, pid, false, None, None);
+                self.attach_remote_session(win_id, pid, sess.session_id);
+            }
+            SwitcherTarget::SshHost(prof) => {
+                let pid = self.alloc_pane_id();
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    let raw = ws.ui.layout.new_tab(&prof.name);
+                    Self::remap_pane_in_layout(&mut ws.ui.layout, raw, pid);
+                }
+                self.spawn_ssh_pane(win_id, pid, prof);
+            }
+        }
+        self.sync_pane_grid_sizes(win_id);
+    }
+
+    fn handle_cursor_moved(&mut self, win_id: WindowId, mx: f32, my: f32) {
+        let (prev_sash, prev_sb, dragging_overlay_sb, overlay_open, selecting, mods, active_btn) =
+            match self.windows.get_mut(&win_id) {
+                Some(ws) => {
+                    ws.mouse_pos = (mx, my);
+                if let Some(r) = &mut ws.renderer {
+                    let down = if ws.active_mouse_button.is_some() { 1.0 } else { 0.0 };
+                    r.set_shader_mouse(mx, my, if down > 0.0 { mx } else { 0.0 }, if down > 0.0 { my } else { 0.0 });
+                }
+                    if self.config.mouse_hide_while_typing {
+                        ws.window.set_cursor_visible(true);
+                    }
+                    (
+                        ws.dragging_sash,
+                        ws.dragging_scrollbar,
+                        ws.dragging_overlay_scrollbar,
+                        ws.ui.palette.open || ws.ui.switcher.open,
+                        ws.selecting,
+                        ws.modifiers,
+                        ws.active_mouse_button,
+                    )
+                }
+                None => return,
+            };
+
+        if dragging_overlay_sb {
+            if let Some(ws) = self.windows.get_mut(&win_id)
+                && let Some(target) = ws.ui.overlay_scrollbar_target(my)
+            {
+                let visible = ws.ui.overlay_visible_rows();
+                if ws.ui.palette.open {
+                    let unified =
+                        ws.ui.palette.show_all_entries || !ws.ui.palette.custom_entries.is_empty();
+                    ws.ui.palette.set_scroll_offset(target, unified, visible);
+                } else if ws.ui.switcher.open {
+                    ws.ui.switcher.set_scroll_offset(target, visible);
+                }
+                ws.window.request_redraw();
+            }
+            return;
+        }
+
+        if overlay_open {
+            if let Some(ws) = self.windows.get_mut(&win_id)
+                && let Some(OverlayListHit::Item(idx)) = ws.ui.hit_test_overlay_list(mx, my)
+            {
+                let changed = if ws.ui.palette.open {
+                    let c = ws.ui.palette.selected != idx;
+                    ws.ui.palette.selected = idx;
+                    c
+                } else if ws.ui.switcher.open {
+                    let c = ws.ui.switcher.selected != idx;
+                    ws.ui.switcher.selected = idx;
+                    c
+                } else {
+                    false
+                };
+                if changed {
+                    ws.window.request_redraw();
+                }
+            }
+            return;
+        }
 
         if let Some(sash_idx) = prev_sash {
             if let Some(ws) = self.windows.get_mut(&win_id) {
@@ -3973,12 +4730,20 @@ impl PhantomApp {
         // Hover link detection (OSC 8 + plain URLs).
         let allow_osc8 = self.config.link_osc8;
         let allow_url = self.config.link_url;
+        let custom_links = self.config.custom_links.clone();
         let cell_opt = self.hit_test_cell(win_id, mx, my);
         let (new_hid, new_url) = if let Some((col, row, _)) = cell_opt
             && (allow_osc8 || allow_url)
             && let Some(pane) = self.active_pane_mut_in(win_id)
         {
-            detect_link_at(&mut pane.terminal, col, row, allow_osc8, allow_url)
+            detect_link_at_with_rules(
+                &mut pane.terminal,
+                col,
+                row,
+                allow_osc8,
+                allow_url,
+                &custom_links,
+            )
         } else {
             (None, None)
         };
@@ -4011,15 +4776,21 @@ impl PhantomApp {
 
         if state == ElementState::Released {
             let mut was_dragging_sash = false;
+            let mut overlay_open = false;
             let was_selecting = self.windows.get_mut(&win_id).is_some_and(|ws| {
                 was_dragging_sash = ws.dragging_sash.take().is_some();
                 ws.dragging_scrollbar = None;
+                ws.dragging_overlay_scrollbar = false;
                 ws.active_mouse_button = None;
+                overlay_open = ws.ui.palette.open || ws.ui.switcher.open;
                 std::mem::replace(&mut ws.selecting, false)
             });
             if was_dragging_sash {
                 self.sync_pane_grid_sizes(win_id);
                 self.request_redraw_win(win_id);
+            }
+            if overlay_open {
+                return;
             }
             if let Some((mode, sgr)) = self.should_report_mouse(win_id, mods)
                 && let Some((col, row, _)) = self.hit_test_cell(win_id, mx, my)
@@ -4075,6 +4846,100 @@ impl PhantomApp {
             }
             self.request_redraw_win(win_id);
             return;
+        }
+
+        // Command palette / session switcher clicks, scrollbar drag, and outside dismiss.
+        let overlay_hit = self
+            .windows
+            .get(&win_id)
+            .and_then(|ws| ws.ui.hit_test_overlay_list(mx, my));
+        if let Some(hit) = overlay_hit {
+            match hit {
+                OverlayListHit::Scrollbar(target) if button == MouseButton::Left => {
+                    if let Some(ws) = self.windows.get_mut(&win_id) {
+                        let visible = ws.ui.overlay_visible_rows();
+                        if ws.ui.palette.open {
+                            let unified = ws.ui.palette.show_all_entries
+                                || !ws.ui.palette.custom_entries.is_empty();
+                            ws.ui.palette.set_scroll_offset(target, unified, visible);
+                        } else if ws.ui.switcher.open {
+                            ws.ui.switcher.set_scroll_offset(target, visible);
+                        }
+                        ws.dragging_overlay_scrollbar = true;
+                        ws.window.request_redraw();
+                    }
+                }
+                OverlayListHit::Item(idx) if button == MouseButton::Left => {
+                    let mut accepted_cmd: Option<PaletteCommand> = None;
+                    let mut accepted_target: Option<SwitcherTarget> = None;
+                    if let Some(ws) = self.windows.get_mut(&win_id) {
+                        if ws.ui.palette.open {
+                            let unified = ws.ui.palette.show_all_entries
+                                || !ws.ui.palette.custom_entries.is_empty();
+                            ws.ui.palette.selected = idx;
+                            accepted_cmd = if unified {
+                                ws.ui.palette.accept_command()
+                            } else {
+                                ws.ui.palette.accept().map(PaletteCommand::Builtin)
+                            };
+                        } else if ws.ui.switcher.open {
+                            ws.ui.switcher.selected = idx;
+                            accepted_target = ws.ui.switcher.accept();
+                        }
+                        ws.overlay_scroll_accum = 0.0;
+                        ws.dragging_overlay_scrollbar = false;
+                    }
+                    if let Some(cmd) = accepted_cmd {
+                        self.execute_palette_command(win_id, cmd, event_loop);
+                    } else if let Some(target) = accepted_target {
+                        self.execute_switcher_target(win_id, target);
+                    }
+                    self.request_redraw_win(win_id);
+                }
+                OverlayListHit::Card | OverlayListHit::Scrollbar(_) | OverlayListHit::Item(_) => {}
+                OverlayListHit::Outside => {
+                    if let Some(ws) = self.windows.get_mut(&win_id) {
+                        ws.ui.palette.open = false;
+                        ws.ui.switcher.open = false;
+                        ws.overlay_scroll_accum = 0.0;
+                        ws.dragging_overlay_scrollbar = false;
+                        ws.window.request_redraw();
+                    }
+                }
+            }
+            return;
+        }
+
+        // Interactive 4-tab Terminal Inspector clicks.
+        if button == MouseButton::Left
+            && let Some(hit) = self
+                .windows
+                .get(&win_id)
+                .and_then(|ws| ws.ui.hit_test_inspector(mx, my))
+        {
+            match hit {
+                InspectorHit::Tab(tab) => {
+                    if let Some(ws) = self.windows.get_mut(&win_id) {
+                        ws.ui.inspector.select_tab(tab);
+                        ws.window.request_redraw();
+                    }
+                    return;
+                }
+                InspectorHit::Close => {
+                    if let Some(ws) = self.windows.get_mut(&win_id) {
+                        ws.ui.inspector.open = false;
+                        ws.ui.inspector_open = false;
+                        for pane in ws.panes.values_mut() {
+                            pane.terminal.inspector_recording = false;
+                        }
+                        ws.window.request_redraw();
+                    }
+                    self.sync_menu_checks(win_id);
+                    return;
+                }
+                InspectorHit::Panel => return,
+                InspectorHit::Outside => {}
+            }
         }
 
         if button == MouseButton::Left {
@@ -4364,6 +5229,65 @@ impl PhantomApp {
     }
 
     fn handle_mouse_wheel(&mut self, win_id: WindowId, delta: MouseScrollDelta) {
+        if let Some(ws) = self.windows.get_mut(&win_id)
+            && ws.ui.inspector.open
+            && matches!(
+                ws.ui.hit_test_inspector(ws.mouse_pos.0, ws.mouse_pos.1),
+                Some(InspectorHit::Panel | InspectorHit::Tab(_) | InspectorHit::Close)
+            )
+        {
+            let steps = match delta {
+                MouseScrollDelta::LineDelta(_, y) => (-y * 2.0).round() as isize,
+                MouseScrollDelta::PixelDelta(pos) => (-(pos.y as f32) / 18.0).round() as isize,
+            };
+            if steps != 0 {
+                ws.ui.inspector_scroll(steps);
+                ws.window.request_redraw();
+            }
+            return;
+        }
+        if let Some(ws) = self.windows.get_mut(&win_id)
+            && (ws.ui.palette.open || ws.ui.switcher.open)
+        {
+            let scale = ws.window.scale_factor() as f32;
+            let visible = ws.ui.overlay_visible_rows();
+            // winit reports negative y for downward scrolling; positive steps advance scroll_offset.
+            let steps = match delta {
+                MouseScrollDelta::LineDelta(_, y) => {
+                    let s = (-y * 2.0).round() as isize;
+                    if s == 0 && y != 0.0 {
+                        if y < 0.0 { 1 } else { -1 }
+                    } else {
+                        s
+                    }
+                }
+                MouseScrollDelta::PixelDelta(pos) => {
+                    let step_px = (24.0 * scale).max(16.0);
+                    ws.overlay_scroll_accum -= pos.y as f32;
+                    let s = (ws.overlay_scroll_accum / step_px).trunc() as isize;
+                    ws.overlay_scroll_accum -= (s as f32) * step_px;
+                    s
+                }
+            };
+            if steps != 0 {
+                let changed = if ws.ui.palette.open {
+                    let unified =
+                        ws.ui.palette.show_all_entries || !ws.ui.palette.custom_entries.is_empty();
+                    if unified {
+                        ws.ui.palette.scroll_items_by(steps, visible)
+                    } else {
+                        ws.ui.palette.scroll_by(steps, visible)
+                    }
+                } else {
+                    ws.ui.switcher.scroll_by(steps, visible)
+                };
+                if !changed {
+                    ws.overlay_scroll_accum = 0.0;
+                }
+                ws.window.request_redraw();
+            }
+            return;
+        }
         let (mx, my, mods) = match self.windows.get(&win_id) {
             Some(ws) => (ws.mouse_pos.0, ws.mouse_pos.1, ws.modifiers),
             None => return,
@@ -4467,20 +5391,29 @@ impl PhantomApp {
         if ws.ui.palette.open || ws.ui.switcher.open {
             let pw = (540.0 * scale).min(vw * 0.9);
             let px = (vw - pw) * 0.5;
+            let py = content_y + 28.0 * scale;
+            let header_text_len = if ws.ui.palette.open {
+                "> ".len() + ws.ui.palette.query.chars().count()
+            } else {
+                "Switch Session / SSH: ".len() + ws.ui.switcher.query.chars().count()
+            };
+            let offset_x = (header_text_len as f32 * 8.4 * scale).min((pw - 48.0 * scale).max(0.0));
             return Some((
-                px + 14.0 * scale,
-                content_y + 38.0 * scale,
-                180.0 * scale,
+                px + 14.0 * scale + offset_x,
+                py + 10.0 * scale,
+                120.0 * scale,
                 22.0 * scale,
             ));
         }
         if ws.ui.search_bar.open {
-            let bw = (360.0 * scale).min(vw * 0.85);
+            let bw = (380.0 * scale).min(vw * 0.85);
             let bx = vw - ws.ui.safe_insets.right - bw - 14.0 * scale;
+            let offset_x = (ws.ui.search_bar.query.chars().count() as f32 * 7.8 * scale)
+                .min((bw - 140.0 * scale).max(0.0));
             return Some((
-                bx + 12.0 * scale,
-                content_y + 18.0 * scale,
-                180.0 * scale,
+                bx + 86.0 * scale + offset_x,
+                content_y + 15.0 * scale,
+                120.0 * scale,
                 22.0 * scale,
             ));
         }
@@ -4734,7 +5667,7 @@ impl PhantomApp {
             }
             let box_w = (text_w + pad_x * 2.0).max(20.0 * scale);
             let box_h = ah.max(px_size * 1.35);
-            let box_y = if is_overlay { ay + 24.0 * scale } else { ay };
+            let box_y = ay;
             let box_x = ax.min(((vw as f32) - box_w - 4.0 * scale).max(0.0));
             draw_list.rects.push(UiRectInstance {
                 rect: [box_x, box_y, box_w, box_h],

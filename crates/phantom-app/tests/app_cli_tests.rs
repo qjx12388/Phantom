@@ -3,7 +3,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use phantom_app::cli::{CliOutcome, run_cli_args};
 use phantom_app::{format_window_title, select_spawn_command};
-use phantom_app::keybinds::{KeybindMatch, KeybindState, normalize_trigger_token, triggers_equal};
+use phantom_app::keybinds::{
+    KeybindMatch, KeybindState, format_shortcut_display, normalize_trigger_token, triggers_equal,
+};
 use phantom_app::util::{
     base64_decode, base64_encode, build_render_style_options, decode_input_entry, detect_link_at,
     find_url_at_col, is_unsafe_paste, map_pointer_shape, parse_codepoint_map, parse_osc7_cwd,
@@ -528,5 +530,130 @@ fn keybind_menu_sync_window_title_and_pty_secure_input() {
             phantom_pty::LocalPty::spawn(Some("/bin/sh"), &[], 80, 24, &[], false).unwrap();
         assert!(!pty.is_password_input_active());
         let _ = pty.kill();
+    }
+}
+
+#[test]
+fn macos_shortcut_formatting_action_map_and_candidate_matching() {
+    assert_eq!(format_shortcut_display("super+k", true), "⌘K");
+    assert_eq!(format_shortcut_display("alt+super+w", true), "⌥⌘W");
+    assert_eq!(format_shortcut_display("alt+shift+super+w", true), "⌥⇧⌘W");
+    assert_eq!(format_shortcut_display("ctrl+super+f", true), "⌃⌘F");
+    assert_eq!(format_shortcut_display("shift+super+[", true), "⇧⌘[");
+    assert_eq!(format_shortcut_display("super++", true), "⌘+");
+    assert_eq!(format_shortcut_display("shift+super+enter", true), "⇧⌘↩");
+    assert_eq!(format_shortcut_display("ctrl+shift+p", false), "Ctrl+Shift+P");
+
+    let cfg = Config::default();
+    let mut kb = KeybindState::default();
+    kb.rebuild_from_config(&cfg);
+    let map = kb.action_shortcuts_map(true, false);
+    assert_eq!(map.get("clear_screen").map(String::as_str), Some("⌘K"));
+    assert_eq!(map.get("close_tab:this").map(String::as_str), Some("⌥⌘W"));
+    assert_eq!(map.get("close_surface").map(String::as_str), Some("⌘W"));
+    assert_eq!(map.get("toggle_fullscreen").map(String::as_str), Some("⌃⌘F"));
+    assert_eq!(map.get("end_search").map(String::as_str), Some("⇧⌘F"));
+    assert_eq!(map.get("session_switcher").map(String::as_str), Some("⇧⌘K"));
+
+    // Explicit unbind removes the shortcut label instead of falling back.
+    let mut unbound = Config::default();
+    apply_ghostty_config_str("keybind = super+k=unbind\n", &mut unbound);
+    kb.rebuild_from_config(&unbound);
+    let unbound_map = kb.action_shortcuts_map(true, false);
+    assert!(!unbound_map.contains_key("clear_screen"));
+
+    // keybind = clear drops all defaults including session_switcher.
+    let mut cleared = Config::default();
+    apply_ghostty_config_str("keybind = clear\n", &mut cleared);
+    kb.rebuild_from_config(&cleared);
+    assert!(kb.action_shortcuts_map(true, true).is_empty());
+
+    // Multi-candidate matching handles macOS Option/Shift logical key distortion.
+    kb.rebuild_from_config(&cfg);
+    match kb.match_trigger_candidates(&["alt+super+∑".into(), "alt+super+w".into()]) {
+        KeybindMatch::Rule(r) => assert_eq!(r.action, "close_tab:this"),
+        other => panic!("expected close_tab:this, got {other:?}"),
+    }
+    match kb.match_trigger_candidates(&["shift+super+{".into(), "shift+super+[".into()]) {
+        KeybindMatch::Rule(r) => assert_eq!(r.action, "previous_tab"),
+        other => panic!("expected previous_tab, got {other:?}"),
+    }
+    match kb.match_trigger_candidates(&[
+        "shift+super++".into(),
+        "shift+super+=".into(),
+        "super++".into(),
+    ]) {
+        KeybindMatch::Rule(r) => assert_eq!(r.action, "increase_font_size:1"),
+        other => panic!("expected increase_font_size:1, got {other:?}"),
+    }
+}
+
+#[test]
+fn physical_global_keybinds_custom_links_and_cli_diagnostics_action() {
+    use phantom_app::keybinds::format_physical_trigger;
+    use phantom_app::util::find_custom_link_at_col;
+    use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+
+    let mut cfg = Config::default();
+    apply_ghostty_config_str(
+        "keybind = global:ctrl+grave_accent=toggle_quick_terminal\nkeybind = physical:super+key_k=clear_screen\n",
+        &mut cfg,
+    );
+    let mut kb = KeybindState::default();
+    kb.rebuild_from_config(&cfg);
+    assert_eq!(
+        kb.global_bindings(),
+        vec![("ctrl+grave_accent".into(), "toggle_quick_terminal".into())]
+    );
+    assert_eq!(
+        format_physical_trigger(ModifiersState::SUPER, PhysicalKey::Code(KeyCode::KeyK)),
+        Some("physical:super+k".into())
+    );
+    assert_eq!(normalize_trigger_token("physical:super+key_k"), "physical:super+k");
+    match kb.match_trigger("physical:super+k") {
+        KeybindMatch::Rule(r) => assert_eq!(r.action, "clear_screen"),
+        other => panic!("expected clear_screen for physical:super+k, got {other:?}"),
+    }
+
+    // Custom regex link matching (Ghostty `link = <regex>`).
+    let rules = vec![r"#[0-9]+".to_owned()];
+    assert_eq!(
+        find_custom_link_at_col("fix issue #1234 today", 12, &rules).as_deref(),
+        Some("#1234")
+    );
+    assert_eq!(find_custom_link_at_col("fix issue #1234 today", 2, &rules), None);
+
+    // +diagnostics CLI command succeeds and prints config & table counts.
+    match run_cli_args(&["+diagnostics".into()]) {
+        CliOutcome::Exit { code, stdout, .. } => {
+            assert_eq!(code, 0);
+            assert!(stdout.contains("Known config keys:"));
+            assert!(stdout.contains("Known actions:"));
+        }
+        other => panic!("unexpected +diagnostics outcome: {other:?}"),
+    }
+
+    // +action without arg returns non-zero error.
+    match run_cli_args(&["+action".into()]) {
+        CliOutcome::Exit { code, stderr, .. } => {
+            assert_ne!(code, 0);
+            assert!(stderr.contains("usage:"));
+        }
+        other => panic!("unexpected +action outcome: {other:?}"),
+    }
+
+    // -e with embedded single & double quotes roundtrips losslessly via parse_command_line.
+    let raw_cmd = "printf 'hello world'; echo \"ok\"";
+    match run_cli_args(&["-e".into(), "/bin/sh".into(), "-c".into(), raw_cmd.into()]) {
+        CliOutcome::Run {
+            exec_command: Some(joined),
+            ..
+        } => {
+            assert_eq!(
+                phantom_app::util::parse_command_line(&joined),
+                vec!["/bin/sh", "-c", raw_cmd]
+            );
+        }
+        other => panic!("unexpected -e outcome: {other:?}"),
     }
 }

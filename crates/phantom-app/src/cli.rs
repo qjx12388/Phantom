@@ -536,27 +536,113 @@ fn handle_plus_command(
                 stderr: String::new(),
             }
         }
-        "new-window" => CliOutcome::Run {
-            opts,
-            ghostty_args,
-            exec_command: None,
-            startup_action: Some("new_window".to_owned()),
-            bench_vt: false,
-        },
-        "new-tab" => CliOutcome::Run {
-            opts,
-            ghostty_args,
-            exec_command: None,
-            startup_action: Some("new_tab".to_owned()),
-            bench_vt: false,
-        },
-        "toggle-quick-terminal" => CliOutcome::Run {
-            opts,
-            ghostty_args,
-            exec_command: None,
-            startup_action: Some("toggle_quick_terminal".to_owned()),
-            bench_vt: false,
-        },
+        "action" => {
+            let Some(action) = sub_args.first() else {
+                return exit_err("usage: phantom +action <action-name[:arg]>\n");
+            };
+            if crate::ipc::try_send_action(action) {
+                CliOutcome::Exit {
+                    code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }
+            } else {
+                CliOutcome::Run {
+                    opts,
+                    ghostty_args,
+                    exec_command: None,
+                    startup_action: Some(action.to_owned()),
+                    bench_vt: false,
+                }
+            }
+        }
+        "diagnostics" => {
+            let cfg_path = Config::resolve_active_config_path(opts.config_path.as_deref());
+            let mut out = format!(
+                "{}\nOS: {} ({})\nConfig path: {} ({})\nIPC socket: ",
+                format_version().trim_end(),
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                cfg_path.display(),
+                if cfg_path.exists() { "present" } else { "missing" },
+            );
+            #[cfg(unix)]
+            out.push_str(&format!("{}\n", crate::ipc::ipc_socket_path().display()));
+            #[cfg(not(unix))]
+            out.push_str("unsupported\n");
+            let cfg_status = if cfg_path.exists() {
+                let errs = validate_config_file(&cfg_path);
+                if errs.is_empty() {
+                    "ok".to_owned()
+                } else {
+                    format!("{} issue(s): {}", errs.len(), errs.join("; "))
+                }
+            } else {
+                "using defaults".to_owned()
+            };
+            out.push_str(&format!(
+                "Config validation: {cfg_status}\nDefault keybinds: {}\nKnown config keys: {}\nKnown actions: {}\n",
+                GHOSTTY_DEFAULT_KEYBINDS.len(),
+                GHOSTTY_KNOWN_KEYS.len(),
+                GHOSTTY_KNOWN_ACTIONS.len(),
+            ));
+            CliOutcome::Exit {
+                code: 0,
+                stdout: out,
+                stderr: String::new(),
+            }
+        }
+        "new-window" => {
+            if crate::ipc::try_send_action("new_window") {
+                CliOutcome::Exit {
+                    code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }
+            } else {
+                CliOutcome::Run {
+                    opts,
+                    ghostty_args,
+                    exec_command: None,
+                    startup_action: Some("new_window".to_owned()),
+                    bench_vt: false,
+                }
+            }
+        }
+        "new-tab" => {
+            if crate::ipc::try_send_action("new_tab") {
+                CliOutcome::Exit {
+                    code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }
+            } else {
+                CliOutcome::Run {
+                    opts,
+                    ghostty_args,
+                    exec_command: None,
+                    startup_action: Some("new_tab".to_owned()),
+                    bench_vt: false,
+                }
+            }
+        }
+        "toggle-quick-terminal" => {
+            if crate::ipc::try_send_action("toggle_quick_terminal") {
+                CliOutcome::Exit {
+                    code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                }
+            } else {
+                CliOutcome::Run {
+                    opts,
+                    ghostty_args,
+                    exec_command: None,
+                    startup_action: Some("toggle_quick_terminal".to_owned()),
+                    bench_vt: false,
+                }
+            }
+        }
         other => exit_err(&format!(
             "unknown command '+{other}' (run 'phantom +help' for available commands)\n"
         )),
@@ -651,7 +737,11 @@ fn scan_font_dir(dir: &Path, out: &mut BTreeSet<String>, depth: usize) {
 fn join_command_args(args: &[String]) -> String {
     args.iter()
         .map(|a| {
-            if a.contains(char::is_whitespace) || a.contains('"') {
+            if a.contains(char::is_whitespace)
+                || a.contains('"')
+                || a.contains('\'')
+                || a.contains('\\')
+            {
                 format!("'{}'", a.replace('\'', "'\\''"))
             } else {
                 a.clone()

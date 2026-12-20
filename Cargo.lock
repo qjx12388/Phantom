@@ -2887,6 +2887,7 @@ dependencies = [
  "phantom-sync",
  "phantom-ui",
  "phantom-vt",
+ "regex-automata",
  "tokio",
  "tracing",
  "winit",

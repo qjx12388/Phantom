@@ -84,10 +84,32 @@ pub fn parse_command_line(raw: &str) -> Vec<String> {
     let mut args = Vec::new();
     let mut cur = String::new();
     let mut quote: Option<char> = None;
+    let mut escaped = false;
     for ch in raw.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
         match quote {
-            Some(q) if ch == q => quote = None,
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
+            Some('"') => {
+                if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            }
             Some(_) => cur.push(ch),
+            None if ch == '\\' => escaped = true,
             None if ch == '"' || ch == '\'' => quote = Some(ch),
             None if ch.is_whitespace() => {
                 if !cur.is_empty() {
@@ -96,6 +118,9 @@ pub fn parse_command_line(raw: &str) -> Vec<String> {
             }
             None => cur.push(ch),
         }
+    }
+    if escaped {
+        cur.push('\\');
     }
     if !cur.is_empty() {
         args.push(cur);
@@ -373,7 +398,7 @@ pub fn visible_row_text(term: &mut Terminal, vis_row: u16) -> String {
     s
 }
 
-/// Detects an OSC 8 hyperlink or plain URL (`http://`, `https://`, `file://`, `ftp://`, `mailto:`)
+/// Detects an OSC 8 hyperlink, plain URL, or configured Ghostty regex `link` rule
 /// at the given visible `(col, row)`.
 pub fn detect_link_at(
     term: &mut Terminal,
@@ -381,6 +406,17 @@ pub fn detect_link_at(
     vis_row: u16,
     allow_osc8: bool,
     allow_url: bool,
+) -> (Option<u16>, Option<String>) {
+    detect_link_at_with_rules(term, col, vis_row, allow_osc8, allow_url, &[])
+}
+
+pub fn detect_link_at_with_rules(
+    term: &mut Terminal,
+    col: u16,
+    vis_row: u16,
+    allow_osc8: bool,
+    allow_url: bool,
+    custom_link_regexes: &[String],
 ) -> (Option<u16>, Option<String>) {
     if allow_osc8
         && let Some((_, cells)) = term.visible_row(vis_row)
@@ -395,8 +431,44 @@ pub fn detect_link_at(
         if let Some(url) = find_url_at_col(&line, col as usize) {
             return (None, Some(url));
         }
+        if !custom_link_regexes.is_empty()
+            && let Some(matched) = find_custom_link_at_col(&line, col as usize, custom_link_regexes)
+        {
+            return (None, Some(matched));
+        }
     }
     (None, None)
+}
+
+/// Evaluates Ghostty `link = <regex>` patterns against `line` and returns the span covering `col`.
+pub fn find_custom_link_at_col(line: &str, col: usize, patterns: &[String]) -> Option<String> {
+    use regex_automata::Input;
+    use regex_automata::meta::Regex;
+    for pat in patterns {
+        let trimmed = pat.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(re) = Regex::new(trimmed) else {
+            continue;
+        };
+        let mut pos = 0usize;
+        while pos <= line.len() {
+            let Some(m) = re.find(Input::new(line).span(pos..line.len())) else {
+                break;
+            };
+            let start_col = line[..m.start()].chars().count();
+            let end_col = start_col + line[m.start()..m.end()].chars().count();
+            if col >= start_col && col < end_col {
+                return Some(line[m.start()..m.end()].to_owned());
+            }
+            if m.end() == pos {
+                break;
+            }
+            pos = m.end();
+        }
+    }
+    None
 }
 
 /// Finds a URL span in `line` covering character index `col`.

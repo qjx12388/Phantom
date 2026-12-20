@@ -13,6 +13,7 @@ phantom-ssh.workspace = true
 phantom-sync.workspace = true
 phantom-ui.workspace = true
 phantom-vt.workspace = true
+regex-automata.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 winit.workspace = true
@@ -35,6 +36,7 @@ objc2-app-kit = { version = "0.2", features = [
     "NSMenuItem",
     "NSResponder",
     "NSRunningApplication",
+    "NSScreen",
     "NSTextField",
     "NSToolbar",
     "NSView",
