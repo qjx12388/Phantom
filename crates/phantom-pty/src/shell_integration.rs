@@ -683,6 +683,10 @@ __phantom_precmd() {
   _phantom_ready=0
 
   if [[ "$_phantom_executing" != "0" ]]; then
+    if [[ -n "${_PHANTOM_SAVE_PS1+x}" && "$PS1" == "$_PHANTOM_MARKED_PS1" ]]; then
+      PS1="$_PHANTOM_SAVE_PS1"
+      PS2="$_PHANTOM_SAVE_PS2"
+    fi
     _PHANTOM_SAVE_PS1="$PS1"
     _PHANTOM_SAVE_PS2="$PS2"
 
@@ -699,12 +703,13 @@ __phantom_precmd() {
         *",cursor:steady,"*) cursor=6 ;;
       esac
       [[ "$PS1" != *"\[\e[${cursor} q\]"* ]] && PS1="${PS1}\[\e[${cursor} q\]"
-      [[ "${PS0:-}" != *'\[\e[0 q\]'* ]] && PS0="${PS0:-}"'\[\e[0 q\]'
+      [[ "${PS0:-}" != *'\e[0 q'* ]] && PS0="${PS0:-}"'\e[0 q'
     fi
 
     if __phantom_has_feature title; then
       PS1="${PS1}"'\[\e]2;\w\a\]'
     fi
+    _PHANTOM_MARKED_PS1="$PS1"
   fi
 
   if [[ -n "$_phantom_executing" && "$_phantom_executing" != "0" ]]; then
@@ -762,7 +767,7 @@ if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 4) )
       if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 3) )); then
         PS0+='${ __phantom_preexec_hook; }'
       else
-        PS0+='$(__phantom_preexec_hook >/dev/tty)'
+        PS0+='${_phantom_executing:$((_phantom_executing=1)):0}$(__phantom_preexec_hook >/dev/tty)'
       fi
     fi
   }

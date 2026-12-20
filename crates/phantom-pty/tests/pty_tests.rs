@@ -258,8 +258,14 @@ mod shell_integration_tests {
             .find(|(k, _)| k == "XDG_DATA_DIRS")
             .map(|(_, v)| v.clone())
             .expect("fish XDG_DATA_DIRS");
-        assert!(fish.env.iter().any(|(k, _)| k == "PHANTOM_SHELL_INTEGRATION_XDG_DIR"));
-        let fish_base = PathBuf::from(fish_xdg.split(':').next().unwrap());
+        let fish_dir = fish
+            .env
+            .iter()
+            .find(|(k, _)| k == "PHANTOM_SHELL_INTEGRATION_XDG_DIR")
+            .map(|(_, v)| v.clone())
+            .expect("fish PHANTOM_SHELL_INTEGRATION_XDG_DIR");
+        assert!(fish_xdg.starts_with(&fish_dir));
+        let fish_base = PathBuf::from(&fish_dir);
         let fish_script = std::fs::read_to_string(
             fish_base.join("fish/vendor_conf.d/phantom-shell-integration.fish"),
         )
@@ -277,7 +283,14 @@ mod shell_integration_tests {
             .find(|(k, _)| k == "XDG_DATA_DIRS")
             .map(|(_, v)| v.clone())
             .expect("elvish XDG_DATA_DIRS");
-        let elvish_base = PathBuf::from(elvish_xdg.split(':').next().unwrap());
+        let elvish_dir = elvish
+            .env
+            .iter()
+            .find(|(k, _)| k == "PHANTOM_SHELL_INTEGRATION_XDG_DIR")
+            .map(|(_, v)| v.clone())
+            .expect("elvish PHANTOM_SHELL_INTEGRATION_XDG_DIR");
+        assert!(elvish_xdg.starts_with(&elvish_dir));
+        let elvish_base = PathBuf::from(&elvish_dir);
         let elvish_script = std::fs::read_to_string(
             elvish_base.join("elvish/lib/phantom-shell-integration.elv"),
         )
@@ -295,7 +308,14 @@ mod shell_integration_tests {
             .find(|(k, _)| k == "XDG_DATA_DIRS")
             .map(|(_, v)| v.clone())
             .expect("nu XDG_DATA_DIRS");
-        let nu_base = PathBuf::from(nu_xdg.split(':').next().unwrap());
+        let nu_dir = nu
+            .env
+            .iter()
+            .find(|(k, _)| k == "PHANTOM_SHELL_INTEGRATION_XDG_DIR")
+            .map(|(_, v)| v.clone())
+            .expect("nu PHANTOM_SHELL_INTEGRATION_XDG_DIR");
+        assert!(nu_xdg.starts_with(&nu_dir));
+        let nu_base = PathBuf::from(&nu_dir);
         let nu_script =
             std::fs::read_to_string(nu_base.join("nushell/vendor/autoload/phantom.nu")).unwrap();
         assert!(nu_script.contains("export module phantom"));
