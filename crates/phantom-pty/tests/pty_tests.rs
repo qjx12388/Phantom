@@ -206,16 +206,29 @@ mod shell_integration_tests {
             parsed.to_feature_string(),
             "no-cursor,sudo,no-title,path,ssh-env,no-ssh-terminfo"
         );
+        let steady = ShellIntegrationFeatures::parse(Some("no-cursor,cursor:steady,ssh-terminfo"));
+        assert!(steady.cursor);
+        assert!(steady.ssh_terminfo);
     }
 
     #[test]
-    fn prepare_shell_launch_generates_bash_zsh_fish_elvish() {
-        let bash = prepare_shell_launch("/bin/bash", None, true);
+    fn prepare_shell_launch_generates_bash_zsh_fish_elvish_nushell() {
+        let bash = prepare_shell_launch("/bin/bash", Some("cursor:steady,sudo,ssh-env,ssh-terminfo,path"), true);
         assert!(bash.replaces_login_flag);
         assert_eq!(bash.extra_args.first().map(String::as_str), Some("--rcfile"));
-        assert!(PathBuf::from(&bash.extra_args[1]).is_file());
+        let bash_path = PathBuf::from(&bash.extra_args[1]);
+        assert!(bash_path.is_file());
+        let bash_script = std::fs::read_to_string(&bash_path).unwrap();
+        assert!(bash_script.contains("cursor:steady"));
+        assert!(bash_script.contains("--preserve-env=TERMINFO"));
+        assert!(bash_script.contains("ssh-cache"));
+        assert!(bash_script.contains("TERM=xterm-256color"));
+        assert!(bash_script.contains("PHANTOM_BIN_DIR"));
+        assert!(bash_script.contains("133;A;redraw=last;cl=line;aid="));
+        assert!(bash_script.contains("133;D;%s;aid=%s"));
+        assert!(bash.env.iter().any(|(k, v)| k == "PHANTOM_SHELL_FEATURES" && v.contains("cursor:steady")));
 
-        let zsh = prepare_shell_launch("/bin/zsh", Some("cursor,no-title"), true);
+        let zsh = prepare_shell_launch("/bin/zsh", Some("cursor,no-title,sudo,ssh-env,ssh-terminfo"), true);
         assert!(!zsh.replaces_login_flag);
         let zdot = zsh
             .env
@@ -224,11 +237,19 @@ mod shell_integration_tests {
             .map(|(_, v)| PathBuf::from(v))
             .expect("ZDOTDIR");
         assert!(zdot.join(".zshenv").is_file());
-        assert!(zdot.join(".zprofile").is_file());
-        assert!(zdot.join(".zshrc").is_file());
-        assert!(zdot.join(".zlogin").is_file());
+        assert!(zdot.join("phantom-integration").is_file());
+        assert!(!zdot.join(".zprofile").exists());
+        assert!(!zdot.join(".zshrc").exists());
+        assert!(!zdot.join(".zlogin").exists());
         let zshenv = std::fs::read_to_string(zdot.join(".zshenv")).unwrap();
-        assert!(zshenv.contains("_phantom_saved_zdotdir"));
+        assert!(zshenv.contains("PHANTOM_ORIG_ZDOTDIR+X"));
+        assert!(zshenv.contains("'builtin' 'unset' 'ZDOTDIR'"));
+        assert!(zshenv.contains("phantom-integration"));
+        let zsh_int = std::fs::read_to_string(zdot.join("phantom-integration")).unwrap();
+        assert!(zsh_int.contains("133;A;cl=line;aid="));
+        assert!(zsh_int.contains("--preserve-env=TERMINFO"));
+        assert!(zsh_int.contains("ssh-cache"));
+        assert!(zsh_int.contains("PHANTOM_BIN_DIR"));
 
         let fish = prepare_shell_launch("/opt/homebrew/bin/fish", None, true);
         let fish_xdg = fish
@@ -237,12 +258,17 @@ mod shell_integration_tests {
             .find(|(k, _)| k == "XDG_DATA_DIRS")
             .map(|(_, v)| v.clone())
             .expect("fish XDG_DATA_DIRS");
+        assert!(fish.env.iter().any(|(k, _)| k == "PHANTOM_SHELL_INTEGRATION_XDG_DIR"));
         let fish_base = PathBuf::from(fish_xdg.split(':').next().unwrap());
-        assert!(
-            fish_base
-                .join("fish/vendor_conf.d/phantom-shell-integration.fish")
-                .is_file()
-        );
+        let fish_script = std::fs::read_to_string(
+            fish_base.join("fish/vendor_conf.d/phantom-shell-integration.fish"),
+        )
+        .unwrap();
+        assert!(fish_script.contains("click_events=1;aid=$fish_pid"));
+        assert!(fish_script.contains("phantom_restore_xdg_data_dir"));
+        assert!(fish_script.contains("fish_add_path"));
+        assert!(fish_script.contains("--preserve-env=TERMINFO"));
+        assert!(fish_script.contains("ssh-cache"));
 
         let elvish = prepare_shell_launch("/opt/homebrew/bin/elvish", None, false);
         let elvish_xdg = elvish
@@ -252,11 +278,30 @@ mod shell_integration_tests {
             .map(|(_, v)| v.clone())
             .expect("elvish XDG_DATA_DIRS");
         let elvish_base = PathBuf::from(elvish_xdg.split(':').next().unwrap());
-        assert!(
-            elvish_base
-                .join("elvish/lib/phantom-shell-integration.elv")
-                .is_file()
-        );
+        let elvish_script = std::fs::read_to_string(
+            elvish_base.join("elvish/lib/phantom-shell-integration.elv"),
+        )
+        .unwrap();
+        assert!(elvish_script.contains("133;A;aid="));
+        assert!(elvish_script.contains("133;D;\"$exit-status\";aid="));
+        assert!(elvish_script.contains("PHANTOM_BIN_DIR"));
+        assert!(elvish_script.contains("--preserve-env=TERMINFO"));
+        assert!(elvish_script.contains("TERM xterm-256color"));
+
+        let nu = prepare_shell_launch("/opt/homebrew/bin/nu", Some("sudo,ssh-env,path"), false);
+        let nu_xdg = nu
+            .env
+            .iter()
+            .find(|(k, _)| k == "XDG_DATA_DIRS")
+            .map(|(_, v)| v.clone())
+            .expect("nu XDG_DATA_DIRS");
+        let nu_base = PathBuf::from(nu_xdg.split(':').next().unwrap());
+        let nu_script =
+            std::fs::read_to_string(nu_base.join("nushell/vendor/autoload/phantom.nu")).unwrap();
+        assert!(nu_script.contains("export module phantom"));
+        assert!(nu_script.contains("--preserve-env=TERMINFO"));
+        assert!(nu_script.contains("TERM: \"xterm-256color\""));
+        assert!(nu_script.contains("PHANTOM_BIN_DIR"));
     }
 
     #[test]
@@ -267,11 +312,11 @@ mod shell_integration_tests {
         }
         let (pty, rx, drain, fake_home) = spawn_interactive("/bin/bash", None);
         let mut out = String::new();
-        wait_for_output(&rx, &mut out, "\x1b]133;A\x07", 5);
+        wait_for_output(&rx, &mut out, "\x1b]133;A;", 5);
         pty.write_bytes(b"echo PHANTOM_BASH_LIVE\n").unwrap();
         wait_for_output(&rx, &mut out, "PHANTOM_BASH_LIVE", 5);
         pty.write_bytes(b"false\n").unwrap();
-        wait_for_output(&rx, &mut out, "\x1b]133;D;1\x07", 5);
+        wait_for_output(&rx, &mut out, "\x1b]133;D;1;", 5);
         pty.resize_with_pixels(100, 30, 1000, 600).unwrap();
         let _ = pty.write_bytes(b"exit\n");
         let _ = pty.wait_exit();
@@ -282,10 +327,11 @@ mod shell_integration_tests {
         if cfg!(target_os = "macos") {
             assert!(out.contains("PROFILE_OK"), "missing ~/.bash_profile sourcing in {out:?}");
         }
-        assert!(out.contains("\x1b]133;A\x07"), "missing 133;A in {out:?}");
+        assert!(out.contains("\x1b]133;A;"), "missing 133;A;aid= in {out:?}");
+        assert!(out.contains(";aid="), "missing aid= in {out:?}");
         assert!(out.contains("\x1b]133;B\x07"), "missing 133;B in {out:?}");
         assert!(out.contains("\x1b]133;C\x07"), "missing 133;C in {out:?}");
-        assert!(out.contains("\x1b]133;D;1\x07"), "missing 133;D;1 in {out:?}");
+        assert!(out.contains("\x1b]133;D;1;aid="), "missing 133;D;1;aid= in {out:?}");
         assert!(out.contains("\x1b]7;file://"), "missing OSC 7 in {out:?}");
     }
 
@@ -297,20 +343,21 @@ mod shell_integration_tests {
         }
         let (pty, rx, drain, fake_home) = spawn_interactive("/bin/zsh", Some("cursor,title,path"));
         let mut out = String::new();
-        wait_for_output(&rx, &mut out, "\x1b]133;A\x07", 5);
+        wait_for_output(&rx, &mut out, "\x1b]133;A;", 5);
         pty.write_bytes(b"echo PHANTOM_ZSH_LIVE\n").unwrap();
         wait_for_output(&rx, &mut out, "PHANTOM_ZSH_LIVE", 5);
         pty.write_bytes(b"true\n").unwrap();
-        wait_for_output(&rx, &mut out, "\x1b]133;D;0\x07", 5);
+        wait_for_output(&rx, &mut out, "\x1b]133;D;0;", 5);
         let _ = pty.write_bytes(b"exit\n");
         let _ = pty.wait_exit();
         drop(pty);
         let _ = drain.join();
 
-        assert!(out.contains("\x1b]133;A\x07"), "missing 133;A in {out:?}");
+        assert!(out.contains("\x1b]133;A;"), "missing 133;A;aid= in {out:?}");
+        assert!(out.contains(";aid="), "missing aid= in {out:?}");
         assert!(out.contains("\x1b]133;B\x07"), "missing 133;B in {out:?}");
         assert!(out.contains("\x1b]133;C\x07"), "missing 133;C in {out:?}");
-        assert!(out.contains("\x1b]133;D;0\x07"), "missing 133;D;0 in {out:?}");
+        assert!(out.contains("\x1b]133;D;0;aid="), "missing 133;D;0;aid= in {out:?}");
         assert!(out.contains("\x1b]7;file://"), "missing OSC 7 in {out:?}");
         assert!(out.contains("\x1b[5 q"), "missing bar cursor in {out:?}");
         assert!(out.contains("\x1b[0 q"), "missing cursor restore in {out:?}");
@@ -319,7 +366,7 @@ mod shell_integration_tests {
         let (pty2, rx2, drain2, fake_home2) =
             spawn_interactive("/bin/zsh", Some("no-cursor,no-title,path"));
         let mut out2 = String::new();
-        wait_for_output(&rx2, &mut out2, "\x1b]133;A\x07", 5);
+        wait_for_output(&rx2, &mut out2, "\x1b]133;A;", 5);
         let _ = pty2.write_bytes(b"exit\n");
         let _ = pty2.wait_exit();
         drop(pty2);
@@ -327,7 +374,7 @@ mod shell_integration_tests {
         let _ = std::fs::remove_dir_all(&fake_home);
         let _ = std::fs::remove_dir_all(&fake_home2);
 
-        assert!(out2.contains("\x1b]133;A\x07"), "missing 133;A in {out2:?}");
+        assert!(out2.contains("\x1b]133;A;"), "missing 133;A;aid= in {out2:?}");
         assert!(!out2.contains("\x1b[5 q"), "unexpected cursor seq in {out2:?}");
         assert!(!out2.contains("\x1b]2;"), "unexpected title seq in {out2:?}");
     }
