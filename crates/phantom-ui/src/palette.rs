@@ -697,11 +697,23 @@ pub struct PaletteDisplayItem {
 pub struct CommandPalette {
     pub open: bool,
     pub query: String,
+    pub query_selected_all: bool,
     pub selected: usize,
+    pub scroll_offset: usize,
     pub custom_entries: Vec<CustomPaletteEntry>,
+    pub action_shortcuts: std::collections::HashMap<String, String>,
     /// When true (or when `custom_entries` is non-empty), `UiState::build_draw_list`
     /// renders the unified builtin + Ghostty 1.4.0 + custom entry list.
     pub show_all_entries: bool,
+}
+
+pub(crate) fn delete_last_word(s: &mut String) {
+    while s.chars().last().is_some_and(|c| c.is_whitespace()) {
+        s.pop();
+    }
+    while s.chars().last().is_some_and(|c| !c.is_whitespace()) {
+        s.pop();
+    }
 }
 
 impl CommandPalette {
@@ -709,13 +721,63 @@ impl CommandPalette {
         self.open = !self.open;
         if self.open {
             self.query.clear();
+            self.query_selected_all = false;
             self.selected = 0;
+            self.scroll_offset = 0;
         }
+    }
+
+    pub fn set_action_shortcuts(&mut self, shortcuts: std::collections::HashMap<String, String>) {
+        self.action_shortcuts = shortcuts;
     }
 
     pub fn set_custom_entries(&mut self, entries: Vec<CustomPaletteEntry>) {
         self.custom_entries = entries;
         self.selected = 0;
+        self.scroll_offset = 0;
+    }
+
+    pub fn push_query(&mut self, s: &str) {
+        if self.query_selected_all {
+            self.query.clear();
+            self.query_selected_all = false;
+        }
+        self.query.push_str(s);
+        self.selected = 0;
+        self.scroll_offset = 0;
+    }
+
+    pub fn pop_query(&mut self) {
+        if self.query_selected_all {
+            self.query.clear();
+            self.query_selected_all = false;
+        } else {
+            self.query.pop();
+        }
+        self.selected = 0;
+        self.scroll_offset = 0;
+    }
+
+    pub fn pop_query_word(&mut self) {
+        if self.query_selected_all {
+            self.query.clear();
+            self.query_selected_all = false;
+        } else {
+            delete_last_word(&mut self.query);
+        }
+        self.selected = 0;
+        self.scroll_offset = 0;
+    }
+
+    pub fn clear_query(&mut self) {
+        self.query.clear();
+        self.query_selected_all = false;
+        self.selected = 0;
+        self.scroll_offset = 0;
+    }
+
+    pub fn select_all_query(&mut self) {
+        self.query_selected_all = !self.query.is_empty();
     }
 
     pub fn add_custom_entry_spec(&mut self, spec: &str) -> bool {
@@ -733,7 +795,7 @@ impl CommandPalette {
         }
         let mut hits: Vec<(i32, &'static PaletteEntry)> = PALETTE_ENTRIES
             .iter()
-            .filter_map(|e| fuzzy_score(&self.query, e.label).map(|score| (score, e)))
+            .filter_map(|e| palette_match_score(&self.query, e.label, "").map(|score| (score, e)))
             .collect();
         hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.label.cmp(b.1.label)));
         hits
@@ -753,7 +815,11 @@ impl CommandPalette {
                 all.push(PaletteDisplayItem {
                     label: entry.title.to_owned(),
                     description: entry.description.to_owned(),
-                    shortcut: String::new(),
+                    shortcut: self
+                        .action_shortcuts
+                        .get(entry.action)
+                        .cloned()
+                        .unwrap_or_default(),
                     command: PaletteCommand::Ghostty {
                         title: entry.title,
                         description: entry.description,
@@ -763,20 +829,25 @@ impl CommandPalette {
             }
         }
         for entry in PALETTE_ENTRIES {
-            if !matches!(
-                entry.action,
-                PaletteAction::SessionSwitcher
-                    | PaletteAction::NextTheme
-                    | PaletteAction::ToggleCustomShader
-                    | PaletteAction::ToggleMobileBar
-            ) {
-                continue;
-            }
+            let action_key = match entry.action {
+                PaletteAction::SessionSwitcher => "session_switcher",
+                PaletteAction::NextTheme => "next_theme",
+                PaletteAction::ToggleCustomShader => "toggle_custom_shader",
+                PaletteAction::ToggleMobileBar => "toggle_mobile_bar",
+                _ => continue,
+            };
             if seen_titles.insert(entry.label.to_ascii_lowercase()) {
+                let shortcut = if let Some(s) = self.action_shortcuts.get(action_key) {
+                    s.clone()
+                } else if self.action_shortcuts.is_empty() {
+                    entry.shortcut.to_owned()
+                } else {
+                    String::new()
+                };
                 all.push(PaletteDisplayItem {
                     label: entry.label.to_owned(),
                     description: String::new(),
-                    shortcut: entry.shortcut.to_owned(),
+                    shortcut,
                     command: PaletteCommand::Builtin(entry.action),
                 });
             }
@@ -785,7 +856,11 @@ impl CommandPalette {
             all.push(PaletteDisplayItem {
                 label: entry.title.clone(),
                 description: entry.description.clone(),
-                shortcut: String::new(),
+                shortcut: self
+                    .action_shortcuts
+                    .get(&entry.action)
+                    .cloned()
+                    .unwrap_or_default(),
                 command: PaletteCommand::Custom(entry.clone()),
             });
         }
@@ -796,19 +871,8 @@ impl CommandPalette {
         let mut hits: Vec<(i32, PaletteDisplayItem)> = all
             .into_iter()
             .filter_map(|item| {
-                let label_score = fuzzy_score(&self.query, &item.label);
-                let desc_score = if !item.description.is_empty() {
-                    fuzzy_score(&self.query, &item.description).map(|s| s - 8)
-                } else {
-                    None
-                };
-                let best = match (label_score, desc_score) {
-                    (Some(a), Some(b)) => Some(a.max(b)),
-                    (Some(a), None) => Some(a),
-                    (None, Some(b)) => Some(b),
-                    (None, None) => None,
-                }?;
-                Some((best, item))
+                let score = palette_match_score(&self.query, &item.label, &item.description)?;
+                Some((score, item))
             })
             .collect();
         hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.label.cmp(&b.1.label)));
@@ -816,29 +880,138 @@ impl CommandPalette {
     }
 
     pub fn move_selection(&mut self, delta: isize) {
+        self.move_selection_in_view(delta, 8);
+    }
+
+    pub fn move_selection_in_view(&mut self, delta: isize, visible: usize) {
         let len = self.filtered().len();
         if len == 0 {
             self.selected = 0;
+            self.scroll_offset = 0;
             return;
         }
         let next = (self.selected as isize + delta).rem_euclid(len as isize);
         self.selected = next as usize;
+        self.scroll_offset =
+            crate::overlay::clamp_list_scroll(len, self.selected, self.scroll_offset, visible.max(1));
     }
 
     pub fn move_selection_items(&mut self, delta: isize) {
+        self.move_selection_items_in_view(delta, 8);
+    }
+
+    pub fn move_selection_items_in_view(&mut self, delta: isize, visible: usize) {
         let len = self.filtered_items().len();
         if len == 0 {
             self.selected = 0;
+            self.scroll_offset = 0;
             return;
         }
         let next = (self.selected as isize + delta).rem_euclid(len as isize);
         self.selected = next as usize;
+        self.scroll_offset =
+            crate::overlay::clamp_list_scroll(len, self.selected, self.scroll_offset, visible.max(1));
+    }
+
+    pub fn page_selection_in_view(&mut self, delta: isize, visible: usize) {
+        let len = self.filtered().len();
+        if len == 0 {
+            self.selected = 0;
+            self.scroll_offset = 0;
+            return;
+        }
+        let next = (self.selected as isize + delta).clamp(0, (len - 1) as isize);
+        self.selected = next as usize;
+        self.scroll_offset =
+            crate::overlay::clamp_list_scroll(len, self.selected, self.scroll_offset, visible.max(1));
+    }
+
+    pub fn page_selection_items_in_view(&mut self, delta: isize, visible: usize) {
+        let len = self.filtered_items().len();
+        if len == 0 {
+            self.selected = 0;
+            self.scroll_offset = 0;
+            return;
+        }
+        let next = (self.selected as isize + delta).clamp(0, (len - 1) as isize);
+        self.selected = next as usize;
+        self.scroll_offset =
+            crate::overlay::clamp_list_scroll(len, self.selected, self.scroll_offset, visible.max(1));
+    }
+
+    pub fn scroll_by(&mut self, delta: isize, visible: usize) -> bool {
+        let len = self.filtered().len();
+        self.apply_scroll_by(len, delta, visible)
+    }
+
+    pub fn scroll_items_by(&mut self, delta: isize, visible: usize) -> bool {
+        let len = self.filtered_items().len();
+        self.apply_scroll_by(len, delta, visible)
+    }
+
+    pub fn set_scroll_offset(&mut self, offset: usize, unified: bool, visible: usize) {
+        let len = if unified {
+            self.filtered_items().len()
+        } else {
+            self.filtered().len()
+        };
+        let vis = visible.max(1);
+        let max_offset = len.saturating_sub(vis);
+        let next = offset.min(max_offset);
+        self.scroll_offset = next;
+        if len > 0 {
+            let max_sel = (next + vis).min(len).saturating_sub(1);
+            self.selected = self.selected.clamp(next, max_sel);
+        } else {
+            self.selected = 0;
+        }
+    }
+
+    fn apply_scroll_by(&mut self, len: usize, delta: isize, visible: usize) -> bool {
+        let vis = visible.max(1);
+        let max_offset = len.saturating_sub(vis);
+        let next = (self.scroll_offset as isize + delta).clamp(0, max_offset as isize) as usize;
+        let prev_offset = self.scroll_offset;
+        let prev_selected = self.selected;
+        self.scroll_offset = next;
+        if len > 0 {
+            let max_sel = (next + vis).min(len).saturating_sub(1);
+            self.selected = self.selected.clamp(next, max_sel);
+        } else {
+            self.selected = 0;
+        }
+        self.scroll_offset != prev_offset || self.selected != prev_selected
+    }
+
+    pub fn jump_to_edge_in_view(&mut self, to_end: bool, visible: usize) {
+        let len = self.filtered().len();
+        if len == 0 {
+            self.selected = 0;
+            self.scroll_offset = 0;
+            return;
+        }
+        self.selected = if to_end { len - 1 } else { 0 };
+        self.scroll_offset =
+            crate::overlay::clamp_list_scroll(len, self.selected, self.scroll_offset, visible.max(1));
+    }
+
+    pub fn jump_to_edge_items_in_view(&mut self, to_end: bool, visible: usize) {
+        let len = self.filtered_items().len();
+        if len == 0 {
+            self.selected = 0;
+            self.scroll_offset = 0;
+            return;
+        }
+        self.selected = if to_end { len - 1 } else { 0 };
+        self.scroll_offset =
+            crate::overlay::clamp_list_scroll(len, self.selected, self.scroll_offset, visible.max(1));
     }
 
     pub fn accept(&mut self) -> Option<PaletteAction> {
         let hits = self.filtered();
         let entry = hits.get(self.selected).or_else(|| hits.first())?;
         self.open = false;
+        self.query_selected_all = false;
         Some(entry.1.action)
     }
 
@@ -846,8 +1019,107 @@ impl CommandPalette {
         let hits = self.filtered_items();
         let entry = hits.get(self.selected).or_else(|| hits.first())?;
         self.open = false;
+        self.query_selected_all = false;
         Some(entry.1.command.clone())
     }
+}
+
+/// Splits shortcut strings into individual keycap tokens matching Ghostty's
+/// `CommandPalette.swift` `symbols: [String]` representation.
+/// Examples: `"⌥⇧⌘W"` -> `["⌥", "⇧", "⌘", "W"]`, `"Ctrl+Shift+P"` -> `["Ctrl", "Shift", "P"]`.
+pub fn split_shortcut_symbols(shortcut: &str) -> Vec<String> {
+    let s = shortcut.trim();
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let mut raw_tokens = Vec::new();
+    if s.contains('+') {
+        let mut current = String::new();
+        let mut chars = s.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '+' {
+                let trimmed = current.trim();
+                if !trimmed.is_empty() {
+                    raw_tokens.push(trimmed.to_owned());
+                    current.clear();
+                    if chars.peek().is_none() {
+                        raw_tokens.push("+".to_owned());
+                    }
+                } else {
+                    current.clear();
+                    if raw_tokens.last().map(String::as_str) != Some("+") {
+                        raw_tokens.push("+".to_owned());
+                    }
+                }
+            } else {
+                current.push(c);
+            }
+        }
+        let trimmed = current.trim();
+        if !trimmed.is_empty() {
+            raw_tokens.push(trimmed.to_owned());
+        }
+    } else {
+        raw_tokens.push(s.to_owned());
+    }
+
+    let mut out = Vec::new();
+    for tok in raw_tokens {
+        let mut chars = tok.chars().peekable();
+        let mut has_mod_sym = false;
+        while let Some(&c) = chars.peek() {
+            if matches!(c, '⌃' | '⌥' | '⇧' | '⌘') {
+                has_mod_sym = true;
+                out.push(c.to_string());
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        let rest: String = chars.collect();
+        if !rest.is_empty() {
+            if has_mod_sym {
+                out.push(rest);
+            } else {
+                out.push(tok);
+            }
+        }
+    }
+    out
+}
+
+/// Scores a palette entry matching Ghostty's `filteredAndSorted` priority:
+/// exact title > prefix title > substring title > fuzzy title > description.
+fn palette_match_score(query: &str, title: &str, description: &str) -> Option<i32> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Some(100);
+    }
+    let t = title.to_lowercase();
+    if t == q {
+        return Some(5_000 - (title.chars().count() as i32).min(400));
+    }
+    if t.starts_with(&q) {
+        return Some(4_000 - (title.chars().count() as i32).min(400));
+    }
+    if let Some(pos) = t.find(&q) {
+        let sub = -((pos as i32) * 4) - (title.chars().count() as i32);
+        return Some(3_000 + sub.clamp(-400, 400));
+    }
+    if let Some(s) = fuzzy_score(&q, title) {
+        return Some(2_000 + s.clamp(-400, 400));
+    }
+    if !description.is_empty() {
+        let d = description.to_lowercase();
+        if let Some(pos) = d.find(&q) {
+            let sub = 250 - (pos as i32).min(200) - (description.chars().count() as i32 / 8);
+            return Some(1_000 + sub.clamp(-400, 400));
+        }
+        if let Some(s) = fuzzy_score(&q, description) {
+            return Some(1_000 + s.clamp(-400, 199));
+        }
+    }
+    None
 }
 
 pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {

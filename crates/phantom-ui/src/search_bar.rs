@@ -1,9 +1,12 @@
 use phantom_vt::SearchMatch;
 
+use crate::palette::delete_last_word;
+
 #[derive(Clone, Debug, Default)]
 pub struct SearchBar {
     pub open: bool,
     pub query: String,
+    pub query_selected_all: bool,
     pub use_regex: bool,
     pub case_insensitive: bool,
     pub matches: Vec<SearchMatch>,
@@ -14,11 +17,48 @@ pub struct SearchBar {
 impl SearchBar {
     pub fn open_bar(&mut self) {
         self.open = true;
+        self.query_selected_all = false;
         self.error = None;
     }
 
     pub fn close_bar(&mut self) {
         self.open = false;
+        self.query_selected_all = false;
+    }
+
+    pub fn push_query(&mut self, s: &str) {
+        if self.query_selected_all {
+            self.query.clear();
+            self.query_selected_all = false;
+        }
+        self.query.push_str(s);
+    }
+
+    pub fn pop_query(&mut self) {
+        if self.query_selected_all {
+            self.query.clear();
+            self.query_selected_all = false;
+        } else {
+            self.query.pop();
+        }
+    }
+
+    pub fn pop_query_word(&mut self) {
+        if self.query_selected_all {
+            self.query.clear();
+            self.query_selected_all = false;
+        } else {
+            delete_last_word(&mut self.query);
+        }
+    }
+
+    pub fn clear_query(&mut self) {
+        self.query.clear();
+        self.query_selected_all = false;
+    }
+
+    pub fn select_all_query(&mut self) {
+        self.query_selected_all = !self.query.is_empty();
     }
 
     pub fn set_matches(&mut self, res: Result<Vec<SearchMatch>, String>) {

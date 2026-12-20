@@ -1,3 +1,4 @@
+use crate::inspector::InspectorTab;
 use crate::layout::PaneId;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -412,6 +413,76 @@ pub(crate) struct CachedSearchRects {
     pub case_btn: CachedRect,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OverlayListHit {
+    Item(usize),
+    Scrollbar(usize),
+    Card,
+    Outside,
+}
+
+/// Computes the clamped top-row scroll offset so `selected` stays inside `[offset, offset + visible)`.
+pub fn clamp_list_scroll(
+    total: usize,
+    selected: usize,
+    scroll_offset: usize,
+    visible: usize,
+) -> usize {
+    if total == 0 || visible == 0 || total <= visible {
+        return 0;
+    }
+    let max_offset = total - visible;
+    let mut offset = scroll_offset.min(max_offset);
+    let sel = selected.min(total - 1);
+    if sel < offset {
+        offset = sel;
+    } else if sel >= offset + visible {
+        offset = sel + 1 - visible;
+    }
+    offset.min(max_offset)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CachedOverlayScrollbar {
+    pub track_y: f32,
+    pub track_h: f32,
+    pub thumb_h: f32,
+    pub hit_x: f32,
+    pub hit_w: f32,
+    pub max_offset: usize,
+}
+
+impl CachedOverlayScrollbar {
+    pub fn contains_point(&self, x: f32, y: f32) -> bool {
+        x >= self.hit_x
+            && x <= self.hit_x + self.hit_w
+            && y >= self.track_y
+            && y <= self.track_y + self.track_h
+    }
+
+    pub fn target_offset(&self, y: f32) -> usize {
+        let usable = (self.track_h - self.thumb_h).max(1.0);
+        let ratio = ((y - self.thumb_h * 0.5 - self.track_y) / usable).clamp(0.0, 1.0);
+        ((ratio * self.max_offset as f32).round() as usize).min(self.max_offset)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CachedOverlayList {
+    pub card: CachedRect,
+    pub rows: Vec<(usize, CachedRect)>,
+    pub scrollbar: Option<CachedOverlayScrollbar>,
+    pub visible_rows: usize,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CachedInspectorRects {
+    pub panel: CachedRect,
+    pub close_btn: CachedRect,
+    pub tabs: [(InspectorTab, CachedRect); 4],
+    pub visible_lines: usize,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CachedGeometry {
     pub tab_rects: Vec<CachedRect>,
@@ -420,4 +491,6 @@ pub(crate) struct CachedGeometry {
     pub confirm_rects: Option<CachedConfirmRects>,
     pub search_rects: Option<CachedSearchRects>,
     pub tab_overview_rects: Vec<CachedRect>,
+    pub overlay_list: Option<CachedOverlayList>,
+    pub inspector_rects: Option<CachedInspectorRects>,
 }

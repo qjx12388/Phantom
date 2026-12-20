@@ -588,3 +588,362 @@ fn tab_titles_truncate_and_overlays_render_opaque() {
     assert!(!ui_surface_fills.is_empty());
     assert!(ui_surface_fills.iter().all(|&a| a == 255));
 }
+
+#[test]
+fn palette_and_switcher_scroll_window_scrollbar_and_hit_test() {
+    use phantom_ui::OverlayListHit;
+    use phantom_ui::switcher::{SwitcherEntry, SwitcherTarget};
+
+    let mut ui = UiState::new(false);
+    let theme = Theme::default();
+    ui.palette.toggle();
+    ui.palette.show_all_entries = true;
+
+    let dl0 = ui.build_draw_list(900.0, 600.0, 1.0, &theme, 0.0, 0.0);
+    let vis = ui.overlay_visible_rows();
+    assert!((3..=10).contains(&vis));
+    let total = ui.palette.filtered_items().len();
+    assert!(total > vis);
+    assert!(dl0.text_runs.iter().any(|t| t.text.contains("Change Tab Title")));
+    assert!(!dl0.text_runs.iter().any(|t| t.text == "Undo"));
+
+    // Arrow navigation past visible rows scrolls the window to reveal later entries.
+    for _ in 0..=vis {
+        ui.palette.move_selection_items_in_view(1, vis);
+    }
+    assert_eq!(ui.palette.selected, vis + 1);
+    assert_eq!(ui.palette.scroll_offset, 2);
+    let dl1 = ui.build_draw_list(900.0, 600.0, 1.0, &theme, 0.0, 0.0);
+    assert!(!dl1.text_runs.iter().any(|t| t.text.contains("Change Tab Title")));
+
+    // Wheel-style scroll_items_by clamps at max_offset and keeps selected inside viewport.
+    let max_offset = total - vis;
+    assert!(ui.palette.scroll_items_by(1000, vis));
+    assert_eq!(ui.palette.scroll_offset, max_offset);
+    assert!(ui.palette.selected >= max_offset && ui.palette.selected < total);
+    let dl_end = ui.build_draw_list(900.0, 600.0, 1.0, &theme, 0.0, 0.0);
+    assert!(dl_end.text_runs.iter().any(|t| t.text == "Undo"));
+    assert!(!ui.palette.scroll_items_by(5, vis));
+
+    // Page up/down clamps without wrapping.
+    let before_page = ui.palette.selected;
+    ui.palette.page_selection_items_in_view(-(vis as isize), vis);
+    assert_eq!(ui.palette.selected, before_page - vis);
+    ui.palette.page_selection_items_in_view(-1000, vis);
+    assert_eq!(ui.palette.selected, 0);
+    assert_eq!(ui.palette.scroll_offset, 0);
+    ui.palette.page_selection_items_in_view(1000, vis);
+    assert_eq!(ui.palette.selected, total - 1);
+    assert_eq!(ui.palette.scroll_offset, max_offset);
+
+    // Hit-test scrolled rows, scrollbar, card header, and outside dismiss.
+    let _ = ui.build_draw_list(900.0, 600.0, 1.0, &theme, 0.0, 0.0);
+    let px = (900.0 - 540.0) * 0.5;
+    let py = 28.0;
+    assert_eq!(ui.hit_test_overlay_list(px + 40.0, py + 16.0), Some(OverlayListHit::Card));
+    assert_eq!(
+        ui.hit_test_overlay_list(px + 100.0, py + 52.0),
+        Some(OverlayListHit::Item(max_offset))
+    );
+    assert_eq!(ui.hit_test_overlay_list(10.0, 10.0), Some(OverlayListHit::Outside));
+    match ui.hit_test_overlay_list(px + 540.0 - 8.0, py + 44.0 + 10.0) {
+        Some(OverlayListHit::Scrollbar(target)) => assert!(target <= max_offset),
+        other => panic!("expected scrollbar hit, got {other:?}"),
+    }
+
+    // Typing and deleting query reset both selected and scroll_offset.
+    ui.palette.push_query("u");
+    assert_eq!(ui.palette.selected, 0);
+    assert_eq!(ui.palette.scroll_offset, 0);
+    ui.palette.move_selection_items_in_view(1, vis);
+    ui.palette.pop_query();
+    assert_eq!(ui.palette.selected, 0);
+    assert_eq!(ui.palette.scroll_offset, 0);
+
+    // Session switcher shares the same scroll window and hit-testing.
+    ui.palette.open = false;
+    let entries: Vec<SwitcherEntry> = (0..15)
+        .map(|i| SwitcherEntry {
+            label: format!("Host {i:02}"),
+            subtitle: "ssh".into(),
+            target: SwitcherTarget::LocalPane(phantom_ui::layout::PaneId(i + 1)),
+        })
+        .collect();
+    ui.switcher.open_with(entries);
+    let dl_sw = ui.build_draw_list(900.0, 600.0, 1.0, &theme, 0.0, 0.0);
+    let sw_vis = ui.overlay_visible_rows();
+    assert!(dl_sw.text_runs.iter().any(|t| t.text.starts_with("Host 00")));
+    assert!(!dl_sw.text_runs.iter().any(|t| t.text.starts_with("Host 14")));
+    assert!(ui.switcher.scroll_by(100, sw_vis));
+    assert_eq!(ui.switcher.scroll_offset, 15 - sw_vis);
+    let dl_sw_end = ui.build_draw_list(900.0, 600.0, 1.0, &theme, 0.0, 0.0);
+    assert!(dl_sw_end.text_runs.iter().any(|t| t.text.starts_with("Host 14")));
+    assert_eq!(
+        ui.hit_test_overlay_list(px + 100.0, py + 52.0),
+        Some(OverlayListHit::Item(15 - sw_vis))
+    );
+}
+
+#[test]
+fn palette_renders_right_aligned_shortcuts_and_mac_query_editing() {
+    let mut ui = UiState::new(false);
+    let theme = Theme::default();
+    ui.palette.toggle();
+    ui.palette.show_all_entries = true;
+    let mut shortcuts = std::collections::HashMap::new();
+    shortcuts.insert("clear_screen".to_owned(), "⌘K".to_owned());
+    ui.palette.set_action_shortcuts(shortcuts);
+
+    let dl = ui.build_draw_list(900.0, 600.0, 1.0, &theme, 0.0, 0.0);
+    let label_run = dl
+        .text_runs
+        .iter()
+        .find(|t| t.text == "Clear Screen")
+        .expect("Clear Screen label");
+    let cmd_run = dl
+        .text_runs
+        .iter()
+        .find(|t| t.text == "⌘" && (t.y - label_run.y).abs() < 12.0)
+        .expect("⌘ keycap run");
+    let key_run = dl
+        .text_runs
+        .iter()
+        .find(|t| t.text == "K" && (t.y - label_run.y).abs() < 12.0)
+        .expect("K keycap run");
+    assert!(cmd_run.x > label_run.x + 150.0);
+    assert!(key_run.x > cmd_run.x);
+    assert!(key_run.x < (900.0 + 540.0) * 0.5);
+    assert!(dl.rects.iter().any(|r| {
+        r.fill_rgba == theme.background.to_rgba_u32(220)
+            && r.border_rgba == theme.ui_border.to_rgba_u32(180)
+            && cmd_run.x >= r.rect[0]
+            && cmd_run.x <= r.rect[0] + r.rect[2]
+    }));
+
+    // Query word delete, select-all replacement, clear, and edge jumps.
+    ui.palette.push_query("hello world");
+    ui.palette.pop_query_word();
+    assert_eq!(ui.palette.query, "hello ");
+    ui.palette.select_all_query();
+    assert!(ui.palette.query_selected_all);
+    ui.palette.push_query("split");
+    assert_eq!(ui.palette.query, "split");
+    assert!(!ui.palette.query_selected_all);
+    ui.palette.select_all_query();
+    ui.palette.pop_query();
+    assert_eq!(ui.palette.query, "");
+    assert!(!ui.palette.query_selected_all);
+
+    ui.palette.push_query("temp");
+    ui.palette.clear_query();
+    assert_eq!(ui.palette.query, "");
+    let total = ui.palette.filtered_items().len();
+    ui.palette.jump_to_edge_items_in_view(true, 10);
+    assert_eq!(ui.palette.selected, total - 1);
+    assert_eq!(ui.palette.scroll_offset, total - 10);
+    ui.palette.jump_to_edge_items_in_view(false, 10);
+    assert_eq!(ui.palette.selected, 0);
+    assert_eq!(ui.palette.scroll_offset, 0);
+}
+
+#[test]
+fn split_shortcut_symbols_handles_mac_and_cross_platform_formats() {
+    use phantom_ui::split_shortcut_symbols;
+
+    assert!(split_shortcut_symbols("").is_empty());
+    assert!(split_shortcut_symbols("   ").is_empty());
+    assert_eq!(split_shortcut_symbols("⌥⇧⌘W"), vec!["⌥", "⇧", "⌘", "W"]);
+    assert_eq!(split_shortcut_symbols("⌘K"), vec!["⌘", "K"]);
+    assert_eq!(split_shortcut_symbols("⇧⌘,"), vec!["⇧", "⌘", ","]);
+    assert_eq!(split_shortcut_symbols("⌘+"), vec!["⌘", "+"]);
+    assert_eq!(split_shortcut_symbols("Cmd++"), vec!["Cmd", "+"]);
+    assert_eq!(split_shortcut_symbols("Ctrl+Shift+P"), vec!["Ctrl", "Shift", "P"]);
+    assert_eq!(split_shortcut_symbols("Ctrl + Shift + +"), vec!["Ctrl", "Shift", "+"]);
+    assert_eq!(split_shortcut_symbols("+"), vec!["+"]);
+    assert_eq!(split_shortcut_symbols("⌘F12"), vec!["⌘", "F12"]);
+}
+
+#[test]
+fn palette_ranking_follows_ghostty_priority_order() {
+    let pal = CommandPalette {
+        show_all_entries: true,
+        custom_entries: vec![
+            CustomPaletteEntry {
+                title: "Zebra Tool".into(),
+                description: "alpha exact description match".into(),
+                action: "desc_match".into(),
+            },
+            CustomPaletteEntry {
+                title: "A x L x P x H x A".into(),
+                description: String::new(),
+                action: "fuzzy_match".into(),
+            },
+            CustomPaletteEntry {
+                title: "Run alpha task".into(),
+                description: String::new(),
+                action: "substring_match".into(),
+            },
+            CustomPaletteEntry {
+                title: "alpha runner".into(),
+                description: String::new(),
+                action: "prefix_match".into(),
+            },
+            CustomPaletteEntry {
+                title: "alpha".into(),
+                description: String::new(),
+                action: "exact_match".into(),
+            },
+        ],
+        query: "alpha".into(),
+        ..Default::default()
+    };
+
+    let ordered_titles: Vec<String> = pal
+        .filtered_items()
+        .into_iter()
+        .map(|(_, item)| item.label)
+        .collect();
+    assert_eq!(
+        &ordered_titles[..5],
+        &[
+            "alpha",
+            "alpha runner",
+            "Run alpha task",
+            "A x L x P x H x A",
+            "Zebra Tool",
+        ]
+    );
+}
+
+#[test]
+fn palette_two_line_rows_keycap_pills_and_empty_state() {
+    let mut ui = UiState::new(false);
+    let theme = Theme::default();
+    ui.palette.toggle();
+
+    // Without descriptions -> compact 30px rows.
+    let dl_compact = ui.build_draw_list(900.0, 600.0, 1.0, &theme, 0.0, 0.0);
+    let compact_card = dl_compact.rects[0].rect;
+    let compact_rows = ui.palette.filtered().len().min(10);
+    assert!((compact_card[3] - (52.0 + compact_rows as f32 * 30.0)).abs() < 0.5);
+
+    // With descriptions -> 44px two-line rows + muted subtitle + split keycap pills.
+    ui.palette.show_all_entries = true;
+    ui.palette
+        .action_shortcuts
+        .insert("clear_screen".into(), "⌥⇧⌘K".into());
+    ui.palette.query = "Clear Screen".into();
+    let dl_rich = ui.build_draw_list(900.0, 600.0, 1.0, &theme, 0.0, 0.0);
+    let rich_card = dl_rich.rects[0].rect;
+    let rich_count = ui.palette.filtered_items().len();
+    assert!((rich_card[3] - (52.0 + rich_count as f32 * 44.0)).abs() < 0.5);
+
+    let subtitle = dl_rich
+        .text_runs
+        .iter()
+        .find(|t| t.text.contains("Clear the screen and scrollback."))
+        .expect("muted subtitle run");
+    assert_eq!(subtitle.rgba, theme.foreground.to_rgba_u32(145));
+
+    for sym in ["⌥", "⇧", "⌘", "K"] {
+        assert!(dl_rich.text_runs.iter().any(|t| t.text == sym));
+    }
+
+    // Empty filtered results render muted "No matching commands".
+    ui.palette.query = "zzzz-definitely-no-match-12345".into();
+    let dl_empty = ui.build_draw_list(900.0, 600.0, 1.0, &theme, 0.0, 0.0);
+    let empty_msg = dl_empty
+        .text_runs
+        .iter()
+        .find(|t| t.text == "No matching commands")
+        .expect("empty state message");
+    assert_eq!(empty_msg.rgba, theme.foreground.to_rgba_u32(145));
+}
+
+#[test]
+fn terminal_inspector_four_tabs_scroll_hit_test_and_opacity() {
+    use phantom_ui::inspector::MAX_KEYBOARD_LOG;
+    use phantom_ui::{InspectorHit, InspectorTab};
+
+    let mut ui = UiState::new(false);
+    let theme = Theme::default();
+
+    // Closed inspector does not hit-test.
+    assert!(ui.hit_test_inspector(750.0, 100.0).is_none());
+
+    ui.inspector.open = true;
+    ui.inspector.screen_lines = (0..40).map(|i| format!("screen line {i:02}")).collect();
+    ui.inspector.modes_lines = vec!["alt_screen=false".into(), "bracketed_paste=true".into()];
+    for i in 0..(MAX_KEYBOARD_LOG + 10) {
+        ui.inspector.push_keyboard_event(format!("key #{i:02}"));
+    }
+    assert_eq!(ui.inspector.keyboard_log.len(), MAX_KEYBOARD_LOG);
+    assert_eq!(ui.inspector.keyboard_log.front().map(String::as_str), Some("key #10"));
+    ui.inspector
+        .set_vt_log(vec!["CSI 2 J".into(), "OSC 0 ; title".into()]);
+
+    let dl = ui.build_draw_list(900.0, 420.0, 1.0, &theme, 0.0, 0.0);
+    assert!(dl.text_runs.iter().any(|t| t.text == "Terminal Inspector"));
+    for label in ["Screen", "Modes", "Keyboard", "VT"] {
+        assert!(dl.text_runs.iter().any(|t| t.text == label));
+    }
+    assert!(dl.text_runs.iter().any(|t| t.text == "screen line 00"));
+    assert!(!dl.text_runs.iter().any(|t| t.text == "screen line 39"));
+
+    // All ui_surface fills (panel background) remain strictly opaque alpha=255.
+    let ui_surface_rgb = theme.ui_surface.to_rgba_u32(0) & 0x00ff_ffff;
+    let ui_surface_alphas: Vec<u8> = dl
+        .rects
+        .iter()
+        .filter(|r| (r.fill_rgba & 0x00ff_ffff) == ui_surface_rgb)
+        .map(|r| (r.fill_rgba >> 24) as u8)
+        .collect();
+    assert!(!ui_surface_alphas.is_empty());
+    assert!(ui_surface_alphas.iter().all(|&a| a == 255));
+
+    // Scroll down reveals tail lines; proportional scrollbar is present.
+    ui.inspector_scroll(100);
+    assert!(ui.inspector.scroll_offset > 0);
+    let dl_scrolled = ui.build_draw_list(900.0, 420.0, 1.0, &theme, 0.0, 0.0);
+    assert!(dl_scrolled.text_runs.iter().any(|t| t.text == "screen line 39"));
+
+    // Panel geometry: close button is top-right; 4 tabs sit at y=iy+36..iy+62.
+    let panel = dl_scrolled.rects[0].rect;
+    let close_rect = dl_scrolled.rects[1].rect;
+    assert_eq!(
+        ui.hit_test_inspector(
+            close_rect[0] + close_rect[2] * 0.5,
+            close_rect[1] + close_rect[3] * 0.5
+        ),
+        Some(InspectorHit::Close)
+    );
+    let tab_rects = &dl_scrolled.rects[2..6];
+    for (idx, expected) in InspectorTab::ALL.into_iter().enumerate() {
+        let r = tab_rects[idx].rect;
+        assert_eq!(
+            ui.hit_test_inspector(r[0] + r[2] * 0.5, r[1] + r[3] * 0.5),
+            Some(InspectorHit::Tab(expected))
+        );
+    }
+    assert_eq!(
+        ui.hit_test_inspector(panel[0] + 40.0, panel[1] + 150.0),
+        Some(InspectorHit::Panel)
+    );
+    assert_eq!(ui.hit_test_inspector(10.0, 10.0), Some(InspectorHit::Outside));
+
+    // Switching tabs resets scroll offset and swaps active lines.
+    ui.inspector.select_tab(InspectorTab::Modes);
+    assert_eq!(ui.inspector.scroll_offset, 0);
+    assert_eq!(ui.inspector.active_lines(), vec!["alt_screen=false", "bracketed_paste=true"]);
+    ui.inspector.select_tab(InspectorTab::TermIo);
+    let dl_vt = ui.build_draw_list(900.0, 420.0, 1.0, &theme, 0.0, 0.0);
+    assert!(dl_vt.text_runs.iter().any(|t| t.text == "CSI 2 J"));
+
+    // Legacy inspector_open HUD continues to render when inspector.open is false.
+    ui.inspector.open = false;
+    ui.inspector_open = true;
+    ui.inspector_lines = vec!["legacy line".into()];
+    let dl_legacy = ui.build_draw_list(900.0, 420.0, 1.0, &theme, 0.0, 0.0);
+    assert!(dl_legacy.text_runs.iter().any(|t| t.text == "legacy line"));
+    assert!(ui.hit_test_inspector(panel[0] + 40.0, panel[1] + 150.0).is_none());
+}

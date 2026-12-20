@@ -1,4 +1,5 @@
 pub mod anim;
+pub mod inspector;
 pub mod layout;
 pub mod mobile_bar;
 pub mod overlay;
@@ -10,15 +11,21 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 
 use anim::Spring;
+pub use inspector::{InspectorHit, InspectorTab, TerminalInspectorState};
 use layout::{PaneId, PaneViewport, WorkspaceLayout};
 use mobile_bar::MobileBar;
 pub use overlay::{
-    ConfirmDialog, ConfirmDialogAction, ConfirmDialogHit, PaddingResult, PaneScrollInfo,
-    ProgressState, ResizeOverlayMode, ResizeOverlayPosition, ResizeOverlayState, ScrollbarHit,
-    ScrollbarRect, SearchBarHit, TabOverview, compute_balanced_padding, compute_scrollbar_rect,
+    ConfirmDialog, ConfirmDialogAction, ConfirmDialogHit, OverlayListHit, PaddingResult,
+    PaneScrollInfo, ProgressState, ResizeOverlayMode, ResizeOverlayPosition, ResizeOverlayState,
+    ScrollbarHit, ScrollbarRect, SearchBarHit, TabOverview, clamp_list_scroll,
+    compute_balanced_padding, compute_scrollbar_rect,
 };
-use overlay::{CachedConfirmRects, CachedGeometry, CachedRect, CachedSearchRects};
+use overlay::{
+    CachedConfirmRects, CachedGeometry, CachedInspectorRects, CachedOverlayList,
+    CachedOverlayScrollbar, CachedRect, CachedSearchRects,
+};
 use palette::CommandPalette;
+pub use palette::split_shortcut_symbols;
 use phantom_config::themes::{RgbColor, Theme};
 use phantom_gpu::{UiRectInstance, UiTextRun};
 use search_bar::SearchBar;
@@ -52,6 +59,7 @@ pub struct UiState {
     status_toast_timed: bool,
     pub inspector_open: bool,
     pub inspector_lines: Vec<String>,
+    pub inspector: TerminalInspectorState,
     pub show_tab_bar: String,
     pub split_divider_color: Option<RgbColor>,
     pub unfocused_split_opacity: f32,
@@ -101,6 +109,7 @@ impl UiState {
             status_toast_timed: false,
             inspector_open: false,
             inspector_lines: Vec::new(),
+            inspector: TerminalInspectorState::default(),
             show_tab_bar: "auto".into(),
             split_divider_color: None,
             unfocused_split_opacity: 0.7,
@@ -334,6 +343,77 @@ impl UiState {
             .tab_overview_rects
             .iter()
             .position(|rect| rect.contains(x, y))
+    }
+
+    pub fn overlay_visible_rows(&self) -> usize {
+        let cache = self.cached_geometry.lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .overlay_list
+            .as_ref()
+            .map(|l| l.visible_rows)
+            .unwrap_or(8)
+            .max(1)
+    }
+
+    pub fn hit_test_overlay_list(&self, x: f32, y: f32) -> Option<OverlayListHit> {
+        if !self.palette.open && !self.switcher.open {
+            return None;
+        }
+        let cache = self.cached_geometry.lock().unwrap_or_else(|e| e.into_inner());
+        let list = cache.overlay_list.as_ref()?;
+        if let Some(sb) = &list.scrollbar
+            && sb.contains_point(x, y)
+        {
+            return Some(OverlayListHit::Scrollbar(sb.target_offset(y)));
+        }
+        if let Some((idx, _)) = list.rows.iter().find(|(_, rect)| rect.contains(x, y)) {
+            return Some(OverlayListHit::Item(*idx));
+        }
+        if list.card.contains(x, y) {
+            Some(OverlayListHit::Card)
+        } else {
+            Some(OverlayListHit::Outside)
+        }
+    }
+
+    pub fn overlay_scrollbar_target(&self, y: f32) -> Option<usize> {
+        let cache = self.cached_geometry.lock().unwrap_or_else(|e| e.into_inner());
+        let sb = cache.overlay_list.as_ref()?.scrollbar.as_ref()?;
+        Some(sb.target_offset(y))
+    }
+
+    pub fn hit_test_inspector(&self, x: f32, y: f32) -> Option<InspectorHit> {
+        if !self.inspector.open {
+            return None;
+        }
+        let cache = self.cached_geometry.lock().unwrap_or_else(|e| e.into_inner());
+        let rects = cache.inspector_rects.as_ref()?;
+        if rects.close_btn.contains(x, y) {
+            return Some(InspectorHit::Close);
+        }
+        for (tab, rect) in &rects.tabs {
+            if rect.contains(x, y) {
+                return Some(InspectorHit::Tab(*tab));
+            }
+        }
+        if rects.panel.contains(x, y) {
+            Some(InspectorHit::Panel)
+        } else {
+            Some(InspectorHit::Outside)
+        }
+    }
+
+    pub fn inspector_scroll(&mut self, delta: isize) {
+        let visible = {
+            let cache = self.cached_geometry.lock().unwrap_or_else(|e| e.into_inner());
+            cache
+                .inspector_rects
+                .as_ref()
+                .map(|r| r.visible_lines)
+                .unwrap_or(16)
+                .max(1)
+        };
+        self.inspector.scroll_by(delta, visible);
     }
 
     pub fn build_draw_list(
@@ -725,6 +805,17 @@ impl UiState {
                     self.search_bar.matches.len()
                 )
             };
+            if self.search_bar.query_selected_all && !self.search_bar.query.is_empty() {
+                let qw = (self.search_bar.query.chars().count() as f32 * 7.8 * scale)
+                    .min((bw - 140.0 * scale).max(16.0 * scale));
+                rects.push(UiRectInstance {
+                    rect: [bx + 84.0 * scale, by + 9.0 * scale, qw + 4.0 * scale, 20.0 * scale],
+                    fill_rgba: theme.selection_bg.to_rgba_u32(255),
+                    border_rgba: 0,
+                    radius_px: 3.0 * scale,
+                    border_width: 0.0,
+                });
+            }
             text_runs.push(UiTextRun {
                 x: bx + 86.0 * scale,
                 y: by + 11.0 * scale,
@@ -746,113 +837,107 @@ impl UiState {
         }
 
         // Floating Command Palette OR Session/SSH Switcher
-        if self.palette.open {
-            let pw = (540.0 * scale).min(viewport_w * 0.9);
+        struct OverlayRow {
+            label: String,
+            description: String,
+            shortcut: String,
+        }
+        let overlay_list_data = if self.palette.open {
             let use_unified =
                 self.palette.show_all_entries || !self.palette.custom_entries.is_empty();
-            let row_h = 30.0 * scale;
-            let px = (viewport_w - pw) * 0.5;
-            let py = content_y + 28.0 * scale;
-
-            let pal_max_chars = ((pw - 32.0 * scale) / (7.6 * scale.max(0.5)))
-                .floor()
-                .max(8.0) as usize;
-            if use_unified {
-                let items = self.palette.filtered_items();
-                let shown = items.len().min(8);
-                let ph = 52.0 * scale + (shown as f32) * row_h;
-                rects.push(UiRectInstance {
-                    rect: [px, py, pw, ph],
-                    fill_rgba: theme.ui_surface.to_rgba_u32(255),
-                    border_rgba: theme.accent.to_rgba_u32(240),
-                    radius_px: 10.0 * scale,
-                    border_width: 1.5,
-                });
-                text_runs.push(UiTextRun {
-                    x: px + 14.0 * scale,
-                    y: py + 12.0 * scale,
-                    text: truncate_chars(&format!("> {}", self.palette.query), pal_max_chars),
-                    px_size: 14.0 * scale,
-                    rgba: theme.accent.to_rgba_u32(255),
-                });
-                for (i, (_, item)) in items.into_iter().take(8).enumerate() {
-                    let ry = py + 44.0 * scale + (i as f32) * row_h;
-                    if i == self.palette.selected {
-                        rects.push(UiRectInstance {
-                            rect: [px + 8.0 * scale, ry, pw - 16.0 * scale, row_h - 2.0 * scale],
-                            fill_rgba: theme.selection_bg.to_rgba_u32(255),
-                            border_rgba: 0,
-                            radius_px: 6.0 * scale,
-                            border_width: 0.0,
-                        });
-                    }
-                    let line = if !item.shortcut.is_empty() {
-                        format!("{}   [{}]", item.label, item.shortcut)
-                    } else {
-                        item.label
-                    };
-                    text_runs.push(UiTextRun {
-                        x: px + 16.0 * scale,
-                        y: ry + 7.0 * scale,
-                        text: truncate_chars(&line, pal_max_chars),
-                        px_size: 13.0 * scale,
-                        rgba: theme.foreground.to_rgba_u32(255),
-                    });
-                }
+            let rows: Vec<OverlayRow> = if use_unified {
+                self.palette
+                    .filtered_items()
+                    .into_iter()
+                    .map(|(_, item)| OverlayRow {
+                        label: item.label,
+                        description: item.description,
+                        shortcut: item.shortcut,
+                    })
+                    .collect()
             } else {
-                let items = self.palette.filtered();
-                let shown = items.len().min(8);
-                let ph = 52.0 * scale + (shown as f32) * row_h;
-                rects.push(UiRectInstance {
-                    rect: [px, py, pw, ph],
-                    fill_rgba: theme.ui_surface.to_rgba_u32(255),
-                    border_rgba: theme.accent.to_rgba_u32(240),
-                    radius_px: 10.0 * scale,
-                    border_width: 1.5,
-                });
-                text_runs.push(UiTextRun {
-                    x: px + 14.0 * scale,
-                    y: py + 12.0 * scale,
-                    text: truncate_chars(&format!("> {}", self.palette.query), pal_max_chars),
-                    px_size: 14.0 * scale,
-                    rgba: theme.accent.to_rgba_u32(255),
-                });
-                for (i, (_, entry)) in items.into_iter().take(8).enumerate() {
-                    let ry = py + 44.0 * scale + (i as f32) * row_h;
-                    if i == self.palette.selected {
-                        rects.push(UiRectInstance {
-                            rect: [px + 8.0 * scale, ry, pw - 16.0 * scale, row_h - 2.0 * scale],
-                            fill_rgba: theme.selection_bg.to_rgba_u32(255),
-                            border_rgba: 0,
-                            radius_px: 6.0 * scale,
-                            border_width: 0.0,
-                        });
-                    }
-                    let line = if entry.shortcut.is_empty() {
-                        entry.label.to_owned()
-                    } else {
-                        format!("{}   [{}]", entry.label, entry.shortcut)
-                    };
-                    text_runs.push(UiTextRun {
-                        x: px + 16.0 * scale,
-                        y: ry + 7.0 * scale,
-                        text: truncate_chars(&line, pal_max_chars),
-                        px_size: 13.0 * scale,
-                        rgba: theme.foreground.to_rgba_u32(255),
-                    });
-                }
-            }
+                self.palette
+                    .filtered()
+                    .into_iter()
+                    .map(|(_, entry)| OverlayRow {
+                        label: entry.label.to_owned(),
+                        description: String::new(),
+                        shortcut: entry.shortcut.to_owned(),
+                    })
+                    .collect()
+            };
+            let has_descriptions = rows.iter().any(|r| !r.description.is_empty());
+            Some((
+                "> ".to_owned(),
+                self.palette.query.clone(),
+                self.palette.query_selected_all,
+                rows,
+                self.palette.selected,
+                self.palette.scroll_offset,
+                if has_descriptions {
+                    44.0 * scale
+                } else {
+                    30.0 * scale
+                },
+                has_descriptions,
+                true,
+            ))
         } else if self.switcher.open {
+            let rows: Vec<OverlayRow> = self
+                .switcher
+                .filtered()
+                .into_iter()
+                .map(|entry| OverlayRow {
+                    label: format!("{} — {}", entry.label, entry.subtitle),
+                    description: String::new(),
+                    shortcut: String::new(),
+                })
+                .collect();
+            Some((
+                "Switch Session / SSH: ".to_owned(),
+                self.switcher.query.clone(),
+                self.switcher.query_selected_all,
+                rows,
+                self.switcher.selected,
+                self.switcher.scroll_offset,
+                32.0 * scale,
+                false,
+                false,
+            ))
+        } else {
+            None
+        };
+
+        if let Some((
+            prefix,
+            query,
+            query_selected_all,
+            row_items,
+            selected,
+            scroll_offset,
+            row_h,
+            has_descriptions,
+            is_palette,
+        )) = overlay_list_data
+        {
             let pw = (540.0 * scale).min(viewport_w * 0.9);
-            let sw_max_chars = ((pw - 32.0 * scale) / (7.6 * scale.max(0.5)))
-                .floor()
-                .max(8.0) as usize;
-            let items = self.switcher.filtered();
-            let shown = items.len().min(8);
-            let row_h = 32.0 * scale;
-            let ph = 52.0 * scale + (shown.max(1) as f32) * row_h;
             let px = (viewport_w - pw) * 0.5;
             let py = content_y + 28.0 * scale;
+            let max_visible = ((avail_h - 104.0 * scale) / row_h).floor().clamp(3.0, 10.0) as usize;
+            let total = row_items.len();
+            let shown = total.min(max_visible);
+            let start = clamp_list_scroll(total, selected, scroll_offset, max_visible);
+            let has_scrollbar = total > shown;
+            let item_w = if has_scrollbar {
+                pw - 22.0 * scale
+            } else {
+                pw - 16.0 * scale
+            };
+            let header_max_chars = ((pw - 32.0 * scale) / (7.6 * scale.max(0.5)))
+                .floor()
+                .max(8.0) as usize;
+            let ph = 52.0 * scale + (shown.max(1) as f32) * row_h;
+
             rects.push(UiRectInstance {
                 rect: [px, py, pw, ph],
                 fill_rgba: theme.ui_surface.to_rgba_u32(255),
@@ -860,38 +945,214 @@ impl UiState {
                 radius_px: 10.0 * scale,
                 border_width: 1.5,
             });
+            if query_selected_all && !query.is_empty() {
+                let prefix_w = prefix.chars().count() as f32 * 8.4 * scale;
+                let query_w = (query.chars().count() as f32 * 8.4 * scale)
+                    .min((pw - 32.0 * scale - prefix_w).max(12.0 * scale));
+                rects.push(UiRectInstance {
+                    rect: [
+                        px + 12.0 * scale + prefix_w,
+                        py + 10.0 * scale,
+                        query_w + 4.0 * scale,
+                        21.0 * scale,
+                    ],
+                    fill_rgba: theme.selection_bg.to_rgba_u32(255),
+                    border_rgba: 0,
+                    radius_px: 3.0 * scale,
+                    border_width: 0.0,
+                });
+            }
             text_runs.push(UiTextRun {
                 x: px + 14.0 * scale,
                 y: py + 12.0 * scale,
-                text: truncate_chars(
-                    &format!("Switch Session / SSH: {}", self.switcher.query),
-                    sw_max_chars,
-                ),
+                text: truncate_chars(&format!("{prefix}{query}"), header_max_chars),
                 px_size: 14.0 * scale,
                 rgba: theme.accent.to_rgba_u32(255),
             });
-            for (i, entry) in items.into_iter().take(8).enumerate() {
-                let ry = py + 44.0 * scale + (i as f32) * row_h;
-                if i == self.switcher.selected {
+
+            if total == 0 && is_palette {
+                text_runs.push(UiTextRun {
+                    x: px + 16.0 * scale,
+                    y: py + 44.0 * scale + (row_h - 13.0 * scale) * 0.5,
+                    text: "No matching commands".into(),
+                    px_size: 13.0 * scale,
+                    rgba: theme.foreground.to_rgba_u32(145),
+                });
+            }
+
+            let mut cached_rows = Vec::with_capacity(shown);
+            for (rel_idx, (abs_idx, row)) in row_items
+                .into_iter()
+                .enumerate()
+                .skip(start)
+                .take(shown)
+                .enumerate()
+            {
+                let ry = py + 44.0 * scale + (rel_idx as f32) * row_h;
+                let row_h_inner = row_h - 2.0 * scale;
+                if abs_idx == selected {
                     rects.push(UiRectInstance {
-                        rect: [px + 8.0 * scale, ry, pw - 16.0 * scale, row_h - 2.0 * scale],
+                        rect: [px + 8.0 * scale, ry, item_w, row_h_inner],
                         fill_rgba: theme.selection_bg.to_rgba_u32(255),
                         border_rgba: 0,
                         radius_px: 6.0 * scale,
                         border_width: 0.0,
                     });
                 }
-                text_runs.push(UiTextRun {
-                    x: px + 16.0 * scale,
-                    y: ry + 7.0 * scale,
-                    text: truncate_chars(
-                        &format!("{} — {}", entry.label, entry.subtitle),
-                        sw_max_chars,
-                    ),
-                    px_size: 13.0 * scale,
-                    rgba: theme.foreground.to_rgba_u32(255),
-                });
+                cached_rows.push((
+                    abs_idx,
+                    CachedRect {
+                        x: px + 8.0 * scale,
+                        y: ry,
+                        w: item_w,
+                        h: row_h_inner,
+                    },
+                ));
+
+                let symbols = palette::split_shortcut_symbols(&row.shortcut);
+                let pill_gap = 3.0 * scale;
+                let pill_h = 20.0 * scale;
+                let pill_widths: Vec<f32> = symbols
+                    .iter()
+                    .map(|sym| {
+                        if sym.chars().count() == 1 && !sym.is_ascii() {
+                            20.0 * scale
+                        } else {
+                            let cw = sym
+                                .chars()
+                                .map(|c| if c.is_ascii() { 7.2 } else { 10.5 })
+                                .sum::<f32>()
+                                * scale;
+                            (cw + 10.0 * scale).max(20.0 * scale)
+                        }
+                    })
+                    .collect();
+                let pills_total_w = if pill_widths.is_empty() {
+                    0.0
+                } else {
+                    pill_widths.iter().sum::<f32>()
+                        + pill_gap * (pill_widths.len().saturating_sub(1) as f32)
+                };
+                let avail_text_w = if pills_total_w == 0.0 {
+                    item_w - 16.0 * scale
+                } else {
+                    (item_w - pills_total_w - 28.0 * scale).max(60.0 * scale)
+                };
+                let label_max_chars = (avail_text_w / (7.6 * scale.max(0.5)))
+                    .floor()
+                    .max(8.0) as usize;
+                let desc_max_chars = (avail_text_w / (6.4 * scale.max(0.5)))
+                    .floor()
+                    .max(8.0) as usize;
+
+                if has_descriptions && !row.description.is_empty() {
+                    text_runs.push(UiTextRun {
+                        x: px + 16.0 * scale,
+                        y: ry + 6.0 * scale,
+                        text: truncate_chars(&row.label, label_max_chars),
+                        px_size: 13.0 * scale,
+                        rgba: theme.foreground.to_rgba_u32(255),
+                    });
+                    text_runs.push(UiTextRun {
+                        x: px + 16.0 * scale,
+                        y: ry + 24.0 * scale,
+                        text: truncate_chars(&row.description, desc_max_chars),
+                        px_size: 11.0 * scale,
+                        rgba: theme.foreground.to_rgba_u32(145),
+                    });
+                } else {
+                    let text_y = if has_descriptions {
+                        ry + 14.0 * scale
+                    } else {
+                        ry + 7.0 * scale
+                    };
+                    text_runs.push(UiTextRun {
+                        x: px + 16.0 * scale,
+                        y: text_y,
+                        text: truncate_chars(&row.label, label_max_chars),
+                        px_size: 13.0 * scale,
+                        rgba: theme.foreground.to_rgba_u32(255),
+                    });
+                }
+
+                if !symbols.is_empty() {
+                    let pill_y = ry + (row_h_inner - pill_h) * 0.5;
+                    let mut sx = px + 8.0 * scale + item_w - 10.0 * scale - pills_total_w;
+                    for (sym, w) in symbols.into_iter().zip(pill_widths) {
+                        rects.push(UiRectInstance {
+                            rect: [sx, pill_y, w, pill_h],
+                            fill_rgba: theme.background.to_rgba_u32(220),
+                            border_rgba: theme.ui_border.to_rgba_u32(180),
+                            radius_px: 4.0 * scale,
+                            border_width: 1.0,
+                        });
+                        let text_est_w = sym
+                            .chars()
+                            .map(|c| if c.is_ascii() { 6.8 } else { 10.5 })
+                            .sum::<f32>()
+                            * scale;
+                        text_runs.push(UiTextRun {
+                            x: sx + ((w - text_est_w) * 0.5).max(3.0 * scale),
+                            y: pill_y + 3.5 * scale,
+                            text: sym,
+                            px_size: 11.5 * scale,
+                            rgba: theme.foreground.to_rgba_u32(225),
+                        });
+                        sx += w + pill_gap;
+                    }
+                }
             }
+
+            let cached_sb = if has_scrollbar {
+                let track_w = 4.0 * scale;
+                let track_x = px + pw - 9.0 * scale;
+                let track_y = py + 44.0 * scale;
+                let track_h = ((shown as f32) * row_h - 4.0 * scale).max(1.0);
+                let visible_ratio = (shown as f32 / total as f32).clamp(0.0, 1.0);
+                let min_thumb_h = (20.0 * scale).min(track_h);
+                let thumb_h = (track_h * visible_ratio).clamp(min_thumb_h, track_h);
+                let max_offset = total - shown;
+                let frac = (start as f32 / max_offset as f32).clamp(0.0, 1.0);
+                let thumb_y = track_y + (track_h - thumb_h) * frac;
+
+                // Use ui_border (not ui_surface) so overlay card opacity checks stay strictly alpha=255.
+                rects.push(UiRectInstance {
+                    rect: [track_x, track_y, track_w, track_h],
+                    fill_rgba: theme.ui_border.to_rgba_u32(70),
+                    border_rgba: 0,
+                    radius_px: track_w * 0.5,
+                    border_width: 0.0,
+                });
+                rects.push(UiRectInstance {
+                    rect: [track_x, thumb_y, track_w, thumb_h],
+                    fill_rgba: theme.foreground.to_rgba_u32(115),
+                    border_rgba: 0,
+                    radius_px: track_w * 0.5,
+                    border_width: 0.0,
+                });
+                Some(CachedOverlayScrollbar {
+                    track_y,
+                    track_h,
+                    thumb_h,
+                    hit_x: px + pw - 14.0 * scale,
+                    hit_w: 14.0 * scale,
+                    max_offset,
+                })
+            } else {
+                None
+            };
+
+            cache.overlay_list = Some(CachedOverlayList {
+                card: CachedRect {
+                    x: px,
+                    y: py,
+                    w: pw,
+                    h: ph,
+                },
+                rows: cached_rows,
+                scrollbar: cached_sb,
+                visible_rows: max_visible,
+            });
         }
 
         // Mobile Touch Accessory Keybar
@@ -994,8 +1255,184 @@ impl UiState {
             }
         }
 
-        // Terminal Inspector HUD (bottom right)
-        if self.inspector_open && !self.inspector_lines.is_empty() {
+        // Terminal Inspector: interactive docked right-side 4-tab panel,
+        // falling back to legacy bottom-right HUD when only `inspector_open` is set.
+        if self.inspector.open {
+            let iw = (380.0 * scale)
+                .min((viewport_w * 0.46).max(260.0 * scale))
+                .min((viewport_w - left_inset - right_inset - 16.0 * scale).max(160.0 * scale));
+            let ix = (viewport_w - right_inset - iw - 8.0 * scale).max(left_inset + 4.0 * scale);
+            let iy = top_inset + tab_h + 4.0 * scale;
+            let ih = (mobile_bar_y - iy - 4.0 * scale).max(120.0 * scale);
+
+            rects.push(UiRectInstance {
+                rect: [ix, iy, iw, ih],
+                fill_rgba: theme.ui_surface.to_rgba_u32(255),
+                border_rgba: theme.accent.to_rgba_u32(230),
+                radius_px: 8.0 * scale,
+                border_width: 1.5,
+            });
+            text_runs.push(UiTextRun {
+                x: ix + 12.0 * scale,
+                y: iy + 10.0 * scale,
+                text: "Terminal Inspector".into(),
+                px_size: 13.0 * scale,
+                rgba: theme.accent.to_rgba_u32(255),
+            });
+
+            let close_w = 24.0 * scale;
+            let close_h = 22.0 * scale;
+            let close_btn = CachedRect {
+                x: ix + iw - close_w - 10.0 * scale,
+                y: iy + 7.0 * scale,
+                w: close_w,
+                h: close_h,
+            };
+            rects.push(UiRectInstance {
+                rect: [close_btn.x, close_btn.y, close_btn.w, close_btn.h],
+                fill_rgba: theme.background.to_rgba_u32(220),
+                border_rgba: theme.ui_border.to_rgba_u32(180),
+                radius_px: 4.0 * scale,
+                border_width: 1.0,
+            });
+            text_runs.push(UiTextRun {
+                x: close_btn.x + 8.0 * scale,
+                y: close_btn.y + 4.0 * scale,
+                text: "x".into(),
+                px_size: 12.0 * scale,
+                rgba: theme.foreground.to_rgba_u32(235),
+            });
+
+            let tab_gap = 6.0 * scale;
+            let tab_area_w = (iw - 24.0 * scale).max(80.0 * scale);
+            let tab_w = ((tab_area_w - tab_gap * 3.0) / 4.0).max(24.0 * scale);
+            let tab_y = iy + 36.0 * scale;
+            let tab_h_pill = 26.0 * scale;
+            let mut tab_rects = [(InspectorTab::Screen, CachedRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }); 4];
+            for (idx, tab) in InspectorTab::ALL.into_iter().enumerate() {
+                let tx = ix + 12.0 * scale + (idx as f32) * (tab_w + tab_gap);
+                let rect = CachedRect {
+                    x: tx,
+                    y: tab_y,
+                    w: tab_w,
+                    h: tab_h_pill,
+                };
+                let active = tab == self.inspector.active_tab;
+                rects.push(UiRectInstance {
+                    rect: [rect.x, rect.y, rect.w, rect.h],
+                    fill_rgba: if active {
+                        theme.accent.to_rgba_u32(225)
+                    } else {
+                        theme.background.to_rgba_u32(220)
+                    },
+                    border_rgba: if active {
+                        theme.accent.to_rgba_u32(255)
+                    } else {
+                        theme.ui_border.to_rgba_u32(180)
+                    },
+                    radius_px: 5.0 * scale,
+                    border_width: 1.0,
+                });
+                let label = tab.label();
+                let est_w = label.chars().count() as f32 * 6.5 * scale;
+                text_runs.push(UiTextRun {
+                    x: rect.x + ((rect.w - est_w) * 0.5).max(4.0 * scale),
+                    y: rect.y + 6.0 * scale,
+                    text: label.into(),
+                    px_size: 11.5 * scale,
+                    rgba: if active {
+                        theme.background.to_rgba_u32(255)
+                    } else {
+                        theme.foreground.to_rgba_u32(215)
+                    },
+                });
+                tab_rects[idx] = (tab, rect);
+            }
+
+            rects.push(UiRectInstance {
+                rect: [ix + 12.0 * scale, iy + 68.0 * scale, (iw - 24.0 * scale).max(1.0), 1.0],
+                fill_rgba: theme.ui_border.to_rgba_u32(150),
+                border_rgba: 0,
+                radius_px: 0.0,
+                border_width: 0.0,
+            });
+
+            let body_y = iy + 74.0 * scale;
+            let body_h = (ih - 82.0 * scale).max(18.0 * scale);
+            let row_h = 17.0 * scale;
+            let visible_lines = (body_h / row_h).floor().max(1.0) as usize;
+            let lines = self.inspector.active_lines();
+            let total = lines.len();
+            let max_offset = total.saturating_sub(visible_lines);
+            let start = self.inspector.scroll_offset.min(max_offset);
+            let has_sb = total > visible_lines;
+            let text_area_w = if has_sb {
+                iw - 30.0 * scale
+            } else {
+                iw - 24.0 * scale
+            };
+            let max_chars = (text_area_w / (6.8 * scale.max(0.5))).floor().max(8.0) as usize;
+
+            if lines.is_empty() {
+                text_runs.push(UiTextRun {
+                    x: ix + 12.0 * scale,
+                    y: body_y,
+                    text: self.inspector.active_tab.empty_hint().into(),
+                    px_size: 11.5 * scale,
+                    rgba: theme.foreground.to_rgba_u32(145),
+                });
+            } else {
+                for (i, line) in lines.into_iter().skip(start).take(visible_lines).enumerate() {
+                    text_runs.push(UiTextRun {
+                        x: ix + 12.0 * scale,
+                        y: body_y + (i as f32) * row_h,
+                        text: truncate_chars(&line, max_chars),
+                        px_size: 11.5 * scale,
+                        rgba: theme.foreground.to_rgba_u32(245),
+                    });
+                }
+            }
+
+            if has_sb {
+                let track_w = 4.0 * scale;
+                let track_x = ix + iw - 9.0 * scale;
+                let track_y = body_y;
+                let track_h = body_h.max(1.0);
+                let visible_ratio = (visible_lines as f32 / total as f32).clamp(0.0, 1.0);
+                let min_thumb_h = (20.0 * scale).min(track_h);
+                let thumb_h = (track_h * visible_ratio).clamp(min_thumb_h, track_h);
+                let frac = (start as f32 / max_offset as f32).clamp(0.0, 1.0);
+                let thumb_y = track_y + (track_h - thumb_h) * frac;
+
+                // Use ui_border (not ui_surface) so overlay opacity checks stay strictly alpha=255.
+                rects.push(UiRectInstance {
+                    rect: [track_x, track_y, track_w, track_h],
+                    fill_rgba: theme.ui_border.to_rgba_u32(70),
+                    border_rgba: 0,
+                    radius_px: track_w * 0.5,
+                    border_width: 0.0,
+                });
+                rects.push(UiRectInstance {
+                    rect: [track_x, thumb_y, track_w, thumb_h],
+                    fill_rgba: theme.foreground.to_rgba_u32(115),
+                    border_rgba: 0,
+                    radius_px: track_w * 0.5,
+                    border_width: 0.0,
+                });
+            }
+
+            cache.inspector_rects = Some(CachedInspectorRects {
+                panel: CachedRect {
+                    x: ix,
+                    y: iy,
+                    w: iw,
+                    h: ih,
+                },
+                close_btn,
+                tabs: tab_rects,
+                visible_lines,
+            });
+        } else if self.inspector_open && !self.inspector_lines.is_empty() {
             let max_chars = self
                 .inspector_lines
                 .iter()
