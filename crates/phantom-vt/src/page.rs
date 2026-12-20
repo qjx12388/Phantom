@@ -14,6 +14,64 @@ pub const ROW_FLAG_WRAPPED: u8 = 1 << 0;
 pub const ROW_FLAG_DIRTY: u8 = 1 << 1;
 pub const ROW_FLAG_NON_ASCII: u8 = 1 << 2;
 pub const ROW_FLAG_WIDE: u8 = 1 << 3;
+pub const ROW_FLAG_RIGHT_PROMPT: u8 = 1 << 4;
+
+#[inline]
+pub(crate) fn is_default_blank(c: &Cell) -> bool {
+    c.is_empty_space() && c.style_id == 0 && c.extra == 0
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RightPromptSplit {
+    pub left_len: usize,
+    pub right_start: usize,
+    pub right_end: usize,
+    pub right_margin: usize,
+}
+
+/// Detects a left prompt segment separated from a right-aligned badge by a blank gap.
+pub(crate) fn detect_right_prompt_split(cells: &[Cell]) -> Option<RightPromptSplit> {
+    let row_cols = cells.len();
+    if row_cols < 4 {
+        return None;
+    }
+    let mut right_end = row_cols;
+    while right_end > 0 && is_default_blank(&cells[right_end - 1]) {
+        right_end -= 1;
+    }
+    let right_margin = row_cols - right_end;
+    if right_end == 0 || right_margin > 1 {
+        return None;
+    }
+
+    let mut best_start = 0usize;
+    let mut best_len = 0usize;
+    let mut idx = 0usize;
+    while idx < right_end {
+        if is_default_blank(&cells[idx]) {
+            let run_start = idx;
+            while idx < right_end && is_default_blank(&cells[idx]) {
+                idx += 1;
+            }
+            let run_len = idx - run_start;
+            if run_len >= 2 && run_len >= best_len {
+                best_start = run_start;
+                best_len = run_len;
+            }
+        } else {
+            idx += 1;
+        }
+    }
+    if best_len < 2 {
+        return None;
+    }
+    Some(RightPromptSplit {
+        left_len: best_start,
+        right_start: best_start + best_len,
+        right_end,
+        right_margin,
+    })
+}
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +133,20 @@ impl RowMeta {
             self.flags |= ROW_FLAG_NON_ASCII;
         } else {
             self.flags &= !ROW_FLAG_NON_ASCII;
+        }
+    }
+
+    #[inline]
+    pub const fn has_right_prompt(self) -> bool {
+        (self.flags & ROW_FLAG_RIGHT_PROMPT) != 0
+    }
+
+    #[inline]
+    pub fn set_right_prompt(&mut self, value: bool) {
+        if value {
+            self.flags |= ROW_FLAG_RIGHT_PROMPT;
+        } else {
+            self.flags &= !ROW_FLAG_RIGHT_PROMPT;
         }
     }
 }
@@ -494,10 +566,7 @@ impl PageRing {
             }
             let r = back.len() - 1;
             let meta = back.row_meta(r);
-            let blank = !meta.is_wrapped()
-                && !back.row_cells(r).iter().any(|c| {
-                    !c.is_empty_space() || c.style_id != 0 || c.extra != 0
-                });
+            let blank = !meta.is_wrapped() && back.row_cells(r).iter().all(is_default_blank);
             if !blank {
                 break;
             }
@@ -544,13 +613,32 @@ impl PageRing {
         }
 
         // Collect logical lines cleanly from cold + hot pages while tracking cursor offset.
-        let mut logical_lines: Vec<(Vec<Cell>, u8, Option<usize>)> =
-            Vec::with_capacity(self.total_rows);
+        struct LogicalLine {
+            cells: Vec<Cell>,
+            zone: u8,
+            cursor_off: Option<usize>,
+            right_prompt: Option<RightPromptSplit>,
+        }
+        let mut logical_lines: Vec<LogicalLine> = Vec::with_capacity(self.total_rows);
         let mut current_line: Vec<Cell> = Vec::new();
         let mut current_zone: u8 = 0;
         let mut current_cursor_off: Option<usize> = None;
 
         self.visit_all_rows(|abs, meta, cells| {
+            if current_line.is_empty()
+                && !meta.is_wrapped()
+                && meta.has_right_prompt()
+                && let Some(split) = detect_right_prompt_split(cells)
+            {
+                logical_lines.push(LogicalLine {
+                    cells: cells[..split.right_end].to_vec(),
+                    zone: meta.semantic_zone,
+                    cursor_off: (abs == cursor_abs_row).then_some(cursor_col as usize),
+                    right_prompt: Some(split),
+                });
+                current_zone = 0;
+                return true;
+            }
             let len_hint = (meta.len_hint as usize).min(cells.len());
             if abs == cursor_abs_row {
                 current_cursor_off = Some(current_line.len() + cursor_col as usize);
@@ -563,23 +651,26 @@ impl PageRing {
             } else {
                 current_line.extend_from_slice(&cells[..len_hint]);
                 // Trim trailing blank cells that carry default style.
-                while current_line
-                    .last()
-                    .is_some_and(|c| c.is_empty_space() && c.style_id == 0 && c.extra == 0)
-                {
+                while current_line.last().is_some_and(is_default_blank) {
                     current_line.pop();
                 }
-                logical_lines.push((
-                    core::mem::take(&mut current_line),
-                    current_zone,
-                    current_cursor_off.take(),
-                ));
+                logical_lines.push(LogicalLine {
+                    cells: core::mem::take(&mut current_line),
+                    zone: current_zone,
+                    cursor_off: current_cursor_off.take(),
+                    right_prompt: None,
+                });
                 current_zone = 0;
             }
             true
         });
         if !current_line.is_empty() || current_cursor_off.is_some() {
-            logical_lines.push((current_line, current_zone, current_cursor_off));
+            logical_lines.push(LogicalLine {
+                cells: current_line,
+                zone: current_zone,
+                cursor_off: current_cursor_off,
+                right_prompt: None,
+            });
         }
 
         // Re-emit wrapped lines at `new_cols`.
@@ -596,13 +687,66 @@ impl PageRing {
         let mut rows_after_cursor = 0usize;
         let mut new_cursor_col = cursor_col.min(new_cols - 1);
 
-        for (line, zone_u8, cur_off) in logical_lines {
-            let zone = match zone_u8 {
+        for logical in logical_lines {
+            let zone = match logical.zone {
                 1 => SemanticZone::Prompt,
                 2 => SemanticZone::Input,
                 3 => SemanticZone::Output,
                 _ => SemanticZone::None,
             };
+            let (line, cur_off) = if let Some(split) = logical.right_prompt {
+                let left = &logical.cells[..split.left_len];
+                let right = &logical.cells[split.right_start..split.right_end];
+                let margin = split.right_margin;
+                let min_needed = left.len() + 2 + right.len() + margin;
+                if min_needed <= cols_usize {
+                    let new_right_start = cols_usize - margin - right.len();
+                    let new_right_end = new_right_start + right.len();
+                    let abs = self.push_blank_row(default_style, zone);
+                    if let Some((dst, meta)) = self.hot_row_pair_mut(abs) {
+                        dst[..left.len()].copy_from_slice(left);
+                        dst[new_right_start..new_right_end].copy_from_slice(right);
+                        meta.len_hint = new_right_end as u16;
+                        meta.set_wrapped(false);
+                        meta.set_right_prompt(true);
+                        meta.set_non_ascii(
+                            left.iter()
+                                .chain(right.iter())
+                                .any(|c| (c.payload & crate::cell::FLAG_COMPLEX) != 0),
+                        );
+                        if left.iter().chain(right.iter()).any(|c| c.is_wide()) {
+                            meta.flags |= ROW_FLAG_WIDE;
+                        }
+                    }
+                    if cursor_seen {
+                        rows_after_cursor += 1;
+                    } else if let Some(off) = logical.cursor_off {
+                        cursor_seen = true;
+                        new_cursor_col = if off >= split.right_start {
+                            (new_right_start + (off - split.right_start)).min(cols_usize - 1) as u16
+                        } else {
+                            off.min(new_right_start.saturating_sub(1)) as u16
+                        };
+                    }
+                    continue;
+                }
+                // Collapse the dead padding gap to one blank cell when too narrow.
+                let mut compact = Vec::with_capacity(left.len() + 1 + right.len());
+                compact.extend_from_slice(left);
+                compact.push(Cell::blank(default_style));
+                compact.extend_from_slice(right);
+                let remapped_off = logical.cursor_off.map(|off| {
+                    if off >= split.right_start {
+                        left.len() + 1 + (off - split.right_start)
+                    } else {
+                        off.min(left.len() + 1)
+                    }
+                });
+                (compact, remapped_off)
+            } else {
+                (logical.cells, logical.cursor_off)
+            };
+
             if line.is_empty() {
                 self.push_blank_row(default_style, zone);
                 if cursor_seen {
@@ -636,6 +780,9 @@ impl PageRing {
                             .iter()
                             .any(|c| (c.payload & crate::cell::FLAG_COMPLEX) != 0),
                     );
+                    if slice.iter().any(|c| c.is_wide()) {
+                        meta.flags |= ROW_FLAG_WIDE;
+                    }
                 }
                 if cursor_seen {
                     rows_after_cursor += 1;

@@ -1243,3 +1243,193 @@ fn vt_inspector_recording_cell_info_and_modes_summary() {
     assert!(modes.iter().any(|m| m == "auto_wrap"));
     assert!(modes.iter().any(|m| m == "bracketed_paste"));
 }
+
+fn row_text(term: &mut Terminal, row: u16) -> String {
+    let (_, cells) = term.visible_row(row).unwrap();
+    cells
+        .iter()
+        .map(|c| c.as_char().unwrap_or(' '))
+        .collect()
+}
+
+fn right_edge(row: &str) -> Option<usize> {
+    row.rfind(|c: char| c != ' ').map(|idx| idx + 1)
+}
+
+#[test]
+fn right_prompt_adapts_across_widen_shrink_rewiden_and_sigwinch() {
+    let mut term = Terminal::new(100, 12);
+
+    // Prompt #1: Powerlevel10k first prompt emits 133;P;k=i + 133;B without 133;A.
+    // Right badge is 8 chars ("21:40:00") with ZLE_RPROMPT_INDENT=1 (ends at col 99).
+    term.feed(b"~ \x1b[K\x1b[89C21:40:00\x1b[97D\x1b]133;P;k=i\x07\x1b]133;B\x07ll\r\n");
+    term.feed(b"\x1b]133;C\x07file_a\r\nfile_b\r\n\x1b]133;D;0;aid=1\x07");
+
+    // Prompt #2: full OSC 133;A + \r\x1b[J + \x1b[K + CUF + right badge + CUB + 133;P;k=i + 133;B.
+    term.feed(
+        b"\x1b]133;A;cl=line;aid=1\x07\r\x1b[J~ \x1b[K\x1b[89C21:40:07\x1b[97D\x1b]133;P;k=i\x07\x1b]133;B\x07echo ok\r\n",
+    );
+    term.feed(b"\x1b]133;C\x07ok\r\n\x1b]133;D;0;aid=1\x07");
+
+    // Active Prompt #3: right badge "21:40:26" (8 chars, col 91..99), cursor on left at col 2.
+    term.feed(
+        b"\x1b]133;A;cl=line;aid=1\x07\r\x1b[J~ \x1b[K\x1b[89C21:40:26\x1b[97D\x1b]133;P;k=i\x07\x1b]133;B\x07",
+    );
+    assert_eq!(term.prompts.blocks().len(), 3);
+    let p1_row = term.prompts.blocks()[0].prompt_row as u16;
+    let p2_row = term.prompts.blocks()[1].prompt_row as u16;
+    let p3_row = term.prompts.blocks()[2].prompt_row as u16;
+    assert_eq!(term.screen().cursor.row, p3_row);
+    assert_eq!(term.screen().cursor.col, 2);
+
+    // Widen 100 -> 160: all 3 prompts re-align to col 159 (right_margin = 1).
+    term.resize(160, 12);
+    for (row, badge) in [(p1_row, "21:40:00"), (p2_row, "21:40:07"), (p3_row, "21:40:26")] {
+        let txt = row_text(&mut term, row);
+        assert!(txt.starts_with("~ "), "row {row}: {txt:?}");
+        assert_eq!(right_edge(&txt), Some(159), "row {row}: {txt:?}");
+        assert!(txt.ends_with(&format!("{badge} ")), "row {row}: {txt:?}");
+    }
+    assert_eq!(term.screen().cursor.row, p3_row);
+    assert_eq!(term.screen().cursor.col, 2);
+
+    // Simulate Zsh SIGWINCH redraw on active Prompt #3 without re-emitting 133;A/133;B.
+    term.feed(b"\r\x1b[J~ \x1b[K\x1b[149C21:40:26\x1b[157D");
+    assert_eq!(term.prompts.blocks().len(), 3);
+
+    // Shrink 160 -> 60 and re-widen 60 -> 140: all 3 prompts stay single-line and flush to cols - 1.
+    for target_cols in [60u16, 140u16] {
+        term.resize(target_cols, 12);
+        let expected_end = target_cols as usize - 1;
+        for (row, badge) in [(p1_row, "21:40:00"), (p2_row, "21:40:07"), (p3_row, "21:40:26")] {
+            let txt = row_text(&mut term, row);
+            assert!(txt.starts_with("~ "), "cols={target_cols} row {row}: {txt:?}");
+            assert_eq!(
+                right_edge(&txt),
+                Some(expected_end),
+                "cols={target_cols} row {row}: {txt:?}"
+            );
+            assert!(
+                txt.ends_with(&format!("{badge} ")),
+                "cols={target_cols} row {row}: {txt:?}"
+            );
+        }
+        assert_eq!(term.screen().cursor.row, p3_row);
+        assert_eq!(term.screen().cursor.col, 2);
+    }
+}
+
+#[test]
+fn prompt_sp_wrap_does_not_merge_command_output_with_next_prompt() {
+    let mut term = Terminal::new(100, 12);
+    let spaces_99 = " ".repeat(99);
+
+    // Output without trailing newline followed by Zsh PROMPT_SP (`%` + 99 spaces wraps row, then `\r \r`).
+    term.feed(b"}");
+    term.feed(format!("\x1b[1m\x1b[7m%\x1b[27m\x1b[1m\x1b[0m{spaces_99}\r \r").as_bytes());
+    term.feed(b"\x1b]133;D;0;aid=1\x07\x1b]133;A;cl=line;aid=1\x07");
+    term.feed(
+        b"\r\x1b[J~ \x1b[K\x1b[86C4s 21:40:15\x1b[97D\x1b]133;P;k=i\x07\x1b]133;B\x07proxy\r\n",
+    );
+    term.feed(b"\x1b]133;C\x07}");
+    term.feed(format!("\x1b[1m\x1b[7m%\x1b[27m\x1b[1m\x1b[0m{spaces_99}\r \r").as_bytes());
+    term.feed(b"\x1b]133;D;0;aid=1\x07\x1b]133;A;cl=line;aid=1\x07");
+    term.feed(
+        b"\r\x1b[J~ \x1b[K\x1b[89C21:40:26\x1b[97D\x1b]133;P;k=i\x07\x1b]133;B\x07",
+    );
+
+    let (meta0, _) = term.visible_row(0).unwrap();
+    assert!(!meta0.is_wrapped(), "PROMPT_SP wrap must be cleared on OSC 133;A");
+    let (meta2, _) = term.visible_row(2).unwrap();
+    assert!(!meta2.is_wrapped(), "second PROMPT_SP wrap must be cleared on OSC 133;A");
+
+    // Widen 100 -> 160: both `}%` rows stay separate and both prompts align to col 159.
+    term.resize(160, 12);
+    let r0 = row_text(&mut term, 0);
+    let r1 = row_text(&mut term, 1);
+    let r2 = row_text(&mut term, 2);
+    let r3 = row_text(&mut term, 3);
+    assert!(r0.starts_with("}%"), "r0={r0:?}");
+    assert!(!r0.contains('~'), "prompt merged onto }}% row: {r0:?}");
+    assert!(r1.starts_with("~ proxy"), "r1={r1:?}");
+    assert_eq!(right_edge(&r1), Some(159), "r1={r1:?}");
+    assert!(r1.ends_with("4s 21:40:15 "), "r1={r1:?}");
+    assert!(r2.starts_with("}%"), "r2={r2:?}");
+    assert!(r3.starts_with("~ "), "r3={r3:?}");
+    assert_eq!(right_edge(&r3), Some(159), "r3={r3:?}");
+    assert!(r3.ends_with("21:40:26 "), "r3={r3:?}");
+    assert_eq!(term.screen().cursor.row, 3);
+    assert_eq!(term.screen().cursor.col, 2);
+
+    // Zsh SIGWINCH `\r\x1b[J` on the active prompt must not erase the preceding `}%` row.
+    term.feed(b"\r\x1b[J");
+    assert!(row_text(&mut term, 2).starts_with("}%"));
+}
+
+#[test]
+fn right_prompt_detection_avoids_false_positives() {
+    let mut term = Terminal::new(80, 10);
+
+    // 1. Output row with large blank gap ending at col 79 must NOT shift on widen.
+    term.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07table\r\n");
+    term.feed(b"\x1b]133;C\x07COL_A\x1b[69CEND_X \r\n\x1b]133;D;0\x07");
+
+    // 2. Prompt row without right prompt where typed command has multiple spaces and ends at col 79.
+    term.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07echo");
+    term.feed(" ".repeat(70).as_bytes());
+    term.feed(b"tail\r\n\x1b]133;C\x07\x1b]133;D;0\x07");
+
+    // 3. Prompt row whose right prompt was cleared with `\x1b[K` before resize.
+    term.feed(b"\x1b]133;A\x07\r\x1b[J~ \x1b[68C21:40:00\x1b[76D\x1b]133;B\x07");
+    term.feed(b"\x1b[K");
+
+    term.resize(120, 10);
+
+    let out_row = row_text(&mut term, 1);
+    assert_eq!(right_edge(&out_row), Some(79), "output row shifted: {out_row:?}");
+    let cmd_row = row_text(&mut term, 2);
+    assert_eq!(right_edge(&cmd_row), Some(80), "command row shifted: {cmd_row:?}");
+    let cleared_prompt = row_text(&mut term, 3);
+    assert_eq!(right_edge(&cleared_prompt), Some(1), "cleared prompt kept badge: {cleared_prompt:?}");
+}
+
+#[test]
+fn two_line_prompt_decsc_right_prompt_and_narrow_collapse() {
+    let mut term = Terminal::new(80, 10);
+
+    // 2-line prompt: line 1 writes right prompt using spaces then \r\n inside Prompt zone.
+    term.feed(b"\x1b]133;A\x07TOP");
+    term.feed(" ".repeat(72).as_bytes());
+    term.feed(b"RIGHT\r\n$ \x1b]133;B\x07\r\n\x1b]133;C\x07\x1b]133;D;0\x07");
+
+    // DECSC/DECRC right prompt with ZLE_RPROMPT_INDENT=1.
+    term.feed(b"\x1b]133;A\x07> \x1b7\x1b[72C12:34\x1b8\x1b]133;B\x07");
+
+    term.resize(120, 10);
+    let line1 = row_text(&mut term, 0);
+    assert!(line1.starts_with("TOP"), "line1={line1:?}");
+    assert_eq!(right_edge(&line1), Some(120), "flush-right line1={line1:?}");
+    assert!(line1.ends_with("RIGHT"), "line1={line1:?}");
+
+    let decsc_row = row_text(&mut term, 2);
+    assert!(decsc_row.starts_with("> "), "decsc_row={decsc_row:?}");
+    assert_eq!(right_edge(&decsc_row), Some(119), "decsc_row={decsc_row:?}");
+    assert!(decsc_row.ends_with("12:34 "), "decsc_row={decsc_row:?}");
+    assert_eq!(term.screen().cursor.row, 2);
+    assert_eq!(term.screen().cursor.col, 2);
+
+    // Ultra-narrow collapse: "> " (2) + gap (2) + "12:34" (5) + margin (1) = 10 > 6.
+    // Must wrap compactly onto 2 rows (no blank padding rows) with cursor on the start row.
+    term.resize(6, 10);
+    let r_start = row_text(&mut term, 3);
+    let r_cont = row_text(&mut term, 4);
+    assert!(r_start.starts_with("> "), "r_start={r_start:?}");
+    assert!(r_start.contains("12") || r_cont.contains("12"), "r_start={r_start:?} r_cont={r_cont:?}");
+    assert_eq!(term.screen().cursor.row, 3);
+    assert_eq!(term.screen().cursor.col, 2);
+    assert_eq!(
+        term.visible_row(5).unwrap().1.iter().filter(|c| !c.is_empty_space()).count(),
+        0,
+        "unexpected extra wrapped blank row"
+    );
+}

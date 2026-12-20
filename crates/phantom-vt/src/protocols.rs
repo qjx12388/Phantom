@@ -503,6 +503,8 @@ pub struct PromptBlockIndex {
     blocks: Vec<PromptBlock>,
     next_id: u64,
     current_zone: SemanticZone,
+    #[serde(default)]
+    seen_osc133: bool,
 }
 
 impl PromptBlockIndex {
@@ -511,6 +513,7 @@ impl PromptBlockIndex {
             blocks: Vec::new(),
             next_id: 1,
             current_zone: SemanticZone::None,
+            seen_osc133: false,
         }
     }
 
@@ -518,15 +521,28 @@ impl PromptBlockIndex {
         self.current_zone
     }
 
+    pub fn has_seen_osc133(&self) -> bool {
+        self.seen_osc133
+    }
+
     pub fn blocks(&self) -> &[PromptBlock] {
         &self.blocks
     }
 
     pub fn handle_osc133(&mut self, payload: &str, abs_row: usize) {
+        self.seen_osc133 = true;
         let mut parts = payload.split(';');
         let marker = parts.next().unwrap_or("");
         match marker {
             "A" => {
+                if let Some(last) = self.blocks.last()
+                    && last.prompt_row == abs_row
+                    && last.output_start_row.is_none()
+                    && last.end_row.is_none()
+                {
+                    self.current_zone = SemanticZone::Prompt;
+                    return;
+                }
                 if let Some(last) = self.blocks.last_mut()
                     && last.end_row.is_none()
                 {
@@ -546,6 +562,37 @@ impl PromptBlockIndex {
                     self.blocks.drain(..512);
                 }
                 self.current_zone = SemanticZone::Prompt;
+            }
+            "P" => {
+                let kind = parts
+                    .find_map(|p| p.strip_prefix("k="))
+                    .unwrap_or("i");
+                self.current_zone = SemanticZone::Prompt;
+                if kind == "i"
+                    && self
+                        .blocks
+                        .last()
+                        .is_none_or(|b| b.output_start_row.is_some() || b.end_row.is_some())
+                {
+                    if let Some(last) = self.blocks.last_mut()
+                        && last.end_row.is_none()
+                    {
+                        last.end_row = Some(abs_row.saturating_sub(1));
+                    }
+                    let id = self.next_id;
+                    self.next_id += 1;
+                    self.blocks.push(PromptBlock {
+                        id,
+                        prompt_row: abs_row,
+                        command_row: None,
+                        output_start_row: None,
+                        end_row: None,
+                        exit_code: None,
+                    });
+                    if self.blocks.len() > 4096 {
+                        self.blocks.drain(..512);
+                    }
+                }
             }
             "B" => {
                 if let Some(last) = self.blocks.last_mut() {

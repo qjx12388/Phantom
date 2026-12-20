@@ -6,7 +6,7 @@ use unicode_width::UnicodeWidthChar;
 use crate::cell::{Cell, Color, GraphemePool, HyperlinkPool, Style, StyleTable};
 use crate::page::{
     DEFAULT_HOT_SCROLLBACK_ROWS, DEFAULT_MAX_SCROLLBACK_ROWS, PageMemoryStats, PageRing,
-    SemanticZone,
+    SemanticZone, detect_right_prompt_split, is_default_blank,
 };
 use crate::parser::Parser;
 use crate::protocols::{
@@ -43,6 +43,13 @@ struct Osc99Pending {
     #[allow(dead_code)]
     urgency: u8,
     occasion: Osc99Occasion,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingRightJump {
+    abs_row: usize,
+    from_col: u16,
+    to_col: u16,
 }
 
 impl Default for Osc99Pending {
@@ -336,6 +343,7 @@ pub struct Terminal {
     selection_bg_override: Option<(u8, u8, u8)>,
     palette_overrides: Box<[Option<(u8, u8, u8)>; 256]>,
     osc99_pending: HashMap<String, Osc99Pending>,
+    pending_right_jump: Option<PendingRightJump>,
     tmux_parser: TmuxParser,
     last_graphic_char: Option<char>,
     cursor_style_code: u16,
@@ -414,6 +422,7 @@ impl Terminal {
             selection_bg_override: None,
             palette_overrides: Box::new([None; 256]),
             osc99_pending: HashMap::new(),
+            pending_right_jump: None,
             tmux_parser: TmuxParser::new(),
             last_graphic_char: None,
             cursor_style_code: 2,
@@ -705,6 +714,7 @@ impl Terminal {
     }
 
     pub fn resize(&mut self, cols: u16, rows: u16) {
+        self.pending_right_jump = None;
         self.primary.resize(cols, rows, false);
         self.alternate.resize(cols, rows, true);
         self.viewport_scroll = self.viewport_scroll.min(self.max_scroll_offset());
@@ -885,6 +895,7 @@ impl Terminal {
             }
         }
         screen.cursor = snap.cursor;
+        self.pending_right_jump = None;
         self.any_dirty = true;
         Ok(())
     }
@@ -1230,9 +1241,11 @@ impl Terminal {
     }
 
     fn do_wrap_newline(&mut self, zone: SemanticZone) {
+        self.pending_right_jump = None;
         let abs_row = self.screen().abs_row(self.screen().cursor.row);
         if let Some((_, meta)) = self.screen_mut().ring.hot_row_pair_mut(abs_row) {
             meta.set_wrapped(true);
+            meta.set_right_prompt(false);
         }
         let left_margin = if self.modes.left_right_margin_mode {
             self.screen().scroll_left
@@ -1242,6 +1255,70 @@ impl Terminal {
         self.screen_mut().cursor.col = left_margin;
         self.screen_mut().cursor.pending_wrap = false;
         self.index_down_with_zone(zone);
+    }
+
+    fn can_track_right_prompt(&self, abs_row: usize) -> bool {
+        !self.using_alt
+            && (!self.prompts.has_seen_osc133()
+                || self
+                    .primary
+                    .ring
+                    .hot_row_meta(abs_row)
+                    .is_some_and(|m| m.semantic_zone == SemanticZone::Prompt as u8))
+    }
+
+    fn maybe_record_right_jump(&mut self, abs_row: usize, from_col: u16, to_col: u16) {
+        if to_col < from_col.saturating_add(2) || !self.can_track_right_prompt(abs_row) {
+            return;
+        }
+        if let Some(j) = self.pending_right_jump
+            && j.abs_row == abs_row
+            && j.to_col.saturating_sub(j.from_col) >= to_col.saturating_sub(from_col)
+        {
+            return;
+        }
+        if let Some(cells) = self.primary.ring.hot_row_cells(abs_row) {
+            let (fc, tc) = (from_col as usize, to_col as usize);
+            if tc <= cells.len() && cells[fc..tc].iter().all(is_default_blank) {
+                self.pending_right_jump = Some(PendingRightJump {
+                    abs_row,
+                    from_col,
+                    to_col,
+                });
+            }
+        }
+    }
+
+    fn maybe_commit_right_jump(&mut self, abs_row: usize, new_col: u16) {
+        let Some(jump) = self.pending_right_jump else {
+            return;
+        };
+        if jump.abs_row != abs_row {
+            self.pending_right_jump = None;
+            return;
+        }
+        if new_col <= jump.from_col {
+            self.pending_right_jump = None;
+            if let Some((cells, meta)) = self.primary.ring.hot_row_pair_mut(abs_row) {
+                let (fc, tc) = (jump.from_col as usize, jump.to_col as usize);
+                if !meta.is_wrapped()
+                    && tc <= cells.len()
+                    && cells[fc..tc].iter().all(is_default_blank)
+                    && detect_right_prompt_split(cells).is_some()
+                {
+                    meta.set_right_prompt(true);
+                }
+            }
+        }
+    }
+
+    fn mark_right_prompt_if_present(&mut self, abs_row: usize) {
+        if let Some((cells, meta)) = self.primary.ring.hot_row_pair_mut(abs_row)
+            && !meta.is_wrapped()
+            && detect_right_prompt_split(cells).is_some()
+        {
+            meta.set_right_prompt(true);
+        }
     }
 
     pub(crate) fn bell(&mut self) {
@@ -1256,13 +1333,22 @@ impl Terminal {
 
     pub(crate) fn carriage_return(&mut self) {
         let lr = self.modes.left_right_margin_mode;
-        let s = self.screen_mut();
-        s.cursor.pending_wrap = false;
-        s.cursor.col = if lr && s.cursor.col >= s.scroll_left {
-            s.scroll_left
-        } else {
-            0
+        let (old_abs, old_col, new_col) = {
+            let s = self.screen_mut();
+            let old_abs = s.abs_row(s.cursor.row);
+            let old_col = s.cursor.col;
+            s.cursor.pending_wrap = false;
+            let new_col = if lr && s.cursor.col >= s.scroll_left {
+                s.scroll_left
+            } else {
+                0
+            };
+            s.cursor.col = new_col;
+            (old_abs, old_col, new_col)
         };
+        if !self.using_alt && new_col < old_col {
+            self.maybe_commit_right_jump(old_abs, new_col);
+        }
     }
 
     pub(crate) fn tab(&mut self) {
@@ -1332,6 +1418,11 @@ impl Terminal {
 
     pub(crate) fn linefeed(&mut self) {
         let zone = self.prompts.current_zone();
+        if !self.using_alt && zone == SemanticZone::Prompt {
+            let abs_row = self.primary.abs_row(self.primary.cursor.row);
+            self.mark_right_prompt_if_present(abs_row);
+        }
+        self.pending_right_jump = None;
         self.screen_mut().cursor.pending_wrap = false;
         self.index_down_with_zone(zone);
     }
@@ -1342,6 +1433,7 @@ impl Terminal {
     }
 
     fn index_down_with_zone(&mut self, zone: SemanticZone) {
+        self.pending_right_jump = None;
         let (row, top, bottom, rows, scroll_left, scroll_right, cols) = {
             let s = self.screen();
             (
@@ -1375,6 +1467,7 @@ impl Terminal {
     }
 
     pub(crate) fn reverse_index(&mut self) {
+        self.pending_right_jump = None;
         let (row, top, bottom) = {
             let s = self.screen();
             (s.cursor.row, s.scroll_top, s.scroll_bottom)
@@ -1397,6 +1490,7 @@ impl Terminal {
     }
 
     fn scroll_region_up(&mut self, top: u16, bottom: u16, count: u16) {
+        self.pending_right_jump = None;
         if top >= bottom {
             return;
         }
@@ -1441,6 +1535,7 @@ impl Terminal {
                 dst[left..=right].fill(Cell::blank(style_id));
                 if full_width {
                     dm.flags = crate::page::ROW_FLAG_DIRTY;
+                    dm.semantic_zone = 0;
                     dm.len_hint = 0;
                 } else {
                     dm.set_dirty(true);
@@ -1450,6 +1545,7 @@ impl Terminal {
     }
 
     fn scroll_region_down(&mut self, top: u16, bottom: u16, count: u16) {
+        self.pending_right_jump = None;
         if top >= bottom {
             return;
         }
@@ -1494,6 +1590,7 @@ impl Terminal {
                 dst[left..=right].fill(Cell::blank(style_id));
                 if full_width {
                     dm.flags = crate::page::ROW_FLAG_DIRTY;
+                    dm.semantic_zone = 0;
                     dm.len_hint = 0;
                 } else {
                     dm.set_dirty(true);
@@ -1503,42 +1600,77 @@ impl Terminal {
     }
 
     pub(crate) fn move_cursor_rel(&mut self, dx: i32, dy: i32) {
-        let s = self.screen_mut();
-        s.cursor.pending_wrap = false;
-        let new_col = (s.cursor.col as i32 + dx).clamp(0, s.cols as i32 - 1) as u16;
-        let new_row = (s.cursor.row as i32 + dy).clamp(0, s.rows as i32 - 1) as u16;
-        s.cursor.col = new_col;
-        s.cursor.row = new_row;
+        let (old_abs, old_col, new_col) = {
+            let s = self.screen_mut();
+            let old_abs = s.abs_row(s.cursor.row);
+            let old_col = s.cursor.col;
+            s.cursor.pending_wrap = false;
+            let new_col = (s.cursor.col as i32 + dx).clamp(0, s.cols as i32 - 1) as u16;
+            let new_row = (s.cursor.row as i32 + dy).clamp(0, s.rows as i32 - 1) as u16;
+            s.cursor.col = new_col;
+            s.cursor.row = new_row;
+            (old_abs, old_col, new_col)
+        };
+        if !self.using_alt {
+            if dy == 0 && new_col > old_col {
+                self.maybe_record_right_jump(old_abs, old_col, new_col);
+            } else if dy == 0 && new_col < old_col {
+                self.maybe_commit_right_jump(old_abs, new_col);
+            } else if dy != 0 {
+                self.pending_right_jump = None;
+            }
+        }
     }
 
     pub(crate) fn set_cursor_col(&mut self, col: u16) {
         let origin = self.modes.origin_mode;
         let lr = self.modes.left_right_margin_mode;
-        let s = self.screen_mut();
-        s.cursor.pending_wrap = false;
-        if origin && lr {
-            s.cursor.col = (s.scroll_left.saturating_add(col)).min(s.scroll_right);
-        } else {
-            s.cursor.col = col.min(s.cols.saturating_sub(1));
+        let (old_abs, old_col, new_col) = {
+            let s = self.screen_mut();
+            let old_abs = s.abs_row(s.cursor.row);
+            let old_col = s.cursor.col;
+            s.cursor.pending_wrap = false;
+            let new_col = if origin && lr {
+                (s.scroll_left.saturating_add(col)).min(s.scroll_right)
+            } else {
+                col.min(s.cols.saturating_sub(1))
+            };
+            s.cursor.col = new_col;
+            (old_abs, old_col, new_col)
+        };
+        if !self.using_alt {
+            if new_col > old_col {
+                self.maybe_record_right_jump(old_abs, old_col, new_col);
+            } else if new_col < old_col {
+                self.maybe_commit_right_jump(old_abs, new_col);
+            }
         }
     }
 
     pub(crate) fn set_cursor_row(&mut self, row: u16) {
         let origin = self.modes.origin_mode;
-        let s = self.screen_mut();
-        s.cursor.pending_wrap = false;
-        let base = if origin { s.scroll_top } else { 0 };
-        let max = if origin {
-            s.scroll_bottom
-        } else {
-            s.rows.saturating_sub(1)
+        let (old_row, new_row) = {
+            let s = self.screen_mut();
+            let old_row = s.cursor.row;
+            s.cursor.pending_wrap = false;
+            let base = if origin { s.scroll_top } else { 0 };
+            let max = if origin {
+                s.scroll_bottom
+            } else {
+                s.rows.saturating_sub(1)
+            };
+            let new_row = (base + row).min(max);
+            s.cursor.row = new_row;
+            (old_row, new_row)
         };
-        s.cursor.row = (base + row).min(max);
+        if new_row != old_row {
+            self.pending_right_jump = None;
+        }
     }
 
     pub(crate) fn set_cursor_pos(&mut self, col: u16, row: u16) {
-        self.set_cursor_col(col);
         self.set_cursor_row(row);
+        self.set_cursor_col(col);
     }
 
     pub(crate) fn erase_in_line(&mut self, mode: u16) {
@@ -1556,6 +1688,8 @@ impl Terminal {
                 0 => {
                     cells[col..cols].fill(Cell::blank(style_id));
                     meta.len_hint = meta.len_hint.min(col as u16);
+                    meta.set_right_prompt(false);
+                    meta.set_wrapped(false);
                 }
                 1 => {
                     let end = (col + 1).min(cols);
@@ -1565,10 +1699,14 @@ impl Terminal {
                     cells.fill(Cell::blank(style_id));
                     meta.len_hint = 0;
                     meta.set_wrapped(false);
+                    meta.set_right_prompt(false);
                 }
                 _ => {}
             }
             meta.set_dirty(true);
+        }
+        if matches!(mode, 0 | 2) {
+            self.pending_right_jump = None;
         }
     }
 
@@ -1589,6 +1727,8 @@ impl Terminal {
                         cells.fill(Cell::blank(style_id));
                         meta.len_hint = 0;
                         meta.set_wrapped(false);
+                        meta.set_right_prompt(false);
+                        meta.semantic_zone = SemanticZone::None as u8;
                         meta.set_dirty(true);
                     }
                 }
@@ -1601,6 +1741,8 @@ impl Terminal {
                         cells.fill(Cell::blank(style_id));
                         meta.len_hint = 0;
                         meta.set_wrapped(false);
+                        meta.set_right_prompt(false);
+                        meta.semantic_zone = SemanticZone::None as u8;
                         meta.set_dirty(true);
                     }
                 }
@@ -1626,6 +1768,8 @@ impl Terminal {
                             cells.fill(Cell::blank(style_id));
                             meta.len_hint = 0;
                             meta.set_wrapped(false);
+                            meta.set_right_prompt(false);
+                            meta.semantic_zone = SemanticZone::None as u8;
                             meta.set_dirty(true);
                         }
                     }
@@ -1633,6 +1777,7 @@ impl Terminal {
             }
             _ => {}
         }
+        self.pending_right_jump = None;
     }
 
     pub(crate) fn erase_chars(&mut self, count: u16) {
@@ -1775,12 +1920,26 @@ impl Terminal {
 
     pub(crate) fn restore_cursor(&mut self) {
         if let Some(saved) = self.screen_mut().saved.clone() {
-            let s = self.screen_mut();
-            s.cursor.col = saved.cursor.col.min(s.cols.saturating_sub(1));
-            s.cursor.row = saved.cursor.row.min(s.rows.saturating_sub(1));
-            s.cursor.pending_wrap = false;
+            let (old_abs, old_col, new_abs, new_col) = {
+                let s = self.screen_mut();
+                let old_abs = s.abs_row(s.cursor.row);
+                let old_col = s.cursor.col;
+                s.cursor.col = saved.cursor.col.min(s.cols.saturating_sub(1));
+                s.cursor.row = saved.cursor.row.min(s.rows.saturating_sub(1));
+                s.cursor.pending_wrap = false;
+                let new_abs = s.abs_row(s.cursor.row);
+                let new_col = s.cursor.col;
+                (old_abs, old_col, new_abs, new_col)
+            };
             self.modes.origin_mode = saved.origin_mode;
             self.set_active_style(saved.style);
+            if !self.using_alt {
+                if new_abs == old_abs && new_col < old_col {
+                    self.maybe_commit_right_jump(new_abs, new_col);
+                } else if new_abs != old_abs {
+                    self.pending_right_jump = None;
+                }
+            }
         }
     }
 
@@ -1919,6 +2078,7 @@ impl Terminal {
         self.pointer_shape = None;
         self.viewport_scroll = 0;
         self.selection = None;
+        self.pending_right_jump = None;
     }
 
     pub(crate) fn soft_reset(&mut self) {
@@ -1931,6 +2091,7 @@ impl Terminal {
         self.active_style_id = 0;
         self.active_hyperlink_id = 0;
         self.last_graphic_char = None;
+        self.pending_right_jump = None;
         let s = self.screen_mut();
         s.cursor.visible = true;
         s.cursor.pending_wrap = false;
@@ -1942,6 +2103,7 @@ impl Terminal {
     }
 
     pub(crate) fn decaln(&mut self) {
+        self.pending_right_jump = None;
         self.modes.origin_mode = false;
         self.modes.left_right_margin_mode = false;
         let (rows, cols, base) = {
@@ -1960,6 +2122,7 @@ impl Terminal {
             if let Some((cells, meta)) = self.screen_mut().ring.hot_row_pair_mut(base + r) {
                 cells.fill(fill);
                 meta.flags = crate::page::ROW_FLAG_DIRTY;
+                meta.semantic_zone = 0;
                 meta.len_hint = cols;
             }
         }
@@ -2360,7 +2523,60 @@ impl Terminal {
     }
 
     pub(crate) fn handle_osc133(&mut self, payload: &str) {
-        let abs_row = self.screen().abs_row(self.screen().cursor.row);
+        let (abs_row, col) = {
+            let s = self.screen();
+            (s.abs_row(s.cursor.row), s.cursor.col)
+        };
+        let mut parts = payload.split(';');
+        let marker = parts.next().unwrap_or("");
+        match marker {
+            "A" => {
+                if !self.using_alt {
+                    // Break Zsh PROMPT_SP soft-wrap so command output does not merge with the new prompt on reflow.
+                    if col == 0
+                        && abs_row > 0
+                        && let Some((_, prev_meta)) =
+                            self.primary.ring.hot_row_pair_mut(abs_row - 1)
+                    {
+                        prev_meta.set_wrapped(false);
+                    }
+                    if let Some((_, meta)) = self.primary.ring.hot_row_pair_mut(abs_row) {
+                        meta.semantic_zone = SemanticZone::Prompt as u8;
+                    }
+                }
+                self.pending_right_jump = None;
+            }
+            "P" => {
+                let kind = parts.find_map(|p| p.strip_prefix("k=")).unwrap_or("i");
+                if !self.using_alt {
+                    if kind == "i"
+                        && abs_row > 0
+                        && let Some((_, prev_meta)) =
+                            self.primary.ring.hot_row_pair_mut(abs_row - 1)
+                        && prev_meta.semantic_zone != SemanticZone::Prompt as u8
+                    {
+                        prev_meta.set_wrapped(false);
+                    }
+                    if let Some((_, meta)) = self.primary.ring.hot_row_pair_mut(abs_row) {
+                        meta.semantic_zone = SemanticZone::Prompt as u8;
+                    }
+                }
+            }
+            "B" => {
+                if !self.using_alt {
+                    if let Some((_, meta)) = self.primary.ring.hot_row_pair_mut(abs_row)
+                        && meta.semantic_zone == SemanticZone::None as u8
+                    {
+                        meta.semantic_zone = SemanticZone::Prompt as u8;
+                    }
+                    self.mark_right_prompt_if_present(abs_row);
+                }
+            }
+            "C" | "D" => {
+                self.pending_right_jump = None;
+            }
+            _ => {}
+        }
         self.prompts.handle_osc133(payload, abs_row);
     }
 
