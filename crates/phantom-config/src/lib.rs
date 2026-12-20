@@ -173,6 +173,7 @@ pub struct Config {
     pub search_selected_foreground: RgbColor,
     pub search_selected_background: RgbColor,
     pub background_blur: bool,
+    pub background_blur_style: String,
     pub scrollback_lines: usize,
     pub scrollback_limit_bytes: usize,
     pub hot_scrollback_lines: usize,
@@ -271,6 +272,7 @@ pub struct Config {
     pub title_report: bool,
     pub image_storage_limit: u64,
     pub quick_terminal_position: String,
+    pub quick_terminal_size: String,
     pub quick_terminal_screen: String,
     pub quick_terminal_animation_duration: f32,
     pub quick_terminal_autohide: bool,
@@ -300,6 +302,7 @@ pub struct Config {
     pub clipboard_trim_trailing_spaces: bool,
     pub clipboard_paste_protection: bool,
     pub clipboard_paste_bracketed_safe: bool,
+    pub custom_links: Vec<String>,
     pub link_url: bool,
     pub link_osc8: bool,
     pub link_previews: String,
@@ -397,6 +400,7 @@ impl Default for Config {
             search_selected_foreground: RgbColor::new(0x00, 0x00, 0x00),
             search_selected_background: RgbColor::new(0xf2, 0xa5, 0x7e),
             background_blur: false,
+            background_blur_style: "false".into(),
             scrollback_lines: 100_000,
             scrollback_limit_bytes: 50_000_000,
             hot_scrollback_lines: 4096,
@@ -495,12 +499,13 @@ impl Default for Config {
             title_report: false,
             image_storage_limit: 320_000_000,
             quick_terminal_position: "top".into(),
+            quick_terminal_size: String::new(),
             quick_terminal_screen: "main".into(),
             quick_terminal_animation_duration: 0.2,
             quick_terminal_autohide: cfg!(target_os = "macos"),
             quick_terminal_space_behavior: "move".into(),
             quick_terminal_keyboard_interactivity: "on-demand".into(),
-            quit_after_last_window_closed: false,
+            quit_after_last_window_closed: true,
             confirm_close_surface: "true".into(),
             keybindings: default_keybindings(),
             keybind_rules: Vec::new(),
@@ -524,6 +529,7 @@ impl Default for Config {
             clipboard_trim_trailing_spaces: true,
             clipboard_paste_protection: true,
             clipboard_paste_bracketed_safe: true,
+            custom_links: Vec::new(),
             link_url: true,
             link_osc8: true,
             link_previews: "true".into(),
@@ -771,6 +777,24 @@ impl Config {
         }
     }
 
+    /// Parses `clipboard_codepoint_map` entries into `(start_cp, end_cp, replacement)` tuples,
+    /// decoding `U+XXXX` replacement codepoints to UTF-8 strings.
+    pub fn parsed_clipboard_codepoint_map(&self) -> Vec<(u32, u32, String)> {
+        let mut out = Vec::new();
+        for (range_raw, repl_raw) in &self.clipboard_codepoint_map {
+            let Ok(ranges) = ghostty::parse_clipboard_codepoint_ranges(range_raw) else {
+                continue;
+            };
+            let Some(repl) = ghostty::decode_clipboard_replacement(repl_raw) else {
+                continue;
+            };
+            for (start, end) in ranges {
+                out.push((start, end, repl.clone()));
+            }
+        }
+        out
+    }
+
     /// Formats the active configuration in Ghostty `key = value` format (`--show-config`).
     pub fn format_ghostty_config(&self) -> String {
         let mut out = String::new();
@@ -820,6 +844,14 @@ impl Config {
         ));
         out.push_str(&format!("cursor-style-blink = {}\n", self.cursor_blink));
         out.push_str(&format!("background-opacity = {}\n", self.opacity));
+        out.push_str(&format!(
+            "background-blur = {}\n",
+            if self.background_blur_style.is_empty() {
+                if self.background_blur { "true" } else { "false" }
+            } else {
+                &self.background_blur_style
+            }
+        ));
         out.push_str(&format!("faint-opacity = {}\n", self.faint_opacity));
         out.push_str(&format!(
             "unfocused-split-opacity = {}\n",
@@ -864,6 +896,15 @@ impl Config {
         for (k, v) in &self.env {
             out.push_str(&format!("env = {k}={v}\n"));
         }
+        for link in &self.custom_links {
+            out.push_str(&format!("link = {link}\n"));
+        }
+        if !self.quick_terminal_size.is_empty() {
+            out.push_str(&format!(
+                "quick-terminal-size = {}\n",
+                self.quick_terminal_size
+            ));
+        }
         if !self.custom_shader_paths.is_empty() {
             for shader in &self.custom_shader_paths {
                 out.push_str(&format!("custom-shader = {shader}\n"));
@@ -897,6 +938,7 @@ impl Config {
                     | "cursor-style"
                     | "cursor-style-blink"
                     | "background-opacity"
+                    | "background-blur"
                     | "faint-opacity"
                     | "unfocused-split-opacity"
                     | "window-padding-x"
@@ -911,6 +953,8 @@ impl Config {
                     | "working-directory"
                     | "title"
                     | "env"
+                    | "link"
+                    | "quick-terminal-size"
                     | "custom-shader"
                     | "key-remap"
                     | "keybind"
@@ -1117,7 +1161,16 @@ impl Config {
             out.push_str(&format!("background-opacity = {}\n", self.opacity));
         }
         push_if_ne!("background-opacity-cells", self.background_opacity_cells, def.background_opacity_cells);
-        push_if_ne!("background-blur", self.background_blur, def.background_blur);
+        if self.background_blur != def.background_blur
+            || self.background_blur_style != def.background_blur_style
+        {
+            let blur_val = if self.background_blur_style.is_empty() {
+                if self.background_blur { "true" } else { "false" }
+            } else {
+                &self.background_blur_style
+            };
+            out.push_str(&format!("background-blur = {blur_val}\n"));
+        }
         if (self.faint_opacity - def.faint_opacity).abs() > f32::EPSILON {
             out.push_str(&format!("faint-opacity = {}\n", self.faint_opacity));
         }
@@ -1164,6 +1217,9 @@ impl Config {
         push_if_ne!("scrollback-limit-lines", self.scrollback_lines, def.scrollback_lines);
         push_if_ne!("scrollback-compression", self.scrollback_compression, def.scrollback_compression);
         push_if_ne!("scrollbar", self.scrollbar, def.scrollbar);
+        for link in &self.custom_links {
+            out.push_str(&format!("link = {link}\n"));
+        }
         push_if_ne!("link-url", self.link_url, def.link_url);
         push_if_ne!("link-osc8", self.link_osc8, def.link_osc8);
         push_if_ne!("link-previews", self.link_previews, def.link_previews);
@@ -1273,6 +1329,7 @@ impl Config {
             out.push_str(&format!("undo-timeout = {}ms\n", self.undo_timeout_ms));
         }
         push_if_ne!("quick-terminal-position", self.quick_terminal_position, def.quick_terminal_position);
+        push_if_ne!("quick-terminal-size", self.quick_terminal_size, def.quick_terminal_size);
         push_if_ne!("quick-terminal-screen", self.quick_terminal_screen, def.quick_terminal_screen);
         if (self.quick_terminal_animation_duration - def.quick_terminal_animation_duration).abs() > f32::EPSILON {
             out.push_str(&format!("quick-terminal-animation-duration = {}\n", self.quick_terminal_animation_duration));

@@ -620,6 +620,8 @@ pub fn explain_ghostty_key(key: &str) -> Option<&'static str> {
         "auto-update" => Some("Control the auto-update functionality of Ghostty. This is only supported on macOS currently, since Linux builds are distributed via package managers that are not centrally controlled by Ghostty. Checking or downloading an update does not send any information to the project beyond standard network information mandated by the underlying protocols. To put it another way: Ghostty doesn't explicitly add any tracking to the update process."),
         "auto-update-channel" => Some("The release channel to use for auto-updates. The default value of this matches the release channel of the currently running Ghostty version. If you download a pre-release version of Ghostty then this will be set to `tip` and you will receive pre-release updates. If you download a stable version of Ghostty then this will be set to `stable` and you will receive stable updates. Valid values are: * `stable` - Stable, tagged releases such as \"1.0.0\"."),
         "scrollback-limit" => Some("Legacy compatibility alias for `scrollback-limit-lines`."),
+        "link" => Some("Match a regular expression against terminal text and associate clicking it with an action. Repeatable; earlier links take precedence over later links, and `link-url` always has lowest priority."),
+        "quick-terminal-size" => Some("The size of the quick terminal as one or two comma-separated values with `%` or `px` suffixes (e.g. `20%`, `300px`, `50%,500px`). Primary axis first, optional secondary axis second."),
         _ => None,
     }
 }

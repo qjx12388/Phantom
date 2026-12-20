@@ -38,7 +38,8 @@ const BELL_FEATURES_DEFAULT: &[&str] = &["attention", "title"];
 const APP_NOTIFICATIONS_ALL: &[&str] = &["clipboard-copy", "config-reload"];
 
 pub fn is_known_ghostty_key(key: &str) -> bool {
-    key == "scrollback-limit" || GHOSTTY_KNOWN_KEYS.contains(&key)
+    matches!(key, "scrollback-limit" | "link" | "quick-terminal-size")
+        || GHOSTTY_KNOWN_KEYS.contains(&key)
 }
 
 pub fn is_known_ghostty_action(action: &str) -> bool {
@@ -67,11 +68,13 @@ fn is_repeatable_key(key: &str) -> bool {
             | "palette"
             | "env"
             | "input"
+            | "link"
             | "keybind"
             | "key-remap"
             | "config-file"
             | "command-palette-entry"
             | "custom-shader"
+            | "gtk-custom-css"
     )
 }
 
@@ -407,6 +410,15 @@ fn parse_command_palette_entry(val: &str) -> Result<CommandPaletteEntry, String>
 }
 
 fn normalize_trigger(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let (mut is_physical, raw) = if trimmed
+        .get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case("physical:"))
+    {
+        (true, &trimmed[9..])
+    } else {
+        (false, trimmed)
+    };
     let mut mods: Vec<&str> = Vec::new();
     let mut key_part = String::new();
     let (prefix_str, trailing_plus) = if let Some(stripped) = raw.strip_suffix("++") {
@@ -458,6 +470,12 @@ fn normalize_trigger(raw: &str) -> String {
                 _ => {}
             }
         } else {
+            let low = if let Some(stripped) = low.strip_prefix("physical:") {
+                is_physical = true;
+                stripped.to_owned()
+            } else {
+                low
+            };
             key_part = match low.as_str() {
                 "plus" => "+".into(),
                 "equal" => "=".into(),
@@ -478,7 +496,11 @@ fn normalize_trigger(raw: &str) -> String {
         }
     }
     ordered.push_str(&key_part);
-    ordered
+    if is_physical {
+        format!("physical:{ordered}")
+    } else {
+        ordered
+    }
 }
 
 fn split_key_sequence(lhs: &str) -> Vec<String> {
@@ -569,6 +591,86 @@ fn parse_keybind_rule(val: &str) -> Option<KeybindRule> {
     })
 }
 
+fn parse_unicode_scalar(raw: &str) -> Result<u32, String> {
+    let hex = raw
+        .trim()
+        .strip_prefix("U+")
+        .or_else(|| raw.trim().strip_prefix("u+"))
+        .ok_or_else(|| format!("expected 'U+XXXX' codepoint, got '{raw}'"))?;
+    let cp = u32::from_str_radix(hex, 16)
+        .map_err(|_| format!("invalid hex codepoint '{raw}'"))?;
+    if cp > 0x10_FFFF {
+        return Err(format!("codepoint out of range '{raw}'"));
+    }
+    Ok(cp)
+}
+
+pub(crate) fn parse_clipboard_codepoint_ranges(raw: &str) -> Result<Vec<(u32, u32)>, String> {
+    let mut out = Vec::new();
+    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some((start_s, end_s)) = part.split_once('-') {
+            let start = parse_unicode_scalar(start_s)?;
+            let end = parse_unicode_scalar(end_s)?;
+            if start > end {
+                return Err(format!("codepoint range start exceeds end in '{part}'"));
+            }
+            out.push((start, end));
+        } else {
+            let cp = parse_unicode_scalar(part)?;
+            out.push((cp, cp));
+        }
+    }
+    if out.is_empty() {
+        return Err("expected at least one codepoint or range".into());
+    }
+    Ok(out)
+}
+
+pub(crate) fn decode_clipboard_replacement(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if let Some(hex) = trimmed.strip_prefix("U+") {
+        let cp = u32::from_str_radix(hex, 16).ok()?;
+        return char::from_u32(cp).map(|c| c.to_string());
+    }
+    Some(trimmed.to_owned())
+}
+
+fn validate_quick_terminal_size_part(part: &str) -> Result<(), String> {
+    if part.is_empty() {
+        return Err("quick-terminal-size value cannot be empty".into());
+    }
+    if let Some(px) = part.strip_suffix("px") {
+        px.parse::<u32>()
+            .map_err(|_| format!("invalid pixel size '{part}'"))?;
+        return Ok(());
+    }
+    if let Some(pct) = part.strip_suffix('%') {
+        let v = pct
+            .parse::<f32>()
+            .map_err(|_| format!("invalid percentage size '{part}'"))?;
+        if !v.is_finite() || v < 0.0 {
+            return Err(format!("percentage size must be non-negative, got '{part}'"));
+        }
+        return Ok(());
+    }
+    Err(format!("quick-terminal-size requires 'px' or '%' suffix, got '{part}'"))
+}
+
+fn validate_quick_terminal_size(val: &str) -> Result<(), String> {
+    let mut parts = val.split(',').map(str::trim);
+    let primary = parts
+        .next()
+        .ok_or_else(|| "quick-terminal-size requires a value".to_owned())?;
+    validate_quick_terminal_size_part(primary)?;
+    if let Some(secondary) = parts.next() {
+        validate_quick_terminal_size_part(secondary)?;
+    }
+    if parts.next().is_some() {
+        return Err("quick-terminal-size accepts at most two comma-separated values".into());
+    }
+    Ok(())
+}
+
 fn parse_limit_bytes(val: &str) -> Result<usize, String> {
     if val.eq_ignore_ascii_case("unlimited") {
         Ok(usize::MAX)
@@ -614,7 +716,6 @@ fn validate_ghostty_entry(key: &str, val: &str) -> Result<(), String> {
         | "link-url"
         | "link-osc8"
         | "maximize"
-        | "fullscreen"
         | "wait-after-command"
         | "window-padding-balance"
         | "window-vsync"
@@ -668,9 +769,35 @@ fn validate_ghostty_entry(key: &str, val: &str) -> Result<(), String> {
         | "font-variation-bold-italic" => {
             parse_font_variation(val)?;
         }
-        "font-codepoint-map" | "clipboard-codepoint-map" => {
+        "fullscreen" => {
+            if !matches!(
+                val,
+                "false"
+                    | "true"
+                    | "non-native"
+                    | "non-native-visible-menu"
+                    | "non-native-padded-notch"
+            ) {
+                return Err(format!("invalid fullscreen '{val}'"));
+            }
+        }
+        "font-codepoint-map" => {
             if !val.contains('=') {
                 return Err("expected 'codepoint=target'".into());
+            }
+        }
+        "clipboard-codepoint-map" => {
+            let Some((range_raw, repl_raw)) = val.split_once('=') else {
+                return Err("expected 'codepoint=target'".into());
+            };
+            parse_clipboard_codepoint_ranges(range_raw)?;
+            let repl = repl_raw.trim();
+            if let Some(hex) = repl.strip_prefix("U+") {
+                let cp = u32::from_str_radix(hex, 16)
+                    .map_err(|_| format!("invalid replacement codepoint '{repl}'"))?;
+                if char::from_u32(cp).is_none() {
+                    return Err(format!("invalid Unicode scalar '{repl}'"));
+                }
             }
         }
         "font-synthetic-style" => {
@@ -731,20 +858,26 @@ fn validate_ghostty_entry(key: &str, val: &str) -> Result<(), String> {
         }
         "background"
         | "foreground"
-        | "selection-foreground"
-        | "selection-background"
-        | "cursor-color"
-        | "cursor-text"
         | "unfocused-split-fill"
         | "split-divider-color"
-        | "search-foreground"
-        | "search-background"
-        | "search-selected-foreground"
-        | "search-selected-background"
         | "window-titlebar-background"
         | "window-titlebar-foreground"
         | "macos-icon-ghost-color" => {
             RgbColor::from_hex(val).ok_or_else(|| format!("invalid color '{val}'"))?;
+        }
+        "selection-foreground"
+        | "selection-background"
+        | "cursor-color"
+        | "cursor-text"
+        | "search-foreground"
+        | "search-background"
+        | "search-selected-foreground"
+        | "search-selected-background" => {
+            if !matches!(val, "cell-foreground" | "cell-background")
+                && RgbColor::from_hex(val).is_none()
+            {
+                return Err(format!("invalid color '{val}'"));
+            }
         }
         "bold-color" => {
             if !val.eq_ignore_ascii_case("bright") && RgbColor::from_hex(val).is_none() {
@@ -771,6 +904,7 @@ fn validate_ghostty_entry(key: &str, val: &str) -> Result<(), String> {
                     | "top-center"
                     | "top-right"
                     | "center-left"
+                    | "center-center"
                     | "center"
                     | "center-right"
                     | "bottom-left"
@@ -807,8 +941,13 @@ fn validate_ghostty_entry(key: &str, val: &str) -> Result<(), String> {
             }
         }
         "background-blur" => {
-            if parse_bool_strict(val).is_none() && val.parse::<i32>().is_err() {
-                return Err(format!("expected boolean or blur radius, got '{val}'"));
+            if parse_bool_strict(val).is_none()
+                && !matches!(val, "macos-glass-regular" | "macos-glass-clear")
+                && val.parse::<u8>().is_err()
+            {
+                return Err(format!(
+                    "expected boolean, 0..=255 blur radius, 'macos-glass-regular', or 'macos-glass-clear', got '{val}'"
+                ));
             }
         }
         "cursor-style" => {
@@ -839,7 +978,7 @@ fn validate_ghostty_entry(key: &str, val: &str) -> Result<(), String> {
             for flag in val.split(',').map(|s| s.trim().to_ascii_lowercase()) {
                 if !matches!(
                     flag.as_str(),
-                    "keystroke" | "no-keystroke" | "output" | "no-output"
+                    "true" | "false" | "keystroke" | "no-keystroke" | "output" | "no-output"
                 ) {
                     return Err(format!("invalid scroll-to-bottom flag '{flag}'"));
                 }
@@ -990,6 +1129,9 @@ fn validate_ghostty_entry(key: &str, val: &str) -> Result<(), String> {
             if !matches!(val, "top" | "bottom" | "left" | "right" | "center") {
                 return Err(format!("invalid quick-terminal-position '{val}'"));
             }
+        }
+        "quick-terminal-size" => {
+            validate_quick_terminal_size(val)?;
         }
         "quick-terminal-screen" => {
             if !matches!(val, "main" | "mouse" | "macos-menu-bar") {
@@ -1786,7 +1928,10 @@ fn apply_ghostty_entry(
             }
         }
         "palette" => {
-            if let Some((idx_str, hex_str)) = val.split_once('=')
+            if val.is_empty() {
+                cfg.theme.palette = ghostty_default().palette;
+                cfg.theme.palette_ext.clear();
+            } else if let Some((idx_str, hex_str)) = val.split_once('=')
                 && let (Ok(idx), Some(color)) =
                     (idx_str.trim().parse::<u8>(), RgbColor::from_hex(hex_str))
             {
@@ -1827,11 +1972,20 @@ fn apply_ghostty_entry(
             cfg.background_opacity_cells = parse_bool_default(val, false);
         }
         "background-blur" => {
-            cfg.background_blur = if let Ok(radius) = val.parse::<i32>() {
-                radius > 0
-            } else {
-                parse_bool_default(val, false)
-            };
+            let low = val.to_ascii_lowercase();
+            if val.is_empty() {
+                cfg.background_blur = false;
+                cfg.background_blur_style = "false".into();
+            } else if matches!(low.as_str(), "macos-glass-regular" | "macos-glass-clear") {
+                cfg.background_blur = true;
+                cfg.background_blur_style = low;
+            } else if let Ok(radius) = val.parse::<u8>() {
+                cfg.background_blur = radius > 0;
+                cfg.background_blur_style = radius.to_string();
+            } else if let Some(enabled) = parse_bool_strict(val) {
+                cfg.background_blur = enabled;
+                cfg.background_blur_style = if enabled { "true" } else { "false" }.into();
+            }
         }
         "scrollback-limit" | "scrollback-limit-lines" => {
             if val.eq_ignore_ascii_case("unlimited") {
@@ -1856,6 +2010,13 @@ fn apply_ghostty_entry(
         "scrollbar" => {
             if !val.is_empty() {
                 cfg.scrollbar = val.to_ascii_lowercase();
+            }
+        }
+        "link" => {
+            if val.is_empty() {
+                cfg.custom_links.clear();
+            } else {
+                cfg.custom_links.push(val.to_owned());
             }
         }
         "link-url" => {
@@ -2012,7 +2173,7 @@ fn apply_ghostty_entry(
             cfg.wait_after_command = parse_bool_default(val, false);
         }
         "quit-after-last-window-closed" => {
-            cfg.quit_after_last_window_closed = parse_bool_default(val, false);
+            cfg.quit_after_last_window_closed = parse_bool_default(val, true);
         }
         "quit-after-last-window-closed-delay" => {
             if val.is_empty() {
@@ -2162,12 +2323,15 @@ fn apply_ghostty_entry(
             cfg.maximize = parse_bool_default(val, false);
         }
         "fullscreen" => {
-            cfg.fullscreen = parse_bool_default(val, false);
+            cfg.fullscreen = !val.is_empty() && !val.eq_ignore_ascii_case("false");
         }
         "quick-terminal-position" => {
             if !val.is_empty() {
                 cfg.quick_terminal_position = val.to_ascii_lowercase();
             }
+        }
+        "quick-terminal-size" => {
+            cfg.quick_terminal_size = val.to_owned();
         }
         "quick-terminal-screen" => {
             if !val.is_empty() {
@@ -2385,6 +2549,14 @@ fn apply_ghostty_entry(
         "scroll-to-bottom" => {
             for flag in val.split(',').map(|s| s.trim().to_ascii_lowercase()) {
                 match flag.as_str() {
+                    "true" => {
+                        cfg.scroll_to_bottom_on_keystroke = true;
+                        cfg.scroll_to_bottom_on_output = true;
+                    }
+                    "false" => {
+                        cfg.scroll_to_bottom_on_keystroke = false;
+                        cfg.scroll_to_bottom_on_output = false;
+                    }
                     "keystroke" => cfg.scroll_to_bottom_on_keystroke = true,
                     "no-keystroke" => cfg.scroll_to_bottom_on_keystroke = false,
                     "output" => cfg.scroll_to_bottom_on_output = true,

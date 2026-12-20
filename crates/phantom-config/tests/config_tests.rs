@@ -985,3 +985,137 @@ fn config_default_files_false_and_theme_listing_and_serde_compat() {
     assert_eq!(tn.selection_fg, Some(RgbColor::new(0xc0, 0xca, 0xf5)));
     assert_eq!(tn.cursor_text, Some(RgbColor::new(0x1a, 0x1b, 0x26)));
 }
+
+#[test]
+fn ghostty_v14_parity_blur_links_quick_size_fullscreen_and_clearing() {
+    let raw = r#"
+background-blur = macos-glass-regular
+background-image-position = center-center
+fullscreen = non-native-padded-notch
+scroll-to-bottom = true
+custom-shader-animation = always
+link = regex:https?://\S+=open
+link = regex:GH-[0-9]+=text:issue
+quick-terminal-size = 50%,400px
+clipboard-codepoint-map = U+2500-U+2502=U+002D
+clipboard-codepoint-map = U+2014=--
+selection-foreground = cell-foreground
+cursor-color = cell-background
+font-feature = liga,calt
+font-variation = wght=600
+env = A=1
+command-palette-entry = title:"Test",action:clear_screen
+custom-shader = a.glsl
+palette = 200=#112233
+"#;
+    let errs = validate_ghostty_config_str(raw);
+    assert!(errs.is_empty(), "unexpected errors: {errs:?}");
+    let mut cfg = Config::default();
+    apply_ghostty_config_str(raw, &mut cfg);
+
+    assert!(cfg.background_blur);
+    assert_eq!(cfg.background_blur_style, "macos-glass-regular");
+    assert_eq!(cfg.background_image_position, "center-center");
+    assert!(cfg.fullscreen);
+    assert!(cfg.scroll_to_bottom_on_keystroke);
+    assert!(cfg.scroll_to_bottom_on_output);
+    assert!(cfg.custom_shader_animation);
+    assert_eq!(
+        cfg.custom_links,
+        vec!["regex:https?://\\S+=open", "regex:GH-[0-9]+=text:issue"]
+    );
+    assert_eq!(cfg.quick_terminal_size, "50%,400px");
+    assert_eq!(
+        cfg.parsed_clipboard_codepoint_map(),
+        vec![
+            (0x2500, 0x2502, "-".into()),
+            (0x2014, 0x2014, "--".into()),
+        ]
+    );
+    assert!(explain_ghostty_key("link").is_some());
+    assert!(explain_ghostty_key("quick-terminal-size").is_some());
+
+    // Blur variants: glass-clear, radius, zero, false.
+    apply_ghostty_config_str("background-blur = macos-glass-clear\n", &mut cfg);
+    assert!(cfg.background_blur);
+    assert_eq!(cfg.background_blur_style, "macos-glass-clear");
+    apply_ghostty_config_str("background-blur = 25\n", &mut cfg);
+    assert!(cfg.background_blur);
+    assert_eq!(cfg.background_blur_style, "25");
+    apply_ghostty_config_str("background-blur = 0\n", &mut cfg);
+    assert!(!cfg.background_blur);
+    assert_eq!(cfg.background_blur_style, "0");
+
+    // Empty assignments reset all repeatable lists.
+    let clears = r#"
+font-feature = 
+font-variation = 
+env = 
+link = 
+command-palette-entry = 
+custom-shader = 
+clipboard-codepoint-map = 
+quick-terminal-size = 
+palette = 
+"#;
+    apply_ghostty_config_str(clears, &mut cfg);
+    assert!(cfg.font_features.is_empty());
+    assert!(cfg.font_variation.is_empty());
+    assert!(cfg.env.is_empty());
+    assert!(cfg.custom_links.is_empty());
+    assert!(cfg.command_palette_entries.is_empty());
+    assert!(cfg.custom_shader_paths.is_empty());
+    assert!(cfg.custom_shader_path.is_none());
+    assert!(cfg.clipboard_codepoint_map.is_empty());
+    assert!(cfg.quick_terminal_size.is_empty());
+    assert!(cfg.theme.palette_ext.is_empty());
+
+    // Invalid blur, quick-terminal-size, and clipboard-codepoint-map rejected.
+    let bad = r#"
+background-blur = 999
+background-blur = macos-glass-invalid
+quick-terminal-size = 400
+quick-terminal-size = -10%
+quick-terminal-size = 10%,20%,30%
+clipboard-codepoint-map = U+2502-U+2500=U+002D
+clipboard-codepoint-map = notacodepoint=x
+clipboard-codepoint-map = U+2500=U+ZZZZ
+"#;
+    assert_eq!(validate_ghostty_config_str(bad).len(), 8);
+
+    // TOML backwards compatibility for newly added fields.
+    let legacy: Config = toml::from_str("font_size = 14.0\n").unwrap();
+    assert_eq!(legacy.background_blur_style, "false");
+    assert!(legacy.quick_terminal_size.is_empty());
+    assert!(legacy.custom_links.is_empty());
+
+    // format_ghostty_changes_only emits new fields exactly once.
+    let mut changed = Config::default();
+    apply_ghostty_config_str(
+        "background-blur = macos-glass-regular\nlink = regex:foo=open\nquick-terminal-size = 40%\n",
+        &mut changed,
+    );
+    let diff = changed.format_ghostty_changes_only();
+    assert_eq!(diff.matches("background-blur = macos-glass-regular\n").count(), 1);
+    assert_eq!(diff.matches("link = regex:foo=open\n").count(), 1);
+    assert_eq!(diff.matches("quick-terminal-size = 40%\n").count(), 1);
+}
+
+#[test]
+fn quit_after_last_window_closed_defaults_true_and_allows_false_override() {
+    let mut cfg = Config::default();
+    assert!(cfg.quit_after_last_window_closed);
+
+    apply_ghostty_config_str("quit-after-last-window-closed = false\n", &mut cfg);
+    assert!(!cfg.quit_after_last_window_closed);
+    assert!(
+        cfg.format_ghostty_changes_only()
+            .contains("quit-after-last-window-closed = false\n")
+    );
+
+    apply_ghostty_config_str("quit-after-last-window-closed = \n", &mut cfg);
+    assert!(cfg.quit_after_last_window_closed);
+
+    let legacy: Config = toml::from_str("font_size = 14.0\n").unwrap();
+    assert!(legacy.quit_after_last_window_closed);
+}
