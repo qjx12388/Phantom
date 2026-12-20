@@ -2169,8 +2169,11 @@ impl Terminal {
     }
 
     pub(crate) fn send_xtversion(&mut self) {
-        self.pending_replies
-            .push(b"\x1bP>|phantom 0.0.1\x1b\\".to_vec());
+        self.pending_replies.push(
+            concat!("\x1bP>|phantom ", env!("CARGO_PKG_VERSION"), "\x1b\\")
+                .as_bytes()
+                .to_vec(),
+        );
     }
 
     pub(crate) fn decrqm_dec(&mut self, mode: u16) {

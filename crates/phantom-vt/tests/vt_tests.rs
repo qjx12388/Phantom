@@ -551,7 +551,11 @@ fn dcs_xtversion_decrqm_dsr_winops_enq_decstr_decaln_rep_tabs_and_margins() {
     term.feed(b"\x1b[>0q");
     assert_eq!(
         term.pending_replies.pop(),
-        Some(b"\x1bP>|phantom 0.0.1\x1b\\".to_vec())
+        Some(
+            concat!("\x1bP>|phantom ", env!("CARGO_PKG_VERSION"), "\x1b\\")
+                .as_bytes()
+                .to_vec(),
+        )
     );
 
     // XTGETTCAP (RGB=524742, Tc=5463, TN=544e, unknown=5a5a)

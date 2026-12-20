@@ -33,7 +33,7 @@
   </tr>
 </table>
 
-**Phantom（仓库 `ghostty-rust`）** 是一个使用纯 Rust（Edition 2024，v0.0.1，MIT / Apache-2.0 双许可）编写的超低资源占用、GPU 加速跨平台终端模拟器，内置持久化会话复用、原生 SSH/SFTP 与端到端加密（E2EE）实时同步。
+**Phantom（仓库 `ghostty-rust`）** 是一个使用纯 Rust（Edition 2024，v0.0.2，MIT / Apache-2.0 双许可）编写的超低资源占用、GPU 加速跨平台终端模拟器，内置持久化会话复用、原生 SSH/SFTP 与端到端加密（E2EE）实时同步。
 
 - **核心架构（12-crate 工作区）**：
   - **VT 引擎（`phantom-vt`）**：带 SIMD ASCII 快路径的 VT500 状态机、紧凑 8 字节单元格、64 行分页回滚缓冲与 LZ4 冷页压缩、压缩历史增量/正则搜索、CJK/宽字符、超链接、语义提示区块及 Kitty 键盘/图形协议。
@@ -74,7 +74,7 @@
   </tr>
 </table>
 
-**Phantom** (repository `ghostty-rust`) is an ultra-low-resource, GPU-accelerated, cross-platform terminal emulator written in pure Rust (Edition 2024, v0.0.1, dual-licensed `MIT OR Apache-2.0`) featuring persistent session multiplexing, built-in SSH/SFTP, and real-time end-to-end encrypted (E2EE) sync.
+**Phantom** (repository `ghostty-rust`) is an ultra-low-resource, GPU-accelerated, cross-platform terminal emulator written in pure Rust (Edition 2024, v0.0.2, dual-licensed `MIT OR Apache-2.0`) featuring persistent session multiplexing, built-in SSH/SFTP, and real-time end-to-end encrypted (E2EE) sync.
 
 - **Core Architecture (12-member Cargo workspace)**:
   - **VT Engine (`phantom-vt`)**: VT500 parser with a SIMD ASCII fast path, compact 8-byte cells, 64-row paged scrollback with LZ4 cold-page compression, incremental literal/regex search over compressed history, CJK/wide-character & grapheme support, hyperlinks, semantic prompt zones, and Kitty keyboard/graphics protocols.
@@ -115,7 +115,7 @@
   </tr>
 </table>
 
-**Phantom**（リポジトリ `ghostty-rust`）は、純粋な Rust（Edition 2024、v0.0.1、`MIT OR Apache-2.0` デュアルライセンス）で開発された、超低リソース・GPU アクセラレーション対応のクロスプラットフォーム端末エミュレータです。永続セッションのマルチプレクシング、内蔵 SSH/SFTP、リアルタイムのエンドツーエンド暗号化（E2EE）同期を備えています。
+**Phantom**（リポジトリ `ghostty-rust`）は、純粋な Rust（Edition 2024、v0.0.2、`MIT OR Apache-2.0` デュアルライセンス）で開発された、超低リソース・GPU アクセラレーション対応のクロスプラットフォーム端末エミュレータです。永続セッションのマルチプレクシング、内蔵 SSH/SFTP、リアルタイムのエンドツーエンド暗号化（E2EE）同期を備えています。
 
 - **コアアーキテクチャ（12 クレートのワークスペース）**：
   - **VT エンジン（`phantom-vt`）**：SIMD ASCII 高速パスを備えた VT500 パーサ、コンパクトな 8 バイトセル、64 行ページングと LZ4 コールドページ圧縮によるスクロールバック、圧縮履歴のインクリメンタル／正規表現検索、CJK／全角文字・ハイパーリンク・セマンティックプロンプト領域・Kitty キーボード／グラフィックスプロトコルに対応。
@@ -156,7 +156,7 @@
   </tr>
 </table>
 
-**Phantom** (repositorio `ghostty-rust`) es un emulador de terminal multiplataforma de consumo mínimo de recursos y acelerado por GPU, escrito íntegramente en Rust (Edition 2024, v0.0.1, doble licencia `MIT OR Apache-2.0`), con multiplexación persistente de sesiones, SSH/SFTP integrado y sincronización cifrada de extremo a extremo (E2EE) en tiempo real.
+**Phantom** (repositorio `ghostty-rust`) es un emulador de terminal multiplataforma de consumo mínimo de recursos y acelerado por GPU, escrito íntegramente en Rust (Edition 2024, v0.0.2, doble licencia `MIT OR Apache-2.0`), con multiplexación persistente de sesiones, SSH/SFTP integrado y sincronización cifrada de extremo a extremo (E2EE) en tiempo real.
 
 - **Arquitectura principal (workspace de 12 crates)**:
   - **Motor VT (`phantom-vt`)**: Analizador VT500 con ruta rápida ASCII mediante SIMD, celdas compactas de 8 bytes, historial paginado de 64 filas con compresión LZ4 en frío, búsqueda incremental literal y por expresiones regulares sobre páginas comprimidas, soporte CJK/grafemas, hipervínculos, zonas semánticas de prompt y protocolos de teclado y gráficos de Kitty.
@@ -197,7 +197,7 @@
   </tr>
 </table>
 
-**Phantom** (المستودع `ghostty-rust`) هو محاكي طرفية متعدد المنصات، فائق الانخفاض في استهلاك الموارد، ومسرَّع بوحدة معالجة الرسومات (GPU)، مكتوب بالكامل بلغة Rust (إصدار Edition 2024، النسخة v0.0.1، بترخيص مزدوج `MIT OR Apache-2.0`)، ويضم مضاعفة جلسات مستمرة، وعميل SSH/SFTP مدمجاً، ومزامنة فورية مشفَّرة من طرف إلى طرف (E2EE).
+**Phantom** (المستودع `ghostty-rust`) هو محاكي طرفية متعدد المنصات، فائق الانخفاض في استهلاك الموارد، ومسرَّع بوحدة معالجة الرسومات (GPU)، مكتوب بالكامل بلغة Rust (إصدار Edition 2024، النسخة v0.0.2، بترخيص مزدوج `MIT OR Apache-2.0`)، ويضم مضاعفة جلسات مستمرة، وعميل SSH/SFTP مدمجاً، ومزامنة فورية مشفَّرة من طرف إلى طرف (E2EE).
 
 - **البنية الأساسية (مساحة عمل Cargo من 12 حزمة)**:
   - **محرك الطرفية (`phantom-vt`)**: محلل VT500 بمسار سريع لـ ASCII عبر SIMD، وخلايا مدمجة بحجم 8 بايت، وسجل تمرير مقسّم إلى صفحات من 64 سطراً مع ضغط LZ4 للصفحات الباردة، وبحث تزايدي (نصي أو بالتعابير النمطية) عبر السجل المضغوط، ودعم أحرف CJK والعريضة، والروابط التشعبية، ومناطق الأوامر الدلالية، وبروتوكولات لوحة المفاتيح والرسوميات الخاصة بـ Kitty.
