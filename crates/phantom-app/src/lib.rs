@@ -68,7 +68,19 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, KeyLocation, ModifiersState, NamedKey};
 #[cfg(target_os = "macos")]
 use winit::platform::macos::{OptionAsAlt, WindowAttributesExtMacOS, WindowExtMacOS};
+#[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+
+fn key_without_modifiers_compat(event: &winit::event::KeyEvent) -> Key {
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
+    {
+        event.key_without_modifiers()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        event.logical_key.clone()
+    }
+}
 use winit::window::{CursorIcon, UserAttentionType, Window, WindowId, WindowLevel};
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -2881,7 +2893,7 @@ impl PhantomApp {
             && mods.control_key()
             && !mods.super_key()
             && !mods.alt_key();
-        let unmod_char = match event.key_without_modifiers() {
+        let unmod_char = match key_without_modifiers_compat(event) {
             Key::Character(s) => Some(s.to_ascii_lowercase()),
             _ => match &event.logical_key {
                 Key::Character(s) => Some(s.to_ascii_lowercase()),
@@ -4488,7 +4500,7 @@ impl PhantomApp {
         };
         push_unique(format_physical_trigger(mods, event.physical_key));
         push_unique(format_ghostty_trigger(mods, &event.logical_key));
-        push_unique(format_ghostty_trigger(mods, &event.key_without_modifiers()));
+        push_unique(format_ghostty_trigger(mods, &key_without_modifiers_compat(event)));
         if mods.shift_key()
             && matches!(
                 &event.logical_key,
