@@ -7,8 +7,8 @@ pub mod style;
 
 pub use atlas::{AtlasGlyph, CellMetrics, GlyphAtlas, ShelfPacker};
 pub use custom_shader::{
-    PostUniforms, compile_custom_shader_source, is_glsl_shadertoy,
-    transpile_shadertoy_glsl_to_wgsl, validate_wgsl,
+    CustomShaderUniforms, PostUniforms, compile_custom_shader_source, current_shader_date,
+    is_glsl_shadertoy, transpile_shadertoy_glsl_to_wgsl, validate_wgsl,
 };
 pub use image_pipeline::{
     BackgroundImageFit, BackgroundImagePosition, compute_image_quad, decode_image_to_rgba,
@@ -19,3 +19,4 @@ pub use renderer::{
     SearchHighlightRange, UiGlyphInstance, UiRectInstance, UiTextRun, build_pane_cells_ex,
     enforce_minimum_contrast, wcag_contrast_ratio,
 };
+pub use style::AlphaBlending;

@@ -8,14 +8,17 @@ use thiserror::Error;
 use wgpu::util::DeviceExt;
 
 use crate::atlas::{AtlasGlyph, GlyphAtlas, INITIAL_ATLAS_SIZE};
-use crate::custom_shader::{PostUniforms, compile_custom_shader_source};
+use crate::custom_shader::{
+    CURSORSTYLE_BAR, CURSORSTYLE_BLOCK, CURSORSTYLE_BLOCK_HOLLOW, CURSORSTYLE_UNDERLINE,
+    CustomShaderUniforms, compile_custom_shader_source, current_shader_date,
+};
 use crate::image_pipeline::{
     BackgroundImageFit, BackgroundImagePosition, compute_image_quad, decode_image_to_rgba,
     load_image_file,
 };
 pub use crate::style::{
-    PaneRenderExtras, RenderStyleOptions, SearchHighlightRange, enforce_minimum_contrast,
-    wcag_contrast_ratio,
+    AlphaBlending, PaneRenderExtras, RenderStyleOptions, SearchHighlightRange,
+    enforce_minimum_contrast, wcag_contrast_ratio,
 };
 
 const CELL_WGSL: &str = include_str!("../../../shaders/cell.wgsl");
@@ -190,6 +193,7 @@ struct CachedKittyTex {
     view: wgpu::TextureView,
     width: u32,
     height: u32,
+    active_frame_index: usize,
     fingerprint: u64,
 }
 
@@ -197,6 +201,7 @@ struct KittyDrawCmd {
     tex_key: (usize, u32),
     uniform_idx: usize,
     scissor: [u32; 4],
+    z_index: i32,
 }
 
 pub struct Renderer {
@@ -206,6 +211,7 @@ pub struct Renderer {
     config: wgpu::SurfaceConfiguration,
     caps_present_modes: Vec<wgpu::PresentMode>,
     faint_opacity: f32,
+    alpha_blending_override: Option<AlphaBlending>,
     style_options: RenderStyleOptions,
     pub atlas: GlyphAtlas,
 
@@ -253,11 +259,17 @@ pub struct Renderer {
     offscreen_a: Option<OffscreenTarget>,
     offscreen_b: Option<OffscreenTarget>,
     shader_frame: i32,
+    shader_frame_rate: f32,
     last_shader_time: f32,
+    shader_mouse: [f32; 4],
+    time_focus: f32,
     cur_cursor_rect: [f32; 4],
     prev_cursor_rect: [f32; 4],
     cur_cursor_color: [f32; 4],
     prev_cursor_color: [f32; 4],
+    cur_cursor_style: i32,
+    prev_cursor_style: i32,
+    cur_cursor_visible: i32,
     time_cursor_change: f32,
 }
 
@@ -703,9 +715,8 @@ impl Renderer {
         });
         let post_uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("post-uniforms"),
-            contents: bytemuck::bytes_of(&PostUniforms {
-                i_resolution: [config.width as f32, config.height as f32],
-                i_resolution_full: [config.width as f32, config.height as f32, 1.0, 0.0],
+            contents: bytemuck::bytes_of(&CustomShaderUniforms {
+                i_resolution: [config.width as f32, config.height as f32, 1.0],
                 ..Default::default()
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
@@ -728,6 +739,7 @@ impl Renderer {
             config,
             caps_present_modes,
             faint_opacity: 0.5,
+            alpha_blending_override: None,
             style_options: RenderStyleOptions::default(),
             atlas,
             mask_tex,
@@ -769,11 +781,17 @@ impl Renderer {
             offscreen_a: None,
             offscreen_b: None,
             shader_frame: 0,
+            shader_frame_rate: 60.0,
             last_shader_time: 0.0,
+            shader_mouse: [0.0; 4],
+            time_focus: 0.0,
             cur_cursor_rect: [0.0; 4],
             prev_cursor_rect: [0.0; 4],
             cur_cursor_color: [1.0; 4],
             prev_cursor_color: [1.0; 4],
+            cur_cursor_style: CURSORSTYLE_BLOCK,
+            prev_cursor_style: CURSORSTYLE_BLOCK,
+            cur_cursor_visible: 1,
             time_cursor_change: 0.0,
         })
     }
@@ -787,8 +805,42 @@ impl Renderer {
     }
 
     pub fn set_style_options(&mut self, opts: RenderStyleOptions) {
+        if opts.focused && !self.style_options.focused {
+            self.time_focus = self.last_shader_time;
+        }
         self.atlas.apply_style_options(&opts);
         self.style_options = opts;
+    }
+
+    pub fn set_alpha_blending(&mut self, mode: AlphaBlending) {
+        self.alpha_blending_override = Some(mode);
+    }
+
+    pub fn alpha_blending(&self) -> AlphaBlending {
+        self.alpha_blending_override.unwrap_or(if self.style_options.alpha_blending_linear {
+            AlphaBlending::Linear
+        } else {
+            AlphaBlending::Native
+        })
+    }
+
+    pub fn set_font_variations(&mut self, variations: Vec<(String, f32)>) {
+        self.atlas.set_font_variations(variations);
+    }
+
+    pub fn set_synthetic_styles(&mut self, bold: bool, italic: bool, bold_italic: bool) {
+        self.atlas.set_synthetic_styles(bold, italic, bold_italic);
+    }
+
+    pub fn set_shader_mouse(&mut self, x: f32, y: f32, click_x: f32, click_y: f32) {
+        self.shader_mouse = [x, y, click_x, click_y];
+    }
+
+    pub fn set_shader_focus(&mut self, focused: bool) {
+        if focused && !self.style_options.focused {
+            self.time_focus = self.last_shader_time;
+        }
+        self.style_options.focused = focused;
     }
 
     pub fn set_background_image(
@@ -1145,13 +1197,20 @@ impl Renderer {
             for (&id, img) in pane.terminal.graphics.images() {
                 let key = (term_ptr, id);
                 live_keys.insert(key);
-                let fp = hash_kitty_image(img.width, img.height, &img.data);
-                let needs_upload = self
-                    .kitty_textures
-                    .get(&key)
-                    .is_none_or(|c| c.fingerprint != fp);
+                let active_frame_index = img.active_frame_index();
+                let (frame_w, frame_h) = img.active_dims();
+                let active_bytes = img.active_rgba();
+                let fp = hash_kitty_image(frame_w, frame_h, active_frame_index, active_bytes);
+                let needs_upload = self.kitty_textures.get(&key).is_none_or(|c| {
+                    c.active_frame_index != active_frame_index || c.fingerprint != fp
+                });
                 if needs_upload {
-                    match decode_image_to_rgba(img.format, img.width, img.height, &img.data) {
+                    let decode_fmt = if img.frames.is_empty() {
+                        img.format
+                    } else {
+                        phantom_vt::protocols::KittyImageFormat::Rgba32
+                    };
+                    match decode_image_to_rgba(decode_fmt, frame_w, frame_h, active_bytes) {
                         Ok((w, h, rgba)) => {
                             let (tex, view) = create_rgba_texture(
                                 &self.device,
@@ -1168,6 +1227,7 @@ impl Renderer {
                                     view,
                                     width: w,
                                     height: h,
+                                    active_frame_index,
                                     fingerprint: fp,
                                 },
                             );
@@ -1237,18 +1297,24 @@ impl Renderer {
                     dest_rect: [dest_x, dest_y, dest_w, dest_h],
                     uv_rect,
                 });
+                let z = placement_z(placement);
                 let cmd = KittyDrawCmd {
                     tex_key: key,
                     uniform_idx,
                     scissor,
+                    z_index: z,
                 };
-                if placement_z(placement) < 0 {
+                if z < 0 {
                     behind.push(cmd);
                 } else {
                     front.push(cmd);
                 }
             }
         }
+
+        // Preserve Kitty z-order ascending inside both behind-text and above-text layers.
+        behind.sort_by_key(|c| c.z_index);
+        front.sort_by_key(|c| c.z_index);
 
         // Evict textures for deleted images.
         self.kitty_textures.retain(|k, _| live_keys.contains(k));
@@ -1327,6 +1393,17 @@ impl Renderer {
             let next_color = rgba_to_f32_array(next_cur_rgb.to_rgba_u32(
                 (self.style_options.cursor_opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
             ));
+            let next_style = match cur.style {
+                CursorStyle::Block if self.style_options.focused => CURSORSTYLE_BLOCK,
+                CursorStyle::Block => CURSORSTYLE_BLOCK_HOLLOW,
+                CursorStyle::Bar => CURSORSTYLE_BAR,
+                CursorStyle::Underline => CURSORSTYLE_UNDERLINE,
+            };
+            if next_style != self.cur_cursor_style {
+                self.prev_cursor_style = self.cur_cursor_style;
+                self.cur_cursor_style = next_style;
+            }
+            self.cur_cursor_visible = i32::from(cur.visible);
             if (next_rect[0] - self.cur_cursor_rect[0]).abs() > 0.1
                 || (next_rect[1] - self.cur_cursor_rect[1]).abs() > 0.1
                 || (next_rect[2] - self.cur_cursor_rect[2]).abs() > 0.1
@@ -1557,11 +1634,7 @@ impl Renderer {
                     time_secs,
                     cursor_blink: if cursor_blink_on { 1.0 } else { 0.0 },
                     cursor_opacity: self.style_options.cursor_opacity.clamp(0.0, 1.0),
-                    alpha_blending_linear: if self.style_options.alpha_blending_linear {
-                        1.0
-                    } else {
-                        0.0
-                    },
+                    alpha_blending_linear: self.alpha_blending().as_uniform_f32(),
                     cursor_color: cur_rgb,
                     cursor_text_color: cur_text_rgba,
                     selection_bg: sel_bg_rgba,
@@ -1704,28 +1777,78 @@ impl Renderer {
             let (shader_time, time_delta) = if animate {
                 let dt = (time_secs - self.last_shader_time).max(0.0);
                 self.last_shader_time = time_secs;
+                if dt > 1e-5 {
+                    self.shader_frame_rate = (1.0 / dt).clamp(1.0, 1000.0);
+                }
                 (time_secs, dt)
             } else {
                 (self.last_shader_time, 0.0)
             };
-            self.queue.write_buffer(
-                &self.post_uniform_buf,
-                0,
-                bytemuck::bytes_of(&PostUniforms {
-                    i_resolution: vp,
-                    i_time: shader_time,
-                    i_time_delta: time_delta,
-                    i_frame: self.shader_frame,
-                    i_focus: i32::from(self.style_options.focused),
-                    i_time_cursor_change: self.time_cursor_change,
-                    _pad0: 0.0,
-                    i_current_cursor: self.cur_cursor_rect,
-                    i_previous_cursor: self.prev_cursor_rect,
-                    i_current_cursor_color: self.cur_cursor_color,
-                    i_previous_cursor_color: self.prev_cursor_color,
-                    i_resolution_full: [vp[0], vp[1], 1.0, 0.0],
-                }),
-            );
+            let mut u = CustomShaderUniforms {
+                i_resolution: [vp[0], vp[1], 1.0],
+                i_time: shader_time,
+                i_time_delta: time_delta,
+                i_frame_rate: self.shader_frame_rate,
+                i_frame: self.shader_frame,
+                i_channel_time: [[shader_time, 0.0, 0.0, 0.0], [0.0; 4], [0.0; 4], [0.0; 4]],
+                i_channel_resolution: [[vp[0], vp[1], 1.0, 0.0], [0.0; 4], [0.0; 4], [0.0; 4]],
+                i_mouse: self.shader_mouse,
+                i_date: current_shader_date(),
+                i_sample_rate: 0.0,
+                i_current_cursor: self.cur_cursor_rect,
+                i_previous_cursor: self.prev_cursor_rect,
+                i_current_cursor_color: self.cur_cursor_color,
+                i_previous_cursor_color: self.prev_cursor_color,
+                i_current_cursor_style: self.cur_cursor_style,
+                i_previous_cursor_style: self.prev_cursor_style,
+                i_cursor_visible: self.cur_cursor_visible,
+                i_time_cursor_change: self.time_cursor_change,
+                i_time_focus: self.time_focus,
+                i_focus: i32::from(self.style_options.focused),
+                i_background_color: rgba_to_f32_array(
+                    pane0_bg_override
+                        .map(|(r, g, b)| RgbColor::new(r, g, b))
+                        .unwrap_or(theme.background)
+                        .to_rgba_u32(255),
+                ),
+                i_foreground_color: rgba_to_f32_array(
+                    panes
+                        .first()
+                        .and_then(|p| p.terminal.effective_fg_override())
+                        .map(|(r, g, b)| RgbColor::new(r, g, b))
+                        .unwrap_or(theme.foreground)
+                        .to_rgba_u32(255),
+                ),
+                i_cursor_color: rgba_to_f32_array(
+                    panes
+                        .first()
+                        .and_then(|p| p.terminal.effective_cursor_override())
+                        .map(|(r, g, b)| RgbColor::new(r, g, b))
+                        .unwrap_or(theme.cursor)
+                        .to_rgba_u32(255),
+                ),
+                i_cursor_text: rgba_to_f32_array(
+                    theme.cursor_text.unwrap_or(theme.background).to_rgba_u32(255),
+                ),
+                i_selection_foreground_color: rgba_to_f32_array(
+                    theme
+                        .selection_fg
+                        .unwrap_or(theme.foreground)
+                        .to_rgba_u32(255),
+                ),
+                i_selection_background_color: rgba_to_f32_array(theme.selection_bg.to_rgba_u32(255)),
+                ..Default::default()
+            };
+            for idx in 0..256usize {
+                let rgb = panes
+                    .first()
+                    .and_then(|p| p.terminal.palette_override(idx as u8))
+                    .map(|(r, g, b)| RgbColor::new(r, g, b))
+                    .unwrap_or_else(|| indexed_to_rgb(idx as u8, theme));
+                u.i_palette[idx] = rgba_to_f32_array(rgb.to_rgba_u32(255));
+            }
+            self.queue
+                .write_buffer(&self.post_uniform_buf, 0, bytemuck::bytes_of(&u));
             if animate {
                 self.shader_frame = self.shader_frame.wrapping_add(1);
             }
@@ -2132,16 +2255,24 @@ fn has_required_post_entries(wgsl: &str) -> bool {
     has_vs && has_fs
 }
 
-fn hash_kitty_image(width: u32, height: u32, data: &[u8]) -> u64 {
+pub fn hash_kitty_image(width: u32, height: u32, active_frame_index: usize, data: &[u8]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     width.hash(&mut hasher);
     height.hash(&mut hasher);
+    active_frame_index.hash(&mut hasher);
     data.len().hash(&mut hasher);
-    if data.len() <= 256 {
+    if data.len() <= 4096 {
         data.hash(&mut hasher);
     } else {
-        data[..128].hash(&mut hasher);
-        data[data.len() - 128..].hash(&mut hasher);
+        // Sample evenly across the entire buffer so mid-frame animation changes invalidate cache.
+        let step = (data.len() / 64).max(1);
+        let mut off = 0usize;
+        while off < data.len() {
+            let end = (off + 16).min(data.len());
+            data[off..end].hash(&mut hasher);
+            off += step;
+        }
+        data[data.len() - 64..].hash(&mut hasher);
     }
     hasher.finish()
 }

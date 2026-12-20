@@ -1,23 +1,26 @@
 use phantom_config::themes::{RgbColor, Theme};
 use phantom_gpu::atlas::{
-    GlyphAtlas, ShelfPacker, apply_font_thickening, parse_font_features,
+    GlyphAtlas, ShelfPacker, apply_font_thickening, apply_synthetic_bold, apply_synthetic_italic,
+    parse_font_features,
 };
 use phantom_gpu::builtin_glyphs::{
     is_builtin_glyph, rasterize_builtin_glyph, rasterize_builtin_glyph_with_thickness,
 };
 use phantom_gpu::custom_shader::{
-    PostUniforms, compile_custom_shader_source, is_glsl_shadertoy,
-    transpile_shadertoy_glsl_to_wgsl,
+    CURSORSTYLE_BAR, CURSORSTYLE_BLOCK, CURSORSTYLE_BLOCK_HOLLOW, CURSORSTYLE_LOCK,
+    CURSORSTYLE_UNDERLINE, CustomShaderUniforms, PostUniforms, compile_custom_shader_source,
+    current_shader_date, is_glsl_shadertoy, transpile_shadertoy_glsl_to_wgsl,
 };
 use phantom_gpu::image_pipeline::{
     BackgroundImageFit, BackgroundImagePosition, compute_image_quad, decode_image_to_rgba,
     decode_png_bytes,
 };
 use phantom_gpu::renderer::{
-    FLAG_BLINK, FLAG_CURSOR_BLOCK, FLAG_CURSOR_HOLLOW, FLAG_CUSTOM_DECO_RGBA, FLAG_DEFAULT_BG,
-    FLAG_HIDDEN, FLAG_HYPERLINK_HOVER, FLAG_OVERLINE, FLAG_SELECTED, GpuCellInstance,
-    PaneRenderExtras, RenderStyleOptions, SearchHighlightRange, UiGlyphInstance, UiRectInstance,
-    build_pane_cells_ex, enforce_minimum_contrast, wcag_contrast_ratio,
+    AlphaBlending, FLAG_BLINK, FLAG_CURSOR_BLOCK, FLAG_CURSOR_HOLLOW, FLAG_CUSTOM_DECO_RGBA,
+    FLAG_DEFAULT_BG, FLAG_HIDDEN, FLAG_HYPERLINK_HOVER, FLAG_OVERLINE, FLAG_SELECTED,
+    GpuCellInstance, PaneRenderExtras, RenderStyleOptions, SearchHighlightRange, UiGlyphInstance,
+    UiRectInstance, build_pane_cells_ex, enforce_minimum_contrast, hash_kitty_image,
+    wcag_contrast_ratio,
 };
 use phantom_vt::{Cell, KittyImageFormat, Terminal};
 
@@ -26,7 +29,9 @@ fn gpu_instance_structs_are_32_bytes() {
     assert_eq!(core::mem::size_of::<GpuCellInstance>(), 32);
     assert_eq!(core::mem::size_of::<UiRectInstance>(), 32);
     assert_eq!(core::mem::size_of::<UiGlyphInstance>(), 32);
-    assert_eq!(core::mem::size_of::<PostUniforms>(), 112);
+    assert_eq!(core::mem::size_of::<PostUniforms>(), 4496);
+    assert_eq!(core::mem::size_of::<CustomShaderUniforms>(), 4496);
+    assert_eq!(core::mem::size_of::<CustomShaderUniforms>() % 16, 0);
 }
 
 #[test]
@@ -538,4 +543,254 @@ fn image_decode_rgb_rgba_png_and_quad_layout() {
     );
     assert_eq!(dest_rep, [0.0, 0.0, 800.0, 600.0]);
     assert_eq!(uv_rep, [0.0, 0.0, 4.0, 4.0]);
+}
+
+#[test]
+fn ghostty_v140_test_shaders_and_all_uniforms_validate() {
+    // Verbatim copy of Ghostty v1.4.0 src/renderer/shaders/test_shadertoy_crt.glsl
+    let ghostty_crt = r#"
+vec2 curve(vec2 uv)
+{
+	uv = (uv - 0.5) * 2.0;
+	uv *= 1.1;
+	uv.x *= 1.0 + pow((abs(uv.y) / 5.0), 2.0);
+	uv.y *= 1.0 + pow((abs(uv.x) / 4.0), 2.0);
+	uv  = (uv / 2.0) + 0.5;
+	uv =  uv *0.92 + 0.04;
+	return uv;
+}
+void mainImage( out vec4 fragColor, in vec2 fragCoord )
+{
+    vec2 q = fragCoord.xy / iResolution.xy;
+    vec2 uv = q;
+    uv = curve( uv );
+    vec3 oricol = texture( iChannel0, vec2(q.x,q.y) ).xyz;
+    vec3 col;
+	float x =  sin(0.3*iTime+uv.y*21.0)*sin(0.7*iTime+uv.y*29.0)*sin(0.3+0.33*iTime+uv.y*31.0)*0.0017;
+
+    col.r = texture(iChannel0,vec2(x+uv.x+0.001,uv.y+0.001)).x+0.05;
+    col.g = texture(iChannel0,vec2(x+uv.x+0.000,uv.y-0.002)).y+0.05;
+    col.b = texture(iChannel0,vec2(x+uv.x-0.002,uv.y+0.000)).z+0.05;
+    col.r += 0.08*texture(iChannel0,0.75*vec2(x+0.025, -0.027)+vec2(uv.x+0.001,uv.y+0.001)).x;
+    col.g += 0.05*texture(iChannel0,0.75*vec2(x+-0.022, -0.02)+vec2(uv.x+0.000,uv.y-0.002)).y;
+    col.b += 0.08*texture(iChannel0,0.75*vec2(x+-0.02, -0.018)+vec2(uv.x-0.002,uv.y+0.000)).z;
+
+    col = clamp(col*0.6+0.4*col*col*1.0,0.0,1.0);
+
+    float vig = (0.0 + 1.0*16.0*uv.x*uv.y*(1.0-uv.x)*(1.0-uv.y));
+	col *= vec3(pow(vig,0.3));
+
+    col *= vec3(0.95,1.05,0.95);
+	col *= 2.8;
+
+	float scans = clamp( 0.35+0.35*sin(3.5*iTime+uv.y*iResolution.y*1.5), 0.0, 1.0);
+
+	float s = pow(scans,1.7);
+	col = col*vec3( 0.4+0.7*s) ;
+
+    col *= 1.0+0.01*sin(110.0*iTime);
+	if (uv.x < 0.0 || uv.x > 1.0)
+		col *= 0.0;
+	if (uv.y < 0.0 || uv.y > 1.0)
+		col *= 0.0;
+
+	col*=1.0-0.65*vec3(clamp((mod(fragCoord.x, 2.0)-1.0)*2.0,0.0,1.0));
+
+    float comp = smoothstep( 0.1, 0.9, sin(iTime) );
+
+    fragColor = vec4(col,1.0);
+}
+"#;
+    compile_custom_shader_source(ghostty_crt)
+        .unwrap_or_else(|e| panic!("Ghostty test_shadertoy_crt.glsl failed: {e}"));
+
+    // Verbatim copy of Ghostty v1.4.0 src/renderer/shaders/test_shadertoy_focus.glsl
+    let ghostty_focus = r#"
+void mainImage(out vec4 fragColor, in vec2 fragCoord) {
+    vec2 uv = fragCoord / iResolution.xy;
+    vec4 terminal = texture2D(iChannel0, uv);
+    vec3 color = terminal.rgb;
+    if (iFocus > 0) {
+        float timeSinceFocus = iTime - iTimeFocus;
+        float fadeOut = max(0.0, 1.0 - (timeSinceFocus / 3.0));
+        color = mix(color, vec3(0.0, 1.0, 0.0), fadeOut * 0.4);
+        float borderSize = 5.0;
+        vec2 pixelCoord = fragCoord;
+        bool isBorder = pixelCoord.x < borderSize ||
+                       pixelCoord.x > iResolution.x - borderSize ||
+                       pixelCoord.y < borderSize ||
+                       pixelCoord.y > iResolution.y - borderSize;
+        if (isBorder) {
+            float pulse = sin(timeSinceFocus * 2.0) * 0.1 + 0.9;
+            color = vec3(0.0, 1.0, 1.0) * pulse;
+        }
+    } else {
+        color = mix(color, vec3(1.0, 0.0, 0.0), 0.3);
+    }
+    fragColor = vec4(color, 1.0);
+}
+"#;
+    compile_custom_shader_source(ghostty_focus)
+        .unwrap_or_else(|e| panic!("Ghostty test_shadertoy_focus.glsl failed: {e}"));
+
+    // Full uniform & CURSORSTYLE_* parity shader.
+    let all_uniforms = r#"
+void mainImage(out vec4 fragColor, in vec2 fragCoord) {
+    vec2 uv = fragCoord / iChannelResolution[0].xy;
+    vec3 pal = iPalette[1] + iPalette[15].rgb;
+    float s = iTime + iTimeDelta + iFrameRate + float(iFrame) + iChannelTime[0] + iSampleRate;
+    s += iMouse.x + iDate.x + iDate.w + iTimeCursorChange + iTimeFocus + float(iFocus + iCursorVisible);
+    vec3 theme = iBackgroundColor + iForegroundColor + iCursorColor + iCursorText
+        + iSelectionForegroundColor + iSelectionBackgroundColor;
+    int styleSum = CURSORSTYLE_BLOCK + CURSORSTYLE_BLOCK_HOLLOW + CURSORSTYLE_BAR
+        + CURSORSTYLE_UNDERLINE + CURSORSTYLE_LOCK;
+    float isBlock = (iCurrentCursorStyle == CURSORSTYLE_BLOCK || iPreviousCursorStyle == CURSORSTYLE_BAR) ? 1.0 : 0.0;
+    vec4 cur = iCurrentCursor + iPreviousCursor + iCurrentCursorColor + iPreviousCursorColor;
+    vec4 tex = texture2D(iChannel0, uv);
+    vec3 col = tex.rgb + (pal + theme + cur.rgb) * 0.0 + vec3(s * 0.0 + float(styleSum) * 0.0 + isBlock * 0.0);
+    fragColor = vec4(col, tex.a);
+}
+"#;
+    let wgsl = compile_custom_shader_source(all_uniforms)
+        .unwrap_or_else(|e| panic!("All-uniforms GLSL failed: {e}"));
+    assert!(wgsl.contains("u.i_palette[1].xyz"));
+    assert!(wgsl.contains("u.i_channel_time[0].x"));
+    assert!(wgsl.contains("u.i_channel_resolution[0].xyz"));
+    assert_eq!(CURSORSTYLE_BLOCK, 0);
+    assert_eq!(CURSORSTYLE_BLOCK_HOLLOW, 1);
+    assert_eq!(CURSORSTYLE_BAR, 2);
+    assert_eq!(CURSORSTYLE_UNDERLINE, 3);
+    assert_eq!(CURSORSTYLE_LOCK, 4);
+
+    let date = current_shader_date();
+    assert!(date[0] >= 2024.0, "unexpected year: {}", date[0]);
+    assert!((1.0..=12.0).contains(&date[1]), "unexpected month: {}", date[1]);
+    assert!((1.0..=31.0).contains(&date[2]), "unexpected day: {}", date[2]);
+    assert!((0.0..86_400.0).contains(&date[3]), "unexpected secs: {}", date[3]);
+}
+
+#[test]
+fn alpha_blending_modes_and_linear_corrected_shader() {
+    assert_eq!(AlphaBlending::from_ghostty_str("native"), AlphaBlending::Native);
+    assert_eq!(AlphaBlending::from_ghostty_str("linear"), AlphaBlending::Linear);
+    assert_eq!(
+        AlphaBlending::from_ghostty_str("linear-corrected"),
+        AlphaBlending::LinearCorrected
+    );
+    assert_eq!(AlphaBlending::Native.as_uniform_f32(), 0.0);
+    assert_eq!(AlphaBlending::Linear.as_uniform_f32(), 1.0);
+    assert_eq!(AlphaBlending::LinearCorrected.as_uniform_f32(), 2.0);
+    assert!(include_str!("../../../shaders/cell.wgsl").contains("correct_alpha_linear"));
+}
+
+#[test]
+fn synthetic_bold_italic_and_font_variations() {
+    // Synthetic bold widens by +1px and increases total ink coverage via alpha blend.
+    let mut mask = vec![0, 200, 0, 0, 200, 0];
+    let mut w = 3u32;
+    let orig_sum: u32 = mask.iter().map(|&v| v as u32).sum();
+    apply_synthetic_bold(&mut mask, &mut w, 2);
+    assert_eq!(w, 4);
+    let bold_sum: u32 = mask.iter().map(|&v| v as u32).sum();
+    assert!(bold_sum > orig_sum);
+    assert_eq!(mask[2], 200);
+
+    // Synthetic italic shears top rows rightward relative to bottom row.
+    let upright = vec![
+        0, 255, 0,
+        0, 255, 0,
+        0, 255, 0,
+        0, 255, 0,
+    ];
+    let (sheared, sw) = apply_synthetic_italic(&upright, 3, 4, 0.5);
+    assert!(sw > 3);
+    let top_row = &sheared[..sw as usize];
+    let bot_row = &sheared[3 * sw as usize..];
+    let top_peak = top_row.iter().enumerate().max_by_key(|(_, v)| **v).unwrap().0;
+    let bot_peak = bot_row.iter().enumerate().max_by_key(|(_, v)| **v).unwrap().0;
+    assert!(top_peak > bot_peak, "expected top_peak ({top_peak}) > bot_peak ({bot_peak})");
+
+    // GlyphAtlas defaults match Ghostty (synthetic styles enabled) and setters invalidate cache.
+    let mut atlas = GlyphAtlas::new("", 13.0, 2.0);
+    assert_eq!(atlas.synthetic_styles(), (true, true, true));
+    assert!(atlas.set_font_variations(vec![("wght".into(), 600.0)]));
+    assert!(!atlas.set_font_variations(vec![("wght".into(), 600.0)]));
+    assert!(atlas.get_ascii(b'A', false, false).is_some());
+    assert!(atlas.set_synthetic_styles(false, false, false));
+    assert_eq!(atlas.synthetic_styles(), (false, false, false));
+    assert!(atlas.get_ascii(b'A', true, true).is_some());
+}
+
+#[test]
+fn builtin_octants_legacy_computing_and_geometric_triangles() {
+    let w = 16u32;
+    let h = 32u32;
+
+    // All 230 Legacy Computing Supplement octants (U+1CD00..=U+1CDE5).
+    for cp in 0x1cd00u32..=0x1cde5u32 {
+        let ch = char::from_u32(cp).unwrap();
+        assert!(is_builtin_glyph(ch), "expected U+{cp:04X} builtin");
+        let mask = rasterize_builtin_glyph(ch, w, h)
+            .unwrap_or_else(|| panic!("U+{cp:04X} returned None"));
+        assert!(mask.iter().any(|&a| a > 0), "U+{cp:04X} octant was blank");
+        assert!(mask.contains(&0), "U+{cp:04X} octant was full");
+    }
+    // U+1CD00 is OCTANT-3 (left column, second row from top).
+    let o0 = rasterize_builtin_glyph('\u{1cd00}', 8, 16).unwrap();
+    assert_eq!(o0[8 + 1], 0);
+    assert_eq!(o0[5 * 8 + 1], 255);
+    assert_eq!(o0[5 * 8 + 6], 0);
+
+    // Symbols for Legacy Computing U+1FB3C..=U+1FBAF (skipping unallocated U+1FB93) & U+1FBBD..=U+1FBBF.
+    for cp in (0x1fb3cu32..=0x1fbafu32)
+        .filter(|&c| c != 0x1fb93)
+        .chain(0x1fbbdu32..=0x1fbbfu32)
+    {
+        let ch = char::from_u32(cp).unwrap();
+        assert!(is_builtin_glyph(ch), "expected U+{cp:04X} builtin");
+        let mask = rasterize_builtin_glyph(ch, w, h)
+            .unwrap_or_else(|| panic!("U+{cp:04X} returned None"));
+        assert!(mask.iter().any(|&a| a > 0), "U+{cp:04X} was blank");
+    }
+    assert!(!is_builtin_glyph('\u{1fb93}'));
+    assert!(rasterize_builtin_glyph('\u{1fb93}', w, h).is_none());
+
+    // Medium shade full block U+1FB90 renders uniformly at alpha 128.
+    let med = rasterize_builtin_glyph('\u{1fb90}', w, h).unwrap();
+    assert!(med.iter().all(|&a| a == 128));
+
+    // Geometric corner triangles (solid & outlined).
+    for cp in (0x25e2u32..=0x25e5u32)
+        .chain(0x25f8u32..=0x25fau32)
+        .chain(core::iter::once(0x25ffu32))
+    {
+        let ch = char::from_u32(cp).unwrap();
+        let mask = rasterize_builtin_glyph(ch, w, h).unwrap();
+        assert!(mask.iter().any(|&a| a > 0), "U+{cp:04X} triangle was blank");
+        assert!(mask.contains(&0), "U+{cp:04X} triangle was full");
+    }
+}
+
+#[test]
+fn kitty_image_hash_tracks_frame_index_and_mid_buffer_pixels() {
+    let mut buf = vec![0u8; 8192];
+    let h0 = hash_kitty_image(32, 64, 0, &buf);
+    let h_frame = hash_kitty_image(32, 64, 1, &buf);
+    assert_ne!(h0, h_frame);
+
+    buf[4096] = 255;
+    let h_mid = hash_kitty_image(32, 64, 0, &buf);
+    assert_ne!(h0, h_mid);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_shortcut_symbol_glyphs_rasterize() {
+    let mut atlas = GlyphAtlas::new("Menlo", 14.0, 2.0);
+    for ch in ['⌘', '⇧', '⌥', '⌃', '↩', '⌫', '↑', '↓'] {
+        let g = atlas
+            .get_char(ch, false, false, Some(25.0))
+            .unwrap_or_else(|| panic!("missing macOS shortcut symbol glyph: {ch}"));
+        assert!(g.w > 0 && g.h > 0, "empty glyph for {ch}");
+    }
 }

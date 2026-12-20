@@ -106,6 +106,33 @@ fn blend_over(dst: vec4<f32>, src_rgb: vec3<f32>, src_a: f32) -> vec4<f32> {
     return vec4<f32>(out_rgb, out_a);
 }
 
+fn srgb_to_linear_f(v: f32) -> f32 {
+    let c = max(v, 0.0);
+    return select(c / 12.92, pow((c + 0.055) / 1.055, 2.4), c > 0.04045);
+}
+
+fn linear_to_srgb_f(v: f32) -> f32 {
+    let c = max(v, 0.0);
+    return select(c * 12.92, 1.055 * pow(c, 1.0 / 2.4) - 0.055, c > 0.0031308);
+}
+
+fn luminance(color: vec3<f32>) -> f32 {
+    return dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+// Ghostty v1.4.0 linear-corrected glyph alpha weight adjustment (matches shaders.metal).
+fn correct_alpha_linear(fg_rgb: vec3<f32>, bg_rgb: vec3<f32>, alpha: f32) -> f32 {
+    let fg_l = luminance(fg_rgb);
+    let bg_l = luminance(bg_rgb);
+    if abs(fg_l - bg_l) > 0.001 {
+        let blend_l = srgb_to_linear_f(
+            linear_to_srgb_f(fg_l) * alpha + linear_to_srgb_f(bg_l) * (1.0 - alpha),
+        );
+        return clamp((blend_l - bg_l) / (fg_l - bg_l), 0.0, 1.0);
+    }
+    return alpha;
+}
+
 fn blend_over_mode(dst: vec4<f32>, src_rgb: vec3<f32>, src_a: f32) -> vec4<f32> {
     if u.alpha_blending_linear > 0.5 {
         return blend_over(dst, src_rgb, src_a);
@@ -230,7 +257,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 let sample_rgba = textureSampleLevel(color_atlas, atlas_sampler, uv, 0.0);
                 color = blend_over_mode(color, sample_rgba.rgb, sample_rgba.a);
             } else {
-                let mask = textureSampleLevel(mask_atlas, atlas_sampler, uv, 0.0).r;
+                var mask = textureSampleLevel(mask_atlas, atlas_sampler, uv, 0.0).r;
+                if u.alpha_blending_linear > 1.5 {
+                    mask = correct_alpha_linear(fg.rgb, color.rgb, mask);
+                }
                 color = blend_over_mode(color, fg.rgb, mask * fg.a);
             }
         }

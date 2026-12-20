@@ -1,8 +1,7 @@
 // Default user-replaceable WGSL post-process passthrough shader.
 struct PostUniforms {
-    resolution: vec2<f32>,
-    time_secs: f32,
-    _pad: f32,
+    i_resolution: vec3<f32>,
+    i_time: f32,
 };
 
 @group(0) @binding(0) var<uniform> u: PostUniforms;

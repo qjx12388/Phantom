@@ -2,29 +2,135 @@ use std::collections::HashMap;
 
 use bytemuck::{Pod, Zeroable};
 
-/// Uniform layout shared between Rust and custom post-processing shaders (both WGSL and Shadertoy GLSL).
-///
-/// The first 16 bytes (`i_resolution`, `i_time`, `i_time_delta`) match the legacy
-/// `PostUniforms { resolution: vec2<f32>, time_secs: f32, _pad: f32 }` layout in
-/// `shaders/post_passthrough.wgsl`.
+pub const CURSORSTYLE_BLOCK: i32 = 0;
+pub const CURSORSTYLE_BLOCK_HOLLOW: i32 = 1;
+pub const CURSORSTYLE_BAR: i32 = 2;
+pub const CURSORSTYLE_UNDERLINE: i32 = 3;
+pub const CURSORSTYLE_LOCK: i32 = 4;
+
+/// Uniform layout matching Ghostty v1.4.0 `shadertoy.Uniforms` (`shadertoy_prefix.glsl`).
+/// Strictly 16-byte std140/WGSL aligned (4496 bytes total).
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
-pub struct PostUniforms {
-    pub i_resolution: [f32; 2],
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct CustomShaderUniforms {
+    pub i_resolution: [f32; 3],
     pub i_time: f32,
     pub i_time_delta: f32,
+    pub i_frame_rate: f32,
     pub i_frame: i32,
-    pub i_focus: i32,
-    pub i_time_cursor_change: f32,
     pub _pad0: f32,
+    pub i_channel_time: [[f32; 4]; 4],
+    pub i_channel_resolution: [[f32; 4]; 4],
+    pub i_mouse: [f32; 4],
+    pub i_date: [f32; 4],
+    pub i_sample_rate: f32,
+    pub _pad1_0: f32,
+    pub _pad1_1: f32,
+    pub _pad1_2: f32,
     pub i_current_cursor: [f32; 4],
     pub i_previous_cursor: [f32; 4],
     pub i_current_cursor_color: [f32; 4],
     pub i_previous_cursor_color: [f32; 4],
-    pub i_resolution_full: [f32; 4],
+    pub i_current_cursor_style: i32,
+    pub i_previous_cursor_style: i32,
+    pub i_cursor_visible: i32,
+    pub i_time_cursor_change: f32,
+    pub i_time_focus: f32,
+    pub i_focus: i32,
+    pub _pad2_0: f32,
+    pub _pad2_1: f32,
+    pub i_palette: [[f32; 4]; 256],
+    pub i_background_color: [f32; 4],
+    pub i_foreground_color: [f32; 4],
+    pub i_cursor_color: [f32; 4],
+    pub i_cursor_text: [f32; 4],
+    pub i_selection_foreground_color: [f32; 4],
+    pub i_selection_background_color: [f32; 4],
 }
 
-const _: () = assert!(core::mem::size_of::<PostUniforms>() == 112);
+impl Default for CustomShaderUniforms {
+    fn default() -> Self {
+        Self {
+            i_resolution: [0.0, 0.0, 1.0],
+            i_time: 0.0,
+            i_time_delta: 0.0,
+            i_frame_rate: 60.0,
+            i_frame: 0,
+            _pad0: 0.0,
+            i_channel_time: [[0.0; 4]; 4],
+            i_channel_resolution: [[0.0; 4]; 4],
+            i_mouse: [0.0; 4],
+            i_date: [0.0; 4],
+            i_sample_rate: 0.0,
+            _pad1_0: 0.0,
+            _pad1_1: 0.0,
+            _pad1_2: 0.0,
+            i_current_cursor: [0.0; 4],
+            i_previous_cursor: [0.0; 4],
+            i_current_cursor_color: [1.0; 4],
+            i_previous_cursor_color: [1.0; 4],
+            i_current_cursor_style: CURSORSTYLE_BLOCK,
+            i_previous_cursor_style: CURSORSTYLE_BLOCK,
+            i_cursor_visible: 1,
+            i_time_cursor_change: 0.0,
+            i_time_focus: 0.0,
+            i_focus: 1,
+            _pad2_0: 0.0,
+            _pad2_1: 0.0,
+            i_palette: [[0.0; 4]; 256],
+            i_background_color: [0.0, 0.0, 0.0, 1.0],
+            i_foreground_color: [1.0; 4],
+            i_cursor_color: [1.0; 4],
+            i_cursor_text: [0.0, 0.0, 0.0, 1.0],
+            i_selection_foreground_color: [1.0; 4],
+            i_selection_background_color: [0.5, 0.5, 0.5, 1.0],
+        }
+    }
+}
+
+pub type PostUniforms = CustomShaderUniforms;
+
+const _: () = {
+    assert!(core::mem::size_of::<CustomShaderUniforms>() == 4496);
+    assert!(core::mem::size_of::<CustomShaderUniforms>().is_multiple_of(16));
+    assert!(core::mem::offset_of!(CustomShaderUniforms, i_channel_time) == 32);
+    assert!(core::mem::offset_of!(CustomShaderUniforms, i_channel_resolution) == 96);
+    assert!(core::mem::offset_of!(CustomShaderUniforms, i_mouse) == 160);
+    assert!(core::mem::offset_of!(CustomShaderUniforms, i_date) == 176);
+    assert!(core::mem::offset_of!(CustomShaderUniforms, i_current_cursor) == 208);
+    assert!(core::mem::offset_of!(CustomShaderUniforms, i_current_cursor_style) == 272);
+    assert!(core::mem::offset_of!(CustomShaderUniforms, i_time_focus) == 288);
+    assert!(core::mem::offset_of!(CustomShaderUniforms, i_palette) == 304);
+    assert!(core::mem::offset_of!(CustomShaderUniforms, i_background_color) == 4400);
+    assert!(core::mem::offset_of!(CustomShaderUniforms, i_selection_background_color) == 4480);
+};
+
+/// Returns `[year, month (1..=12), day (1..=31), seconds_since_midnight]` from `SystemTime`.
+pub fn current_shader_date() -> [f32; 4] {
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let total_secs = dur.as_secs();
+    let days = (total_secs / 86_400) as i64;
+    let secs_in_day = (total_secs % 86_400) as f32 + dur.subsec_nanos() as f32 * 1e-9;
+    let (year, month, day) = civil_from_days(days);
+    [year as f32, month as f32, day as f32, secs_in_day]
+}
+
+// Howard Hinnant's Gregorian civil-from-days algorithm (days since 1970-01-01).
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year, m as u32, d as u32)
+}
 
 /// Returns true if `src` appears to be a Ghostty / Shadertoy GLSL shader rather than WGSL.
 pub fn is_glsl_shadertoy(src: &str) -> bool {
@@ -84,23 +190,44 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {{
     Ok(wgsl)
 }
 
-const WGSL_PREAMBLE: &str = r#"// Auto-translated from Ghostty / Shadertoy GLSL.
-struct PostUniforms {
-    i_resolution: vec2<f32>,
+const WGSL_PREAMBLE: &str = r#"// Auto-translated from Ghostty v1.4.0 / Shadertoy GLSL.
+struct Globals {
+    i_resolution: vec3<f32>,
     i_time: f32,
     i_time_delta: f32,
+    i_frame_rate: f32,
     i_frame: i32,
-    i_focus: i32,
-    i_time_cursor_change: f32,
     _pad0: f32,
+    i_channel_time: array<vec4<f32>, 4>,
+    i_channel_resolution: array<vec4<f32>, 4>,
+    i_mouse: vec4<f32>,
+    i_date: vec4<f32>,
+    i_sample_rate: f32,
+    _pad1_0: f32,
+    _pad1_1: f32,
+    _pad1_2: f32,
     i_current_cursor: vec4<f32>,
     i_previous_cursor: vec4<f32>,
     i_current_cursor_color: vec4<f32>,
     i_previous_cursor_color: vec4<f32>,
-    i_resolution_full: vec4<f32>,
+    i_current_cursor_style: i32,
+    i_previous_cursor_style: i32,
+    i_cursor_visible: i32,
+    i_time_cursor_change: f32,
+    i_time_focus: f32,
+    i_focus: i32,
+    _pad2_0: f32,
+    _pad2_1: f32,
+    i_palette: array<vec4<f32>, 256>,
+    i_background_color: vec4<f32>,
+    i_foreground_color: vec4<f32>,
+    i_cursor_color: vec4<f32>,
+    i_cursor_text: vec4<f32>,
+    i_selection_foreground_color: vec4<f32>,
+    i_selection_background_color: vec4<f32>,
 };
 
-@group(0) @binding(0) var<uniform> u: PostUniforms;
+@group(0) @binding(0) var<uniform> u: Globals;
 @group(0) @binding(1) var iChannel0: texture_2d<f32>;
 @group(0) @binding(2) var iChannel0_sampler: sampler;
 
@@ -124,7 +251,7 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
 }
 
 fn _st_res() -> vec3<f32> {
-    return vec3<f32>(u.i_resolution_full.x, u.i_resolution_full.y, max(u.i_resolution_full.z, 1.0));
+    return vec3<f32>(u.i_resolution.x, u.i_resolution.y, max(u.i_resolution.z, 1.0));
 }
 
 fn _st_sample(uv: vec2<f32>) -> vec4<f32> {
@@ -139,7 +266,14 @@ type FuncDefine = (String, Vec<String>, Vec<Token>);
 fn preprocess_glsl(src: &str) -> (String, Vec<ObjectDefine>, Vec<FuncDefine>) {
     let stripped = strip_comments(src);
     let mut out = String::with_capacity(stripped.len());
-    let mut defines = Vec::new();
+    let mut defines = vec![
+        ("CURSORSTYLE_BLOCK".to_owned(), vec![Token { kind: TokKind::Number, text: "0".to_owned() }]),
+        ("CURSORSTYLE_BLOCK_HOLLOW".to_owned(), vec![Token { kind: TokKind::Number, text: "1".to_owned() }]),
+        ("CURSORSTYLE_BAR".to_owned(), vec![Token { kind: TokKind::Number, text: "2".to_owned() }]),
+        ("CURSORSTYLE_UNDERLINE".to_owned(), vec![Token { kind: TokKind::Number, text: "3".to_owned() }]),
+        ("CURSORSTYLE_LOCK".to_owned(), vec![Token { kind: TokKind::Number, text: "4".to_owned() }]),
+        ("texture2D".to_owned(), vec![Token { kind: TokKind::Ident, text: "texture".to_owned() }]),
+    ];
     let mut func_defines = Vec::new();
     for line in stripped.lines() {
         let trimmed = line.trim();
@@ -411,11 +545,25 @@ fn default_type_env() -> HashMap<String, u8> {
     env.insert("iResolution".to_owned(), 3);
     env.insert("iTime".to_owned(), 1);
     env.insert("iTimeDelta".to_owned(), 1);
-    env.insert("iTimeCursorChange".to_owned(), 1);
+    env.insert("iFrameRate".to_owned(), 1);
+    env.insert("iChannelTime".to_owned(), 1);
+    env.insert("iChannelResolution".to_owned(), 3);
+    env.insert("iMouse".to_owned(), 4);
+    env.insert("iDate".to_owned(), 4);
+    env.insert("iSampleRate".to_owned(), 1);
     env.insert("iCurrentCursor".to_owned(), 4);
     env.insert("iPreviousCursor".to_owned(), 4);
     env.insert("iCurrentCursorColor".to_owned(), 4);
     env.insert("iPreviousCursorColor".to_owned(), 4);
+    env.insert("iTimeCursorChange".to_owned(), 1);
+    env.insert("iTimeFocus".to_owned(), 1);
+    env.insert("iPalette".to_owned(), 3);
+    env.insert("iBackgroundColor".to_owned(), 3);
+    env.insert("iForegroundColor".to_owned(), 3);
+    env.insert("iCursorColor".to_owned(), 3);
+    env.insert("iCursorText".to_owned(), 3);
+    env.insert("iSelectionForegroundColor".to_owned(), 3);
+    env.insert("iSelectionBackgroundColor".to_owned(), 3);
     env
 }
 
@@ -450,13 +598,36 @@ fn map_uniform_ident(ident: &str) -> Option<&'static str> {
         "iResolution" => Some("_st_res()"),
         "iTime" => Some("u.i_time"),
         "iTimeDelta" => Some("u.i_time_delta"),
+        "iFrameRate" => Some("u.i_frame_rate"),
         "iFrame" => Some("u.i_frame"),
-        "iFocus" => Some("u.i_focus"),
-        "iTimeCursorChange" => Some("u.i_time_cursor_change"),
+        "iMouse" => Some("u.i_mouse"),
+        "iDate" => Some("u.i_date"),
+        "iSampleRate" => Some("u.i_sample_rate"),
         "iCurrentCursor" => Some("u.i_current_cursor"),
         "iPreviousCursor" => Some("u.i_previous_cursor"),
         "iCurrentCursorColor" => Some("u.i_current_cursor_color"),
         "iPreviousCursorColor" => Some("u.i_previous_cursor_color"),
+        "iCurrentCursorStyle" => Some("u.i_current_cursor_style"),
+        "iPreviousCursorStyle" => Some("u.i_previous_cursor_style"),
+        "iCursorVisible" => Some("u.i_cursor_visible"),
+        "iTimeCursorChange" => Some("u.i_time_cursor_change"),
+        "iTimeFocus" => Some("u.i_time_focus"),
+        "iFocus" => Some("u.i_focus"),
+        "iBackgroundColor" => Some("u.i_background_color.xyz"),
+        "iForegroundColor" => Some("u.i_foreground_color.xyz"),
+        "iCursorColor" => Some("u.i_cursor_color.xyz"),
+        "iCursorText" => Some("u.i_cursor_text.xyz"),
+        "iSelectionForegroundColor" => Some("u.i_selection_foreground_color.xyz"),
+        "iSelectionBackgroundColor" => Some("u.i_selection_background_color.xyz"),
+        _ => None,
+    }
+}
+
+fn map_indexed_vec4_uniform(ident: &str) -> Option<(&'static str, &'static str)> {
+    match ident {
+        "iChannelTime" => Some(("u.i_channel_time", ".x")),
+        "iChannelResolution" => Some(("u.i_channel_resolution", ".xyz")),
+        "iPalette" => Some(("u.i_palette", ".xyz")),
         _ => None,
     }
 }
@@ -595,6 +766,7 @@ impl Translator {
 
         let is_main = name == "mainImage";
         let mut wgsl_params = Vec::new();
+        let mut mutable_shadows = String::new();
         let mut main_out_name: Option<String> = None;
         let mut local_env = self.global_env.clone();
         if let Some(arity) = glsl_type_arity(ret_type) {
@@ -631,7 +803,14 @@ impl Translator {
                 main_out_name = Some(pname);
                 continue;
             }
-            wgsl_params.push(format!("{pname}: {ptype}"));
+            if is_main {
+                wgsl_params.push(format!("{pname}: {ptype}"));
+            } else {
+                // GLSL parameters are mutable by default; shadow them with local `var` in WGSL.
+                let arg_name = format!("_arg_{pname}");
+                wgsl_params.push(format!("{arg_name}: {ptype}"));
+                mutable_shadows.push_str(&format!("    var {pname}: {ptype} = {arg_name};\n"));
+            }
         }
 
         // Skip forward declaration ending in `;`
@@ -661,7 +840,7 @@ impl Translator {
             let fn_name = sanitize_wgsl_ident(name);
             let body = self.translate_block_tokens(&body_tokens, &mut local_env)?;
             Ok(format!(
-                "fn {fn_name}({}){ret_sig} {{\n{body}\n}}\n",
+                "fn {fn_name}({}){ret_sig} {{\n{mutable_shadows}{body}\n}}\n",
                 wgsl_params.join(", ")
             ))
         }
@@ -1134,6 +1313,17 @@ fn infer_expr_arity(tokens: &[Token], env: &HashMap<String, u8>) -> Option<u8> {
         };
     }
 
+    // Array-indexed Ghostty uniforms (e.g. `iPalette[i]`, `iChannelResolution[0]`, `iChannelTime[0]`).
+    if toks.len() >= 3
+        && toks[0].kind == TokKind::Ident
+        && toks[1].kind == TokKind::Punct
+        && toks[1].text == "["
+        && let Ok((_, end)) = slice_balanced(toks, 1, "[", "]")
+        && end == toks.len()
+    {
+        return env.get(&toks[0].text).copied();
+    }
+
     // Single identifier lookup.
     if toks.len() == 1 && toks[0].kind == TokKind::Ident {
         return env.get(&toks[0].text).copied();
@@ -1370,6 +1560,19 @@ fn translate_expr(tokens: &[Token], env: &HashMap<String, u8>) -> Result<String,
                     }
                 }
             }
+            i = next_i;
+            continue;
+        }
+
+        if tok.kind == TokKind::Ident
+            && i + 1 < tokens.len()
+            && tokens[i + 1].kind == TokKind::Punct
+            && tokens[i + 1].text == "["
+            && let Some((field, swz)) = map_indexed_vec4_uniform(&tok.text)
+        {
+            let (idx_raw, next_i) = slice_balanced(tokens, i + 1, "[", "]")?;
+            let idx_expr = translate_expr(idx_raw, env)?;
+            out.push(format!("{field}[{idx_expr}]{swz}"));
             i = next_i;
             continue;
         }

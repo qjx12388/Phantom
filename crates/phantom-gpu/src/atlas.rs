@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 
 use cosmic_text::{
-    Attrs, Buffer, Family, FeatureTag, FontFeatures, FontSystem, Metrics, Shaping,
-    Style as FontStyle, SwashCache, SwashContent, Weight,
+    Attrs, Buffer, CacheKey, CacheKeyFlags, Family, FeatureTag, FontFeatures, FontSystem, Metrics,
+    Shaping, Style as FontStyle, SwashCache, SwashContent, SwashImage, Weight,
 };
+use swash::scale::{Render, ScaleContext, Source, StrikeWith};
+use swash::zeno::{Angle, Format, Transform, Vector};
 
 use crate::builtin_glyphs::rasterize_builtin_glyph_with_thickness;
 use crate::style::RenderStyleOptions;
@@ -112,6 +114,11 @@ pub struct GlyphAtlas {
     font_codepoint_map: Vec<(u32, u32, String)>,
     font_features_raw: Vec<String>,
     font_features: FontFeatures,
+    font_variations: Vec<(String, f32)>,
+    synthetic_bold: bool,
+    synthetic_italic: bool,
+    synthetic_bold_italic: bool,
+    scale_context: ScaleContext,
     ligatures: bool,
     font_thicken: bool,
     font_thicken_strength: u8,
@@ -155,6 +162,11 @@ impl GlyphAtlas {
             font_codepoint_map: Vec::new(),
             font_features_raw: Vec::new(),
             font_features: parse_font_features(&[], true),
+            font_variations: Vec::new(),
+            synthetic_bold: true,
+            synthetic_italic: true,
+            synthetic_bold_italic: true,
+            scale_context: ScaleContext::new(),
             ligatures: true,
             font_thicken: false,
             font_thicken_strength: 255,
@@ -191,6 +203,56 @@ impl GlyphAtlas {
 
     pub fn box_thickness_adjust(&self) -> f32 {
         self.box_thickness_adjust
+    }
+
+    pub fn font_variations(&self) -> &[(String, f32)] {
+        &self.font_variations
+    }
+
+    pub fn synthetic_styles(&self) -> (bool, bool, bool) {
+        (
+            self.synthetic_bold,
+            self.synthetic_italic,
+            self.synthetic_bold_italic,
+        )
+    }
+
+    /// Sets OpenType variable font axis settings (e.g. `[("wght", 550.0)]`).
+    /// Returns `true` if glyph caches were invalidated.
+    pub fn set_font_variations(&mut self, variations: Vec<(String, f32)>) -> bool {
+        let unchanged = self.font_variations.len() == variations.len()
+            && self
+                .font_variations
+                .iter()
+                .zip(&variations)
+                .all(|((ka, va), (kb, vb))| ka == kb && (va - vb).abs() < 1e-4);
+        if unchanged {
+            return false;
+        }
+        self.font_variations = variations;
+        self.clear_cache();
+        true
+    }
+
+    /// Enables or disables synthetic bold, synthetic italic, and synthetic bold-italic fallback
+    /// styles when a requested font face falls back to regular. Returns `true` if caches cleared.
+    pub fn set_synthetic_styles(
+        &mut self,
+        bold: bool,
+        italic: bool,
+        bold_italic: bool,
+    ) -> bool {
+        if self.synthetic_bold == bold
+            && self.synthetic_italic == italic
+            && self.synthetic_bold_italic == bold_italic
+        {
+            return false;
+        }
+        self.synthetic_bold = bold;
+        self.synthetic_italic = italic;
+        self.synthetic_bold_italic = bold_italic;
+        self.clear_cache();
+        true
     }
 
     pub fn reconfigure(&mut self, font_family: &str, font_size_pt: f32, scale_factor: f32) -> bool {
@@ -536,6 +598,120 @@ impl GlyphAtlas {
         attrs
     }
 
+    fn synthetic_needed(
+        &self,
+        cache_key: CacheKey,
+        bold: bool,
+        italic: bool,
+    ) -> (bool, bool, bool) {
+        let face = self.font_system.db().face(cache_key.font_id);
+        let has_var_bold = self
+            .font_variations
+            .iter()
+            .any(|(t, v)| t == "wght" && *v >= 600.0);
+        let has_var_italic = self.font_variations.iter().any(|(t, v)| {
+            (t == "ital" && *v >= 0.5) || (t == "slnt" && v.abs() >= 1.0)
+        });
+        let face_bold = face.is_some_and(|f| f.weight.0 >= 600) || has_var_bold;
+        let face_italic = face
+            .is_some_and(|f| matches!(f.style, FontStyle::Italic | FontStyle::Oblique))
+            || has_var_italic;
+
+        let need_bold = bold && !face_bold;
+        let need_italic = italic && !face_italic;
+        let allow_fake_italic = if bold && italic {
+            self.synthetic_bold_italic
+        } else {
+            self.synthetic_italic
+        };
+        let synth_bold = if bold && italic {
+            need_bold && self.synthetic_bold_italic
+        } else {
+            need_bold && self.synthetic_bold
+        };
+        let already_sheared = cache_key.flags.contains(CacheKeyFlags::FAKE_ITALIC) && allow_fake_italic;
+        let synth_italic = need_italic && allow_fake_italic && !already_sheared;
+        (synth_bold, synth_italic, allow_fake_italic)
+    }
+
+    fn render_swash_image(
+        &mut self,
+        cache_key: CacheKey,
+        allow_fake_italic: bool,
+    ) -> Option<SwashImage> {
+        let suppress_fake_italic =
+            cache_key.flags.contains(CacheKeyFlags::FAKE_ITALIC) && !allow_fake_italic;
+        if self.font_variations.is_empty() && !suppress_fake_italic {
+            return self
+                .swash_cache
+                .get_image_uncached(&mut self.font_system, cache_key);
+        }
+
+        let font = self
+            .font_system
+            .get_font(cache_key.font_id, cache_key.font_weight)?;
+        let swash_font = font.as_swash();
+        let mut scaler = self
+            .scale_context
+            .builder(swash_font)
+            .size(f32::from_bits(cache_key.font_size_bits))
+            .hint(!cache_key.flags.contains(CacheKeyFlags::DISABLE_HINTING));
+
+        let mut settings: Vec<(swash::Tag, f32)> = Vec::with_capacity(self.font_variations.len() + 1);
+        let mut has_wght = false;
+        for (tag_str, val) in &self.font_variations {
+            let b = tag_str.as_bytes();
+            if b.len() == 4 {
+                if b == b"wght" {
+                    has_wght = true;
+                }
+                settings.push((swash::Tag::from_be_bytes([b[0], b[1], b[2], b[3]]), *val));
+            }
+        }
+        if !has_wght
+            && let Some(wght) = swash_font
+                .variations()
+                .find_by_tag(swash::Tag::from_be_bytes(*b"wght"))
+        {
+            settings.push((
+                swash::Tag::from_be_bytes(*b"wght"),
+                f32::from(cache_key.font_weight.0).clamp(wght.min_value(), wght.max_value()),
+            ));
+        }
+        if !settings.is_empty() {
+            let coords = swash_font.variations().normalized_coords(settings);
+            scaler = scaler.normalized_coords(coords);
+        }
+        let mut scaler = scaler.build();
+
+        let offset = if cache_key.flags.contains(CacheKeyFlags::PIXEL_FONT) {
+            Vector::new(
+                cache_key.x_bin.as_float().round(),
+                cache_key.y_bin.as_float().round(),
+            )
+        } else {
+            Vector::new(cache_key.x_bin.as_float(), cache_key.y_bin.as_float())
+        };
+        let transform = if cache_key.flags.contains(CacheKeyFlags::FAKE_ITALIC) && allow_fake_italic
+        {
+            Some(Transform::skew(
+                Angle::from_degrees(14.0),
+                Angle::from_degrees(0.0),
+            ))
+        } else {
+            None
+        };
+        Render::new(&[
+            Source::ColorOutline(0),
+            Source::ColorBitmap(StrikeWith::BestFit),
+            Source::Outline,
+        ])
+        .format(Format::Alpha)
+        .offset(offset)
+        .transform(transform)
+        .render(&mut scaler, cache_key.glyph_id)
+    }
+
     fn rasterize_char(
         &mut self,
         ch: char,
@@ -560,11 +736,11 @@ impl GlyphAtlas {
         let run = buf.layout_runs().next()?;
         let layout_glyph = run.glyphs.first()?;
         let phys = layout_glyph.physical((0.0, 0.0), 1.0);
-        let mut img = self
-            .swash_cache
-            .get_image_uncached(&mut self.font_system, phys.cache_key)?;
+        let (synth_bold, synth_italic, allow_fake_italic) =
+            self.synthetic_needed(phys.cache_key, bold, italic);
+        let mut img = self.render_swash_image(phys.cache_key, allow_fake_italic)?;
 
-        let w = img.placement.width;
+        let mut w = img.placement.width;
         let h = img.placement.height;
         if w == 0 || h == 0 {
             return None;
@@ -610,6 +786,15 @@ impl GlyphAtlas {
                 })
             }
             SwashContent::Mask => {
+                if synth_italic {
+                    let (sheared, sw) =
+                        apply_synthetic_italic(&img.data, w, h, SYNTHETIC_ITALIC_SHEAR);
+                    img.data = sheared;
+                    w = sw;
+                }
+                if synth_bold {
+                    apply_synthetic_bold(&mut img.data, &mut w, h);
+                }
                 if self.font_thicken && is_cell_glyph {
                     apply_font_thickening(&mut img.data, w, h, self.font_thicken_strength);
                 }
@@ -640,6 +825,15 @@ impl GlyphAtlas {
                     .iter()
                     .map(|px| ((px[0] as u16 + px[1] as u16 + px[2] as u16) / 3) as u8)
                     .collect();
+                if synth_italic {
+                    let (sheared, sw) =
+                        apply_synthetic_italic(&alpha_bytes, w, h, SYNTHETIC_ITALIC_SHEAR);
+                    alpha_bytes = sheared;
+                    w = sw;
+                }
+                if synth_bold {
+                    apply_synthetic_bold(&mut alpha_bytes, &mut w, h);
+                }
                 if self.font_thicken && is_cell_glyph {
                     apply_font_thickening(&mut alpha_bytes, w, h, self.font_thicken_strength);
                 }
@@ -695,13 +889,14 @@ impl GlyphAtlas {
         let mut rendered = Vec::with_capacity(run.glyphs.len());
         let mut has_color = false;
         let mut max_glyph_x = 0i32;
+        let mut any_synth_bold = false;
+        let mut any_synth_italic = false;
 
         for g in run.glyphs {
             let phys = g.physical((0.0, 0.0), 1.0);
-            let Some(img) = self
-                .swash_cache
-                .get_image_uncached(&mut self.font_system, phys.cache_key)
-            else {
+            let (synth_bold, synth_italic, allow_fake_italic) =
+                self.synthetic_needed(phys.cache_key, bold, italic);
+            let Some(img) = self.render_swash_image(phys.cache_key, allow_fake_italic) else {
                 continue;
             };
             if img.placement.width == 0 || img.placement.height == 0 {
@@ -709,6 +904,9 @@ impl GlyphAtlas {
             }
             if matches!(img.content, SwashContent::Color) {
                 has_color = true;
+            } else {
+                any_synth_bold |= synth_bold;
+                any_synth_italic |= synth_italic;
             }
             let gx = phys.x + img.placement.left;
             let gy = baseline.round() as i32 - img.placement.top;
@@ -738,6 +936,14 @@ impl GlyphAtlas {
             let mut canvas = vec![0u8; (canvas_w * canvas_h) as usize];
             for (gx, gy, img) in rendered {
                 blit_to_mask(&mut canvas, canvas_w, canvas_h, gx + shift_x, gy, &img);
+            }
+            if any_synth_italic {
+                let (sheared, sw) =
+                    apply_synthetic_italic(&canvas, canvas_w, canvas_h, SYNTHETIC_ITALIC_SHEAR);
+                canvas = crop_mask_width(&sheared, sw, canvas_w, canvas_h);
+            }
+            if any_synth_bold {
+                apply_synthetic_bold_inplace(&mut canvas, canvas_w, canvas_h);
             }
             if self.font_thicken {
                 apply_font_thickening(&mut canvas, canvas_w, canvas_h, self.font_thicken_strength);
@@ -901,6 +1107,98 @@ pub fn parse_font_features(features: &[String], ligatures: bool) -> FontFeatures
         }
     }
     ff
+}
+
+/// Default oblique shear slope (~14 deg, matching cosmic-text/Ghostty fallback oblique).
+pub const SYNTHETIC_ITALIC_SHEAR: f32 = 0.2493;
+
+/// Applies synthetic embolden via a horizontal +1px Porter-Duff alpha blend, widening `w` by 1.
+pub fn apply_synthetic_bold(data: &mut Vec<u8>, w: &mut u32, h: u32) {
+    if *w == 0 || h == 0 || data.len() < (*w * h) as usize {
+        return;
+    }
+    let old_w = *w as usize;
+    let new_w = old_w + 1;
+    let hi = h as usize;
+    let mut out = vec![0u8; new_w * hi];
+    for y in 0..hi {
+        let src_row = y * old_w;
+        let dst_row = y * new_w;
+        for x in 0..new_w {
+            let cur = if x < old_w { data[src_row + x] as u32 } else { 0 };
+            let prev = if x > 0 { data[src_row + x - 1] as u32 } else { 0 };
+            out[dst_row + x] = (cur + (prev * (255 - cur) + 127) / 255).min(255) as u8;
+        }
+    }
+    *data = out;
+    *w = new_w as u32;
+}
+
+fn apply_synthetic_bold_inplace(data: &mut [u8], w: u32, h: u32) {
+    let wi = w as usize;
+    let hi = h as usize;
+    if wi < 2 || hi == 0 || data.len() < wi * hi {
+        return;
+    }
+    for y in 0..hi {
+        let row = y * wi;
+        for x in (1..wi).rev() {
+            let cur = data[row + x] as u32;
+            let prev = data[row + x - 1] as u32;
+            data[row + x] = (cur + (prev * (255 - cur) + 127) / 255).min(255) as u8;
+        }
+    }
+}
+
+/// Applies rightward oblique shear to an R8 alpha glyph mask with horizontal bilinear sampling.
+/// Returns `(sheared_mask, new_width)`.
+pub fn apply_synthetic_italic(data: &[u8], w: u32, h: u32, shear: f32) -> (Vec<u8>, u32) {
+    if w == 0 || h == 0 || shear <= 0.0 || data.len() < (w * h) as usize {
+        return (data.to_vec(), w);
+    }
+    let wi = w as usize;
+    let hi = h as usize;
+    let max_shift = ((h - 1) as f32 * shear).ceil() as u32;
+    let new_w = wi + max_shift as usize;
+    let mut out = vec![0u8; new_w * hi];
+
+    for y in 0..hi {
+        let dx = (hi - 1 - y) as f32 * shear;
+        let src_row = y * wi;
+        let dst_row = y * new_w;
+        for x in 0..new_w {
+            let sx = x as f32 - dx;
+            if sx < -1.0 || sx >= wi as f32 {
+                continue;
+            }
+            let x0 = sx.floor() as isize;
+            let frac = sx - x0 as f32;
+            let a0 = if x0 >= 0 && (x0 as usize) < wi {
+                data[src_row + x0 as usize] as f32
+            } else {
+                0.0
+            };
+            let x1 = x0 + 1;
+            let a1 = if x1 >= 0 && (x1 as usize) < wi {
+                data[src_row + x1 as usize] as f32
+            } else {
+                0.0
+            };
+            out[dst_row + x] = (a0 * (1.0 - frac) + a1 * frac).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    (out, new_w as u32)
+}
+
+fn crop_mask_width(src: &[u8], src_w: u32, dst_w: u32, h: u32) -> Vec<u8> {
+    let mut out = vec![0u8; (dst_w * h) as usize];
+    let copy_w = src_w.min(dst_w) as usize;
+    for y in 0..h as usize {
+        let s = y * src_w as usize;
+        let d = y * dst_w as usize;
+        out[d..d + copy_w].copy_from_slice(&src[s..s + copy_w]);
+    }
+    out
 }
 
 /// Applies stem darkening and soft horizontal dilation to an R8 alpha glyph mask.

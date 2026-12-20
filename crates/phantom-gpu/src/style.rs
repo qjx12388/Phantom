@@ -1,5 +1,32 @@
 use phantom_config::themes::RgbColor;
 
+/// Alpha-blending mode matching Ghostty's `alpha-blending` option.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AlphaBlending {
+    /// Gamma-encoded sRGB blending (`native` = 0).
+    #[default]
+    Native = 0,
+    /// Linear RGB blending (`linear` = 1).
+    Linear = 1,
+    /// Linear RGB blending with Ghostty's luminance contrast weight correction (`linear-corrected` = 2).
+    LinearCorrected = 2,
+}
+
+impl AlphaBlending {
+    pub fn from_ghostty_str(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "linear" => Self::Linear,
+            "linear-corrected" | "linear_corrected" => Self::LinearCorrected,
+            _ => Self::Native,
+        }
+    }
+
+    pub fn as_uniform_f32(self) -> f32 {
+        (self as u8) as f32
+    }
+}
+
 /// Opt-in rendering, typography, decoration, contrast, and shader options matching Ghostty 1.4.0.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RenderStyleOptions {

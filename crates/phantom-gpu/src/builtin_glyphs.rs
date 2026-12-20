@@ -1,9 +1,10 @@
 /// Geometric rasterizer for Powerline, Powerline Extra, Unicode Block Elements,
-/// Unicode Box Drawing (`U+2500..=U+257F`), Braille Patterns (`U+2800..=U+28FF`),
-/// and Legacy Computing sextants (`U+1FB00..=U+1FB3B`).
+/// Unicode Box Drawing (`U+2500..=U+257F`), Geometric corner triangles (`U+25E2..=U+25E5`,
+/// `U+25F8..=U+25FA`, `U+25FF`), Braille Patterns (`U+2800..=U+28FF`), Legacy Computing Octants
+/// (`U+1CD00..=U+1CDE5`), and Legacy Computing symbols (`U+1FB00..=U+1FBBF`, skipping unallocated
+/// `U+1FB93` and non-sprite font icons in `U+1FBB0..=U+1FBBC`).
 ///
-/// Matches Ghostty's approach of drawing these glyphs directly as crisp
-/// cell-filling vector shapes parameterized by `adjust-box-thickness`.
+/// Matches Ghostty v1.4.0's sprite face coverage and `adjust-box-thickness` parameterization.
 pub fn rasterize_builtin_glyph(ch: char, cell_w: u32, cell_h: u32) -> Option<Vec<u8>> {
     rasterize_builtin_glyph_with_thickness(ch, cell_w, cell_h, 0.0)
 }
@@ -31,14 +32,14 @@ pub fn rasterize_builtin_glyph_with_thickness(
 
     for py in 0..cell_h {
         for px in 0..cell_w {
-            let mut hits: u32 = 0;
+            let mut sum: u32 = 0;
             for sy in 0..4u32 {
                 let y = py as f32 + (sy as f32 + 0.5) * 0.25;
                 let v = y / h_f;
                 for sx in 0..4u32 {
                     let x = px as f32 + (sx as f32 + 0.5) * 0.25;
                     let u = x / w_f;
-                    if sample_coverage(
+                    sum += sample_shade(
                         ch,
                         u,
                         v,
@@ -49,12 +50,10 @@ pub fn rasterize_builtin_glyph_with_thickness(
                         stroke_half,
                         box_light_t,
                         thickness_adjust,
-                    ) {
-                        hits += 1;
-                    }
+                    ) as u32;
                 }
             }
-            mask.push(((hits * 255 + 8) / 16) as u8);
+            mask.push(((sum + 8) / 16) as u8);
         }
     }
 
@@ -70,8 +69,14 @@ fn is_supported(ch: char) -> bool {
         ch,
         '\u{2500}'..='\u{257f}'
             | '\u{2580}'..='\u{259f}'
+            | '\u{25e2}'..='\u{25e5}'
+            | '\u{25f8}'..='\u{25fa}'
+            | '\u{25ff}'
             | '\u{2800}'..='\u{28ff}'
-            | '\u{1fb00}'..='\u{1fb3b}'
+            | '\u{1cd00}'..='\u{1cde5}'
+            | '\u{1fb00}'..='\u{1fb92}'
+            | '\u{1fb94}'..='\u{1fbaf}'
+            | '\u{1fbbd}'..='\u{1fbbf}'
             | '\u{e0b0}'..='\u{e0bf}'
             | '\u{e0d6}'
             | '\u{e0d7}'
@@ -81,9 +86,46 @@ fn is_supported(ch: char) -> bool {
 fn shade_alpha(ch: char) -> Option<u8> {
     match ch {
         '\u{2591}' => Some(64),
-        '\u{2592}' => Some(128),
+        '\u{2592}' | '\u{1fb90}' => Some(128),
         '\u{2593}' => Some(192),
         _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sample_shade(
+    ch: char,
+    u: f32,
+    v: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    stroke_half: f32,
+    box_light_t: f32,
+    thickness_adjust: f32,
+) -> u8 {
+    match ch {
+        // Medium-shaded fractional/composite blocks (U+1FB8C..=U+1FB94)
+        '\u{1fb8c}' => if u < 0.5 { 128 } else { 0 },
+        '\u{1fb8d}' => if u >= 0.5 { 128 } else { 0 },
+        '\u{1fb8e}' => if v < 0.5 { 128 } else { 0 },
+        '\u{1fb8f}' => if v >= 0.5 { 128 } else { 0 },
+        '\u{1fb91}' => if v < 0.5 { 255 } else { 128 },
+        '\u{1fb92}' => if v >= 0.5 { 255 } else { 128 },
+        '\u{1fb94}' => if u >= 0.5 { 255 } else { 128 },
+        // Medium-shaded corner triangles (U+1FB9C..=U+1FB9F)
+        '\u{1fb9c}' => if corner_triangle_fill(u, v, 0) { 128 } else { 0 },
+        '\u{1fb9d}' => if corner_triangle_fill(u, v, 1) { 128 } else { 0 },
+        '\u{1fb9e}' => if corner_triangle_fill(u, v, 2) { 128 } else { 0 },
+        '\u{1fb9f}' => if corner_triangle_fill(u, v, 3) { 128 } else { 0 },
+        _ => {
+            if sample_coverage(ch, u, v, x, y, w, h, stroke_half, box_light_t, thickness_adjust) {
+                255
+            } else {
+                0
+            }
+        }
     }
 }
 
@@ -104,11 +146,97 @@ fn sample_coverage(
         // Unicode Box Drawing (U+2500..=U+257F)
         '\u{2500}'..='\u{257f}' => sample_box_drawing(ch, x, y, w, h, box_light_t),
 
+        // Geometric corner triangles (U+25E2..=U+25E5 solid, U+25F8..=U+25FA/U+25FF outlined)
+        '\u{25e2}' => corner_triangle_fill(u, v, 2),
+        '\u{25e3}' => corner_triangle_fill(u, v, 3),
+        '\u{25e4}' => corner_triangle_fill(u, v, 0),
+        '\u{25e5}' => corner_triangle_fill(u, v, 1),
+        '\u{25f8}' => corner_triangle_outline(u, v, x, y, w, h, box_light_t, 0),
+        '\u{25f9}' => corner_triangle_outline(u, v, x, y, w, h, box_light_t, 1),
+        '\u{25fa}' => corner_triangle_outline(u, v, x, y, w, h, box_light_t, 3),
+        '\u{25ff}' => corner_triangle_outline(u, v, x, y, w, h, box_light_t, 2),
+
         // Unicode Braille Patterns (U+2800..=U+28FF)
         '\u{2800}'..='\u{28ff}' => sample_braille(ch, u, v, x, y, w, h, thickness_adjust),
 
+        // Legacy Computing Supplement Octants (U+1CD00..=U+1CDE5)
+        '\u{1cd00}'..='\u{1cde5}' => sample_octant(ch, u, v),
+
         // Legacy Computing Sextants (U+1FB00..=U+1FB3B)
         '\u{1fb00}'..='\u{1fb3b}' => sample_sextant(ch, u, v),
+
+        // Legacy Computing Smooth Mosaics (U+1FB3C..=U+1FB67)
+        '\u{1fb3c}'..='\u{1fb67}' => sample_smooth_mosaic(ch, u, v),
+
+        // Edge triangles & inverted edge triangles (U+1FB68..=U+1FB6F)
+        '\u{1fb68}' => !edge_triangle(u, v, 1),
+        '\u{1fb69}' => !edge_triangle(u, v, 0),
+        '\u{1fb6a}' => !edge_triangle(u, v, 3),
+        '\u{1fb6b}' => !edge_triangle(u, v, 2),
+        '\u{1fb6c}' => edge_triangle(u, v, 1),
+        '\u{1fb6d}' => edge_triangle(u, v, 0),
+        '\u{1fb6e}' => edge_triangle(u, v, 3),
+        '\u{1fb6f}' => edge_triangle(u, v, 2),
+
+        // Vertical one-eighth blocks (U+1FB70..=U+1FB75 -> columns 1..=6)
+        '\u{1fb70}'..='\u{1fb75}' => {
+            let n = (ch as u32 - 0x1fb70 + 1) as f32;
+            u >= n / 8.0 && u < (n + 1.0) / 8.0
+        }
+        // Horizontal one-eighth blocks (U+1FB76..=U+1FB7B -> rows 1..=6)
+        '\u{1fb76}'..='\u{1fb7b}' => {
+            let n = (ch as u32 - 0x1fb76 + 1) as f32;
+            v >= n / 8.0 && v < (n + 1.0) / 8.0
+        }
+        // Composite edge/fractional blocks & patterns (U+1FB7C..=U+1FB97)
+        '\u{1fb7c}' => u < 0.125 || v >= 0.875,
+        '\u{1fb7d}' => u < 0.125 || v < 0.125,
+        '\u{1fb7e}' => u >= 0.875 || v < 0.125,
+        '\u{1fb7f}' => u >= 0.875 || v >= 0.875,
+        '\u{1fb80}' => v < 0.125 || v >= 0.875,
+        '\u{1fb81}' => {
+            v < 0.125
+                || (0.25..0.375).contains(&v)
+                || (0.5..0.625).contains(&v)
+                || v >= 0.875
+        }
+        '\u{1fb82}' => v < 0.25,
+        '\u{1fb83}' => v < 0.375,
+        '\u{1fb84}' => v < 0.625,
+        '\u{1fb85}' => v < 0.75,
+        '\u{1fb86}' => v < 0.875,
+        '\u{1fb87}' => u >= 0.75,
+        '\u{1fb88}' => u >= 0.625,
+        '\u{1fb89}' => u >= 0.375,
+        '\u{1fb8a}' => u >= 0.25,
+        '\u{1fb8b}' => u >= 0.125,
+        '\u{1fb95}' => checkerboard_hit(u, v, w, h, 0),
+        '\u{1fb96}' => checkerboard_hit(u, v, w, h, 1),
+        '\u{1fb97}' => (0.25..0.5).contains(&v) || v >= 0.75,
+        // Diagonal hatching fills (U+1FB98..=U+1FB99)
+        '\u{1fb98}' => diagonal_hatch(x, y, w, h, box_light_t, false),
+        '\u{1fb99}' => diagonal_hatch(x, y, w, h, box_light_t, true),
+        // Double edge triangles (U+1FB9A..=U+1FB9B)
+        '\u{1fb9a}' => edge_triangle(u, v, 0) || edge_triangle(u, v, 2),
+        '\u{1fb9b}' => edge_triangle(u, v, 1) || edge_triangle(u, v, 3),
+        // Corner diagonal lines (U+1FBA0..=U+1FBAE)
+        '\u{1fba0}'..='\u{1fbae}' => sample_corner_diagonals(ch, x, y, w, h, box_light_t * 0.5),
+        // Heavy vertical with light horizontal (U+1FBAF)
+        '\u{1fbaf}' => {
+            let cx = w * 0.5;
+            let cy = h * 0.5;
+            let hl = box_light_t * 0.5;
+            let hh = (box_light_t * 2.0).min(w.min(h) * 0.65) * 0.5;
+            (x - cx).abs() <= hh || (y - cy).abs() <= hl
+        }
+        // Inverted diagonal cross & corner diagonals (U+1FBBD..=U+1FBBF)
+        '\u{1fbbd}' => {
+            let hl = box_light_t * 0.5;
+            !(dist_to_segment(x, y, 0.0, h, w, 0.0) <= hl
+                || dist_to_segment(x, y, 0.0, 0.0, w, h) <= hl)
+        }
+        '\u{1fbbe}' => !sample_corner_diagonals('\u{1fba3}', x, y, w, h, box_light_t * 0.5),
+        '\u{1fbbf}' => !sample_corner_diagonals('\u{1fbae}', x, y, w, h, box_light_t * 0.5),
 
         // Powerline arrows
         '\u{e0b0}' => u <= 1.0 - 2.0 * (v - 0.5).abs(),
@@ -592,6 +720,179 @@ fn sample_braille(
         }
     }
     false
+}
+
+// Exact 230-entry octant bitmask table derived from Ghostty v1.4.0 `src/font/sprite/draw/octants.txt`.
+// Bits 0..=7 correspond to octants 1..=8 (row-major 2x4 grid: top-left = bit 0, bottom-right = bit 7).
+const OCTANT_MASKS: [u8; 230] = [
+    0x04, 0x06, 0x07, 0x08, 0x09, 0x0b, 0x0c, 0x0d, 0x0e, 0x10, 0x11, 0x12, 0x13, 0x15, 0x16, 0x17,
+    0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27,
+    0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38,
+    0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a,
+    0x4b, 0x4c, 0x4d, 0x4e, 0x4f, 0x51, 0x52, 0x53, 0x54, 0x56, 0x57, 0x58, 0x59, 0x5b, 0x5c, 0x5d,
+    0x5e, 0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e,
+    0x6f, 0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x7b, 0x7c, 0x7d, 0x7e,
+    0x7f, 0x81, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x8b, 0x8c, 0x8d, 0x8e, 0x8f,
+    0x90, 0x91, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0x9b, 0x9c, 0x9d, 0x9e, 0x9f,
+    0xa1, 0xa2, 0xa3, 0xa4, 0xa6, 0xa7, 0xa8, 0xa9, 0xab, 0xac, 0xad, 0xae, 0xb0, 0xb1, 0xb2, 0xb3,
+    0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xbb, 0xbc, 0xbd, 0xbe, 0xbf, 0xc1, 0xc2, 0xc3, 0xc4,
+    0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xcb, 0xcc, 0xcd, 0xce, 0xcf, 0xd0, 0xd1, 0xd2, 0xd3, 0xd4,
+    0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xdb, 0xdc, 0xdd, 0xde, 0xdf, 0xe0, 0xe1, 0xe2, 0xe3, 0xe4,
+    0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xeb, 0xec, 0xed, 0xee, 0xef, 0xf1, 0xf2, 0xf3, 0xf4, 0xf6,
+    0xf7, 0xf8, 0xf9, 0xfb, 0xfd, 0xfe,
+];
+
+fn sample_octant(ch: char, u: f32, v: f32) -> bool {
+    let idx = (ch as u32 - 0x1cd00) as usize;
+    let mask = OCTANT_MASKS[idx];
+    let col = usize::from(u >= 0.5);
+    let row = ((v * 4.0).floor() as usize).min(3);
+    (mask & (1 << (row * 2 + col))) != 0
+}
+
+// 44 smooth mosaic polygon masks derived from Ghostty v1.4.0 `symbols_for_legacy_computing.zig`.
+// Bit order: tl(0), ul(1), ll(2), bl(3), bc(4), br(5), lr(6), ur(7), tr(8), tc(9).
+const SMOOTH_MOSAICS: [u16; 44] = [
+    0x01c, 0x02c, 0x01a, 0x02a, 0x019, 0x32a, 0x12a, 0x32c,
+    0x12c, 0x328, 0x0ac, 0x070, 0x068, 0x0b0, 0x0a8, 0x130,
+    0x2a9, 0x0a9, 0x269, 0x069, 0x229, 0x06a, 0x135, 0x125,
+    0x133, 0x123, 0x131, 0x203, 0x103, 0x205, 0x105, 0x209,
+    0x185, 0x159, 0x149, 0x199, 0x189, 0x119, 0x380, 0x181,
+    0x340, 0x141, 0x320, 0x143,
+];
+
+fn sample_smooth_mosaic(ch: char, u: f32, v: f32) -> bool {
+    const VERTS: [(f32, f32); 10] = [
+        (0.0, 0.0),         // tl
+        (0.0, 1.0 / 3.0),   // ul
+        (0.0, 2.0 / 3.0),   // ll
+        (0.0, 1.0),         // bl
+        (0.5, 1.0),         // bc
+        (1.0, 1.0),         // br
+        (1.0, 2.0 / 3.0),   // lr
+        (1.0, 1.0 / 3.0),   // ur
+        (1.0, 0.0),         // tr
+        (0.5, 0.0),         // tc
+    ];
+    let mask = SMOOTH_MOSAICS[(ch as u32 - 0x1fb3c) as usize];
+    let mut poly = [(0.0f32, 0.0f32); 10];
+    let mut n = 0usize;
+    for (bit, &pt) in VERTS.iter().enumerate() {
+        if (mask & (1 << bit)) != 0 {
+            poly[n] = pt;
+            n += 1;
+        }
+    }
+    point_in_polygon(u, v, &poly[..n])
+}
+
+fn point_in_polygon(px: f32, py: f32, poly: &[(f32, f32)]) -> bool {
+    if poly.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = poly.len() - 1;
+    for i in 0..poly.len() {
+        let (xi, yi) = poly[i];
+        let (xj, yj) = poly[j];
+        let crosses = (yi > py) != (yj > py);
+        if crosses && px < (xj - xi) * (py - yi) / (yj - yi) + xi {
+            inside = !inside;
+        }
+        j = i;
+    }
+    inside
+}
+
+// Edge: 0 = top, 1 = left, 2 = bottom, 3 = right.
+fn edge_triangle(u: f32, v: f32, edge: u8) -> bool {
+    match edge {
+        0 => v <= 0.5 && (u - 0.5).abs() <= 0.5 - v,
+        1 => u <= 0.5 && (v - 0.5).abs() <= 0.5 - u,
+        2 => v >= 0.5 && (u - 0.5).abs() <= v - 0.5,
+        _ => u >= 0.5 && (v - 0.5).abs() <= u - 0.5,
+    }
+}
+
+// Corner: 0 = tl, 1 = tr, 2 = br, 3 = bl.
+fn corner_triangle_fill(u: f32, v: f32, corner: u8) -> bool {
+    match corner {
+        0 => u + v <= 1.0,
+        1 => u >= v,
+        2 => u + v >= 1.0,
+        _ => v >= u,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn corner_triangle_outline(
+    u: f32,
+    v: f32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    thick: f32,
+    corner: u8,
+) -> bool {
+    if !corner_triangle_fill(u, v, corner) {
+        return false;
+    }
+    let (p0, p1, p2) = match corner {
+        0 => ((0.0, 0.0), (0.0, h), (w, 0.0)),
+        1 => ((0.0, 0.0), (w, h), (w, 0.0)),
+        2 => ((0.0, h), (w, h), (w, 0.0)),
+        _ => ((0.0, 0.0), (0.0, h), (w, h)),
+    };
+    dist_to_segment(x, y, p0.0, p0.1, p1.0, p1.1) <= thick
+        || dist_to_segment(x, y, p1.0, p1.1, p2.0, p2.1) <= thick
+        || dist_to_segment(x, y, p2.0, p2.1, p0.0, p0.1) <= thick
+}
+
+fn checkerboard_hit(u: f32, v: f32, w: f32, h: f32, parity: usize) -> bool {
+    let x_size = 4usize;
+    let y_size = (4.0 * (h / w.max(1.0))).round().max(1.0) as usize;
+    let xi = ((u * x_size as f32).floor() as usize).min(x_size - 1);
+    let yi = ((v * y_size as f32).floor() as usize).min(y_size - 1);
+    (xi + yi) % 2 == parity
+}
+
+fn diagonal_hatch(x: f32, y: f32, w: f32, h: f32, thick: f32, reverse: bool) -> bool {
+    let line_count = (w / (2.0 * thick.max(1.0))).floor().max(1.0);
+    let stride = (w / line_count).round().max(2.0);
+    let slope = w / h.max(1.0);
+    let coord = if reverse { x + y * slope } else { x - y * slope };
+    let rem = coord.rem_euclid(stride);
+    let d = rem.min(stride - rem);
+    d <= thick * 0.5
+}
+
+fn sample_corner_diagonals(ch: char, x: f32, y: f32, w: f32, h: f32, half: f32) -> bool {
+    // Bitmask: bit 0 = tl, bit 1 = tr, bit 2 = bl, bit 3 = br.
+    let bits: u8 = match ch as u32 {
+        0x1fba0 => 0b0001,
+        0x1fba1 => 0b0010,
+        0x1fba2 => 0b0100,
+        0x1fba3 => 0b1000,
+        0x1fba4 => 0b0101,
+        0x1fba5 => 0b1010,
+        0x1fba6 => 0b1100,
+        0x1fba7 => 0b0011,
+        0x1fba8 => 0b1001,
+        0x1fba9 => 0b0110,
+        0x1fbaa => 0b1110,
+        0x1fbab => 0b1101,
+        0x1fbac => 0b1011,
+        0x1fbad => 0b0111,
+        0x1fbae => 0b1111,
+        _ => 0,
+    };
+    let cx = w * 0.5;
+    let cy = h * 0.5;
+    ((bits & 0b0001) != 0 && dist_to_segment(x, y, cx, 0.0, 0.0, cy) <= half)
+        || ((bits & 0b0010) != 0 && dist_to_segment(x, y, cx, 0.0, w, cy) <= half)
+        || ((bits & 0b0100) != 0 && dist_to_segment(x, y, cx, h, 0.0, cy) <= half)
+        || ((bits & 0b1000) != 0 && dist_to_segment(x, y, cx, h, w, cy) <= half)
 }
 
 fn sample_sextant(ch: char, u: f32, v: f32) -> bool {
