@@ -893,3 +893,353 @@ fn resize_reflow_tracks_cursor_on_wrapped_prompt_and_scrollback_pull() {
     assert_eq!(term2.screen().cursor.row, 8);
     assert_eq!(term2.screen().cursor.col, 8);
 }
+
+#[test]
+fn kitty_animations_and_unicode_placeholders() {
+    use phantom_vt::{KittyAnimationState, kitty_diacritic_index};
+
+    let mut term = Terminal::new(40, 10);
+
+    // 2x1 RGBA base image (root frame: opaque red, opaque green).
+    // [255,0,0,255, 0,255,0,255] -> base64 "/wAA/wD/AP8="
+    term.feed(b"\x1b_Ga=T,f=32,s=2,v=1,i=10;/wAA/wD/AP8=\x1b\\");
+    assert_eq!(term.pending_replies.pop(), Some(b"\x1b_Gi=10;OK\x1b\\".to_vec()));
+    assert!(!term.graphics.has_active_animations());
+
+    // Anonymous a=T still emits no reply.
+    term.feed(b"\x1b_Ga=T,f=24,s=1,v=1;AAAA\x1b\\");
+    assert!(term.pending_replies.is_empty());
+
+    // Add frame 2 (1x1 opaque blue [0,0,255,255] -> "AAD//w==") at x=1 over root base (c=1), delay 50ms, chunked.
+    term.feed(b"\x1b_Ga=f,i=10,f=32,s=1,v=1,x=1,c=1,z=50,m=1;AAD/\x1b\\");
+    assert!(term.pending_replies.is_empty());
+    term.feed(b"\x1b_Ga=f,m=0;/w==\x1b\\");
+    assert_eq!(term.pending_replies.pop(), Some(b"\x1b_Gi=10,r=2;OK\x1b\\".to_vec()));
+
+    let img = term.graphics.images().get(&10).unwrap();
+    assert_eq!(img.frame_count(), 2);
+    assert_eq!(img.active_frame_index(), 0);
+    assert_eq!(img.active_dims(), (2, 1));
+    assert_eq!(img.frames[0].rgba, vec![255, 0, 0, 255, 0, 0, 255, 255]);
+
+    // Add frame 3 with explicit background fill (0x112233FF = 287454207) and overwrite X=1.
+    term.feed(b"\x1b_Ga=f,i=10,f=32,s=1,v=1,Y=287454207,X=1,z=60;AAD//w==\x1b\\");
+    assert_eq!(term.pending_replies.pop(), Some(b"\x1b_Gi=10,r=3;OK\x1b\\".to_vec()));
+    assert_eq!(
+        term.graphics.images().get(&10).unwrap().frames[1].rgba,
+        vec![0, 0, 255, 255, 0x11, 0x22, 0x33, 0xFF]
+    );
+
+    // Compose (a=c): copy pixel x=0 from frame 1 (red) onto frame 2 at x=0? Copy x=1 (green) to x=0 on frame 3.
+    term.feed(b"\x1b_Ga=c,i=10,r=1,c=3,X=1,Y=0,x=0,y=0,w=1,h=1,C=1;\x1b\\");
+    assert_eq!(term.pending_replies.pop(), Some(b"\x1b_Gi=10;OK\x1b\\".to_vec()));
+    assert_eq!(
+        term.graphics.images().get(&10).unwrap().frames[1].rgba,
+        vec![0, 255, 0, 255, 0x11, 0x22, 0x33, 0xFF]
+    );
+
+    // Overlapping self-compose is rejected.
+    term.feed(b"\x1b_Ga=c,i=10,r=1,c=1,X=0,Y=0,x=0,y=0,w=2,h=1;\x1b\\");
+    assert!(
+        term.pending_replies
+            .pop()
+            .is_some_and(|r| String::from_utf8_lossy(&r).contains("EINVAL"))
+    );
+
+    // Start animation (a=a): root delay 40ms, state=Running (s=3), loops=2 (v=2 -> 1 loop).
+    term.feed(b"\x1b_Ga=a,i=10,r=1,z=40,s=3,v=2;\x1b\\");
+    assert!(term.pending_replies.is_empty());
+    assert!(term.graphics.has_active_animations());
+    assert_eq!(
+        term.graphics.images().get(&10).unwrap().animation_state,
+        KittyAnimationState::Running
+    );
+
+    // Advance 39ms -> still frame 0; advance 1ms -> frame 1; advance 50ms -> frame 2.
+    assert!(!term.graphics.tick_animations(39));
+    assert!(term.graphics.tick_animations(1));
+    assert_eq!(term.graphics.images().get(&10).unwrap().active_frame_index(), 1);
+    assert_eq!(
+        term.graphics.images().get(&10).unwrap().active_rgba(),
+        &[255, 0, 0, 255, 0, 0, 255, 255]
+    );
+    assert!(term.graphics.tick_animations(50));
+    assert_eq!(term.graphics.images().get(&10).unwrap().active_frame_index(), 2);
+
+    // Advancing past frame 2 exhausts the single loop and parks.
+    assert!(!term.graphics.tick_animations(60));
+    assert!(!term.graphics.has_active_animations());
+
+    // Loading state (s=2) parks on last frame awaiting more frames.
+    term.feed(b"\x1b_Ga=a,i=10,s=2,v=1,c=2;\x1b\\");
+    assert!(term.graphics.has_active_animations());
+    assert!(term.graphics.tick_animations(50));
+    assert_eq!(term.graphics.images().get(&10).unwrap().active_frame_index(), 2);
+    assert!(!term.graphics.has_active_animations());
+
+    // Diacritic table spot checks matching Ghostty v1.4.0.
+    assert_eq!(kitty_diacritic_index('\u{0305}'), Some(0));
+    assert_eq!(kitty_diacritic_index('\u{0483}'), Some(30));
+    assert_eq!(kitty_diacritic_index('\u{1D242}'), Some(294));
+    assert_eq!(kitty_diacritic_index('a'), None);
+
+    // Virtual placement (U=1) + U+10EEEE Unicode placeholder run with row/col/high-id diacritics.
+    // image_id = (1 << 24) | 7 -> fg=7 (low byte), 3rd diacritic U+030D (index 1 = high byte 1).
+    let id = (1u32 << 24) | 7;
+    term.feed(format!("\x1b_Ga=t,f=32,s=2,v=2,i={id},q=2;AAAAAAAAAAAAAAAAAAAAAA==\x1b\\").as_bytes());
+    term.feed(format!("\x1b_Ga=p,i={id},p=3,U=1,c=2,r=2,q=2;\x1b\\").as_bytes());
+    // Place two adjacent placeholder cells on row 0: (row=0, col=0, high=1) and (row=0, col=1, high=1).
+    let seq = "\x1b[1;1H\x1b[38;5;7;58;5;3m\u{10EEEE}\u{0305}\u{0305}\u{030D}\u{10EEEE}\u{0305}\u{030D}\u{030D}\x1b[0m";
+    term.feed(seq.as_bytes());
+
+    let resolved = term.resolve_unicode_placements();
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(resolved[0].image_id, id);
+    assert_eq!(resolved[0].placement_id, 3);
+    assert_eq!(resolved[0].col, 0);
+    assert_eq!(resolved[0].image_row, 0);
+    assert_eq!(resolved[0].image_col, 0);
+    assert_eq!(resolved[0].width, 2);
+    assert_eq!((resolved[0].virtual_cols, resolved[0].virtual_rows), (2, 2));
+}
+
+#[test]
+fn osc21_osc99_osc5522_osc1337_and_osc66() {
+    use phantom_vt::KittyClipboardEvent;
+
+    let mut term = Terminal::new(80, 24);
+    let mut pal = [(0u8, 0u8, 0u8); 16];
+    pal[2] = (0x10, 0x80, 0x20);
+    term.set_default_colors((0xDE, 0xAD, 0xBE), (0x10, 0x20, 0x30), (0xFF, 0xCC, 0x00), pal, true);
+
+    // OSC 21 query, set (rgb:/#/rgbi:), reset, and reject digit separators (1_0).
+    term.feed(
+        b"\x1b]21;foreground=?;2=?;cursor_text=#010203;selection_foreground=rgb:11/22/33;selection_background=rgbi:1.0/0.0/0.5;1_0=#ffffff\x1b\\",
+    );
+    assert_eq!(
+        term.pending_replies,
+        vec![
+            b"\x1b]21;foreground=rgb:dede/adad/bebe\x1b\\".to_vec(),
+            b"\x1b]21;2=rgb:1010/8080/2020\x1b\\".to_vec(),
+        ]
+    );
+    assert_eq!(term.effective_cursor_text_override(), Some((0x01, 0x02, 0x03)));
+    assert_eq!(term.effective_selection_fg_override(), Some((0x11, 0x22, 0x33)));
+    assert_eq!(term.effective_selection_bg_override(), Some((255, 0, 128)));
+    assert_eq!(term.palette_override(10), None);
+    // Empty value resets override.
+    term.feed(b"\x1b]21;cursor_text;selection_foreground=\x1b\\");
+    assert_eq!(term.effective_cursor_text_override(), None);
+    assert_eq!(term.effective_selection_fg_override(), None);
+
+    // OSC 99 multi-part d=0 assembly, e=1 base64, u=2, o=never filtering.
+    term.feed(b"\x1b]99;i=job1:d=0:p=title:u=2;Build \x1b\\");
+    assert!(term.pending_notifications.is_empty());
+    term.feed(b"\x1b]99;i=job1:d=0:p=title;Done\x1b\\");
+    term.feed(b"\x1b]99;i=job1:d=1:p=body:e=1;b2s=\x1b\\");
+    term.feed(b"\x1b]99;i=drop:o=never:p=title;Hidden\x1b\\");
+    term.feed(b"\x1b]99;i=bg:o=unfocused:p=title;Kept\x1b\\");
+    assert_eq!(
+        term.pending_notifications,
+        vec![
+            ("Build Done".to_owned(), "ok".to_owned()),
+            ("Kept".to_owned(), String::new()),
+        ]
+    );
+
+    // OSC 5522 Kitty clipboard protocol.
+    term.feed(b"\x1b]5522;type=write:id=w1:loc=primary;dGV4dC9wbGFpbg==\x1b\\");
+    term.feed(b"\x1b]5522;type=wdata:id=w1:mime=text/plain;aGVsbG8=\x1b\\");
+    term.feed(b"\x1b]5522;type=read:id=r1;dGV4dC9odG1sIHRleHQvcGxhaW4=\x1b\\");
+    term.feed(b"\x1b]5522;type=rdata:id=r1:mime=text/plain;d29ybGQ=\x1b\\");
+    assert_eq!(
+        term.pending_kitty_clipboard,
+        vec![
+            KittyClipboardEvent::Write {
+                id: Some("w1".to_owned()),
+                mimes: vec!["text/plain".to_owned()],
+                loc: Some("primary".to_owned()),
+            },
+            KittyClipboardEvent::WriteData {
+                id: Some("w1".to_owned()),
+                mime: Some("text/plain".to_owned()),
+                data: b"hello".to_vec(),
+            },
+            KittyClipboardEvent::Read {
+                id: Some("r1".to_owned()),
+                mimes: vec!["text/html".to_owned(), "text/plain".to_owned()],
+                loc: None,
+            },
+            KittyClipboardEvent::ReadData {
+                id: Some("r1".to_owned()),
+                mime: Some("text/plain".to_owned()),
+                data: b"world".to_vec(),
+            },
+        ]
+    );
+
+    // OSC 1337 iTerm2 extensions.
+    term.feed(b"\x1b]1337;CurrentDir=/tmp/demo\x07");
+    assert_eq!(term.cwd.as_deref(), Some("/tmp/demo"));
+    term.feed(b"\x1b]1337;SetUserVar=FOO=YmFy\x07");
+    assert_eq!(term.user_vars.get("FOO").map(String::as_str), Some("bar"));
+    term.feed(b"\x1b]1337;SetUserVar=FOO=\x07");
+    assert!(!term.user_vars.contains_key("FOO"));
+    term.feed(b"\x1b]1337;CursorShape=1\x07");
+    assert_eq!(term.screen().cursor.style, phantom_vt::CursorStyle::Bar);
+    term.feed(b"\x1b]1337;RequestAttention=yes\x07");
+    assert!(term.attention_requested);
+    term.feed(b"\x1b]1337;RequestAttention=no\x07");
+    assert!(!term.attention_requested);
+
+    // OSC 66 Kitty text sizing preserves text payload and parses metadata.
+    term.feed(b"\x1b]66;s=2:w=3:n=1:d=2;BIG\x1b\\");
+    assert_eq!(
+        term.last_text_sizing,
+        Some(phantom_vt::KittyTextSizing {
+            scale: 2,
+            width: 3,
+            numerator: 1,
+            denominator: 2,
+        })
+    );
+    let r0 = term.visible_row(0).unwrap().1;
+    assert_eq!(
+        (0..3).map(|i| r0[i].as_char().unwrap()).collect::<String>(),
+        "BIG"
+    );
+    // Unsafe C0 byte in OSC 66 payload is dropped safely.
+    term.feed(b"\x1b]66;s=3;bad\ntext\x1b\\");
+    assert_eq!(term.last_text_sizing.unwrap().scale, 2);
+}
+
+#[test]
+fn formatter_outputs_plain_vt_and_html() {
+    use phantom_vt::{FormatKind, Selection, format_screen, format_selection};
+
+    let mut term = Terminal::new(40, 6);
+    term.feed(
+        b"\x1b[1;38;2;255;100;50;48;5;4;4:3mHi\x1b[0m \x1b]8;id=lnk1;https://example.com/?a=1&b=2\x1b\\<go>\x1b]8;;\x1b\\\r\n\xe4\xbd\xa0\xe5\xa5\xbd",
+    );
+
+    let plain = format_screen(&term, FormatKind::Plain);
+    assert_eq!(plain, "Hi <go>\n你好");
+
+    let vt = format_screen(&term, FormatKind::Vt);
+    assert!(vt.contains("\x1b[0;1;4:3;38;2;255;100;50;44mHi\x1b[0m"));
+    assert!(vt.contains("\x1b]8;id=lnk1;https://example.com/?a=1&b=2\x1b\\<go>\x1b]8;;\x1b\\"));
+    assert!(vt.contains("\r\n你好"));
+
+    let html = format_screen(&term, FormatKind::Html);
+    assert!(html.contains("color: #ff6432;"));
+    assert!(html.contains("background-color: var(--vt-palette-4);"));
+    assert!(html.contains("font-weight: bold;"));
+    assert!(html.contains("text-decoration-style: wavy;"));
+    assert!(html.contains("<a href=\"https://example.com/?a=1&amp;b=2\">&lt;go&gt;</a>"));
+    assert!(html.contains("\n你好"));
+
+    // Selection starting on wide spacer of '你' (col 1) expands left to keep '你好'.
+    let sel = Selection {
+        start_abs_row: 1,
+        start_col: 1,
+        end_abs_row: 1,
+        end_col: 3,
+    };
+    assert_eq!(format_selection(&term, sel, FormatKind::Plain), "你好");
+}
+
+#[test]
+fn tmux_control_mode_parses_dcs_1000p_stream() {
+    use phantom_vt::TmuxEvent;
+
+    let mut term = Terminal::new(80, 24);
+    let chunks: &[&[u8]] = &[
+        b"\x1bP1000p",
+        b"%begin 1700 42 1\n%end not really\nhello\n%end 1700 42 1\n",
+        b"%begin 1701 43 0\nboom\n%error 1701 43 0\n",
+        b"%output %3 hi\\033[31m\\134\\012\n",
+        b"%window-add @2\n%window-renamed @2 dev shell\n%window-close @2\n",
+        b"%layout-change @1 abc,def ghi,jkl *\n",
+        b"%session-changed $5 main\n",
+        b"%exit bye\n\x1b\\",
+    ];
+    for chunk in chunks {
+        term.feed(chunk);
+    }
+
+    assert_eq!(
+        term.pending_tmux_events,
+        vec![
+            TmuxEvent::Enter,
+            TmuxEvent::Begin {
+                timestamp: 1700,
+                command_id: 42,
+                flags: 1,
+            },
+            TmuxEvent::End {
+                output: "%end not really\nhello".to_owned(),
+            },
+            TmuxEvent::Begin {
+                timestamp: 1701,
+                command_id: 43,
+                flags: 0,
+            },
+            TmuxEvent::Error {
+                output: "boom".to_owned(),
+            },
+            TmuxEvent::Output {
+                pane_id: 3,
+                data: b"hi\x1b[31m\\\n".to_vec(),
+            },
+            TmuxEvent::WindowAdd { window_id: 2 },
+            TmuxEvent::WindowRenamed {
+                window_id: 2,
+                name: "dev shell".to_owned(),
+            },
+            TmuxEvent::WindowClose { window_id: 2 },
+            TmuxEvent::LayoutChange {
+                window_id: 1,
+                layout: "abc,def".to_owned(),
+                visible_layout: "ghi,jkl".to_owned(),
+                raw_flags: "*".to_owned(),
+            },
+            TmuxEvent::SessionChanged {
+                session_id: 5,
+                name: "main".to_owned(),
+            },
+            TmuxEvent::Exit {
+                reason: Some("bye".to_owned()),
+            },
+            TmuxEvent::Exit { reason: None },
+        ]
+    );
+}
+
+#[test]
+fn vt_inspector_recording_cell_info_and_modes_summary() {
+    let mut term = Terminal::new(40, 10);
+    term.feed(b"\x1b[31mOff\x1b[0m");
+    assert!(term.vt_event_log.is_empty());
+
+    term.inspector_recording = true;
+    term.feed(b"\x1b[?2004h\x1b]2;Insp\x07\x1bP+q544e\x1b\\\x1b_Ga=q,i=1;AAAA\x1b\\");
+    assert!(term.vt_event_log.iter().any(|e| e.starts_with("CSI ?2004h")));
+    assert!(term.vt_event_log.iter().any(|e| e.starts_with("OSC 2;Insp")));
+    assert!(term.vt_event_log.iter().any(|e| e.starts_with("DCS +q544e")));
+    assert!(term.vt_event_log.iter().any(|e| e.starts_with("APC Ga=q,i=1")));
+
+    // Bounded to 128 entries.
+    for i in 0..200 {
+        term.feed(format!("\x1b[{i}m").as_bytes());
+    }
+    assert_eq!(term.vt_event_log.len(), 128);
+
+    term.feed(b"\x1b[1;1H\x1b]8;;https://phantom.dev\x1b\\A\x1b]8;;\x1b\\");
+    let info = term.inspect_cell(0, 0).unwrap();
+    assert!(info.contains("char('A', U+0041)"));
+    assert!(info.contains("link=https://phantom.dev"));
+
+    let modes = term.modes_summary();
+    assert!(modes.iter().any(|m| m == "auto_wrap"));
+    assert!(modes.iter().any(|m| m == "bracketed_paste"));
+}

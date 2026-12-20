@@ -1,16 +1,60 @@
+use std::collections::{HashMap, VecDeque};
+
 use serde::{Deserialize, Serialize};
 use unicode_width::UnicodeWidthChar;
 
-use crate::cell::{Cell, GraphemePool, HyperlinkPool, Style, StyleTable};
+use crate::cell::{Cell, Color, GraphemePool, HyperlinkPool, Style, StyleTable};
 use crate::page::{
     DEFAULT_HOT_SCROLLBACK_ROWS, DEFAULT_MAX_SCROLLBACK_ROWS, PageMemoryStats, PageRing,
     SemanticZone,
 };
 use crate::parser::Parser;
 use crate::protocols::{
-    KittyGraphicsStore, KittyKeyboardFlags, KittyKeyboardStack, PromptBlockIndex,
+    KITTY_UNICODE_PLACEHOLDER, KittyClipboardEvent, KittyGraphicsStore, KittyKeyboardFlags,
+    KittyKeyboardStack, PromptBlockIndex, ResolvedUnicodePlacement, decode_base64,
+    kitty_diacritic_index,
 };
 use crate::search::{SearchEngine, SearchMatch};
+use crate::tmux::{TmuxEvent, TmuxParser};
+
+const VT_EVENT_LOG_CAP: usize = 128;
+const OSC99_PENDING_CAP: usize = 64;
+
+/// Parsed metadata from Kitty's text sizing protocol (`OSC 66`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KittyTextSizing {
+    pub scale: u8,
+    pub width: u8,
+    pub numerator: u8,
+    pub denominator: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Osc99Occasion {
+    Always,
+    Unfocused,
+    Never,
+}
+
+#[derive(Clone, Debug)]
+struct Osc99Pending {
+    title: String,
+    body: String,
+    #[allow(dead_code)]
+    urgency: u8,
+    occasion: Osc99Occasion,
+}
+
+impl Default for Osc99Pending {
+    fn default() -> Self {
+        Self {
+            title: String::new(),
+            body: String::new(),
+            urgency: 1,
+            occasion: Osc99Occasion::Always,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum CursorStyle {
@@ -263,6 +307,13 @@ pub struct Terminal {
     pub pending_clipboard: Option<(u8, Vec<u8>)>,
     pub pending_clipboard_read: Option<u8>,
     pub pending_notifications: Vec<(String, String)>,
+    pub pending_kitty_clipboard: Vec<KittyClipboardEvent>,
+    pub pending_tmux_events: Vec<TmuxEvent>,
+    pub user_vars: HashMap<String, String>,
+    pub attention_requested: bool,
+    pub last_text_sizing: Option<KittyTextSizing>,
+    pub inspector_recording: bool,
+    pub vt_event_log: VecDeque<String>,
     pub progress: Option<ProgressReport>,
     pub pointer_shape: Option<String>,
     pub color_scheme_dark: bool,
@@ -280,7 +331,12 @@ pub struct Terminal {
     fg_override: Option<(u8, u8, u8)>,
     bg_override: Option<(u8, u8, u8)>,
     cursor_override: Option<(u8, u8, u8)>,
+    cursor_text_override: Option<(u8, u8, u8)>,
+    selection_fg_override: Option<(u8, u8, u8)>,
+    selection_bg_override: Option<(u8, u8, u8)>,
     palette_overrides: Box<[Option<(u8, u8, u8)>; 256]>,
+    osc99_pending: HashMap<String, Osc99Pending>,
+    tmux_parser: TmuxParser,
     last_graphic_char: Option<char>,
     cursor_style_code: u16,
     active_style: Style,
@@ -329,6 +385,13 @@ impl Terminal {
             pending_clipboard: None,
             pending_clipboard_read: None,
             pending_notifications: Vec::new(),
+            pending_kitty_clipboard: Vec::new(),
+            pending_tmux_events: Vec::new(),
+            user_vars: HashMap::new(),
+            attention_requested: false,
+            last_text_sizing: None,
+            inspector_recording: false,
+            vt_event_log: VecDeque::new(),
             progress: None,
             pointer_shape: None,
             color_scheme_dark: true,
@@ -346,7 +409,12 @@ impl Terminal {
             fg_override: None,
             bg_override: None,
             cursor_override: None,
+            cursor_text_override: None,
+            selection_fg_override: None,
+            selection_bg_override: None,
             palette_overrides: Box::new([None; 256]),
+            osc99_pending: HashMap::new(),
+            tmux_parser: TmuxParser::new(),
             last_graphic_char: None,
             cursor_style_code: 2,
             active_style: Style::default(),
@@ -388,8 +456,184 @@ impl Terminal {
     }
 
     #[inline]
+    pub fn effective_cursor_text_override(&self) -> Option<(u8, u8, u8)> {
+        self.cursor_text_override
+    }
+
+    #[inline]
+    pub fn effective_selection_fg_override(&self) -> Option<(u8, u8, u8)> {
+        self.selection_fg_override
+    }
+
+    #[inline]
+    pub fn effective_selection_bg_override(&self) -> Option<(u8, u8, u8)> {
+        self.selection_bg_override
+    }
+
+    #[inline]
     pub fn palette_override(&self, idx: u8) -> Option<(u8, u8, u8)> {
         self.palette_overrides[idx as usize]
+    }
+
+    /// Resolves runs of `U+10EEEE` Kitty Unicode placeholder cells on the visible viewport
+    /// against stored `U=1` virtual placements.
+    pub fn resolve_unicode_placements(&self) -> Vec<ResolvedUnicodePlacement> {
+        let screen = self.screen();
+        let base = screen
+            .viewport_base_abs_row()
+            .saturating_sub(self.viewport_scroll);
+        let rows = screen.rows as usize;
+        let mut out = Vec::new();
+
+        for r in 0..rows {
+            let abs_row = base + r;
+            let Some(cells) = screen.ring.hot_row_cells(abs_row) else {
+                continue;
+            };
+            let mut active: Option<PlaceholderRun> = None;
+
+            for (col_idx, cell) in cells.iter().enumerate() {
+                if cell.is_wide_spacer() {
+                    continue;
+                }
+                let parsed = parse_placeholder_cell(*cell, &self.styles, &self.graphemes);
+                match (active.as_mut(), parsed) {
+                    (Some(run), Some(next)) if run.can_append(&next) => {
+                        run.width += 1;
+                    }
+                    (Some(run), Some(next)) => {
+                        self.flush_placeholder_run(*run, &mut out);
+                        active = Some(next.start(abs_row, col_idx as u16));
+                    }
+                    (Some(run), None) => {
+                        self.flush_placeholder_run(*run, &mut out);
+                        active = None;
+                    }
+                    (None, Some(next)) => {
+                        active = Some(next.start(abs_row, col_idx as u16));
+                    }
+                    (None, None) => {}
+                }
+            }
+            if let Some(run) = active {
+                self.flush_placeholder_run(run, &mut out);
+            }
+        }
+        out
+    }
+
+    fn flush_placeholder_run(&self, run: PlaceholderRun, out: &mut Vec<ResolvedUnicodePlacement>) {
+        let image_id = run.image_id();
+        let placement_id = run.placement_id.unwrap_or(0);
+        if let Some(vp) = self
+            .graphics
+            .lookup_virtual_placement(image_id, placement_id)
+        {
+            out.push(ResolvedUnicodePlacement {
+                abs_row: run.abs_row,
+                col: run.col,
+                image_id,
+                placement_id: vp.placement_id,
+                image_row: run.row,
+                image_col: run.image_col,
+                width: run.width,
+                virtual_cols: vp.cols,
+                virtual_rows: vp.rows,
+            });
+        }
+    }
+
+    /// Returns a human-readable VT inspector summary for the cell at viewport `(col, row)`.
+    pub fn inspect_cell(&self, col: u16, row: u16) -> Option<String> {
+        let (_, cells) = self.visible_row_hot(row)?;
+        let cell = *cells.get(col as usize)?;
+        let style = self.styles.get(cell.style_id);
+        let text_desc = if cell.is_wide_spacer() {
+            "wide-spacer".to_owned()
+        } else if cell.is_grapheme() {
+            let g = self.graphemes.get(cell.raw_value()).unwrap_or("");
+            let cps: Vec<String> = g.chars().map(|c| format!("U+{:04X}", c as u32)).collect();
+            format!("grapheme({:?}, [{}])", g, cps.join(" "))
+        } else if let Some(ch) = cell.as_char() {
+            format!("char({:?}, U+{:04X})", ch, ch as u32)
+        } else {
+            "empty".to_owned()
+        };
+        let mut parts = vec![
+            format!("({col},{row}) {text_desc}"),
+            format!(
+                "fg={:?} bg={:?} ul={:?} ulc={:?} flags={:?}",
+                style.fg, style.bg, style.underline, style.underline_color, style.flags
+            ),
+        ];
+        if cell.is_wide() {
+            parts.push("wide".to_owned());
+        }
+        if let Some(id) = cell.hyperlink_id()
+            && let Some(entry) = self.hyperlinks.get(id)
+        {
+            parts.push(format!("link={}", entry.uri));
+        }
+        Some(parts.join(" "))
+    }
+
+    /// Returns a concise summary of currently active terminal modes for inspector display.
+    pub fn modes_summary(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.using_alt {
+            out.push("alt_screen".to_owned());
+        }
+        if self.modes.auto_wrap {
+            out.push("auto_wrap".to_owned());
+        }
+        if self.modes.origin_mode {
+            out.push("origin_mode".to_owned());
+        }
+        if self.modes.insert_mode {
+            out.push("insert_mode".to_owned());
+        }
+        if self.modes.app_cursor_keys {
+            out.push("app_cursor_keys".to_owned());
+        }
+        if self.modes.bracketed_paste {
+            out.push("bracketed_paste".to_owned());
+        }
+        if self.modes.sync_output {
+            out.push("sync_output".to_owned());
+        }
+        if self.modes.focus_events {
+            out.push("focus_events".to_owned());
+        }
+        if self.modes.mouse_mode != MouseTrackingMode::None {
+            out.push(format!("mouse_mode={:?}", self.modes.mouse_mode));
+        }
+        if self.modes.mouse_sgr {
+            out.push("mouse_sgr".to_owned());
+        }
+        if self.modes.grapheme_clustering {
+            out.push("grapheme_clustering".to_owned());
+        }
+        if self.modes.left_right_margin_mode {
+            out.push("left_right_margin_mode".to_owned());
+        }
+        let kitty = self.kitty_keyboard_flags().bits();
+        if kitty != 0 {
+            out.push(format!("kitty_kbd=0x{kitty:02x}"));
+        }
+        if !self.screen().cursor.visible {
+            out.push("cursor_hidden".to_owned());
+        }
+        out
+    }
+
+    pub(crate) fn record_vt_event(&mut self, summary: String) {
+        if !self.inspector_recording {
+            return;
+        }
+        if self.vt_event_log.len() >= VT_EVENT_LOG_CAP {
+            self.vt_event_log.pop_front();
+        }
+        self.vt_event_log.push_back(summary);
     }
 
     #[inline]
@@ -725,7 +969,11 @@ impl Terminal {
     pub(crate) fn write_char(&mut self, ch: char) {
         let cluster_mode = self.modes.grapheme_clustering;
         let unicode_width_mode = self.grapheme_width_method == GraphemeWidthMethod::Unicode;
-        let raw_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        let raw_width = if ch == KITTY_UNICODE_PLACEHOLDER {
+            1
+        } else {
+            UnicodeWidthChar::width(ch).unwrap_or(0)
+        };
 
         if self.try_append_grapheme(ch, raw_width, cluster_mode, unicode_width_mode) {
             return;
@@ -1660,7 +1908,13 @@ impl Terminal {
         self.fg_override = None;
         self.bg_override = None;
         self.cursor_override = None;
+        self.cursor_text_override = None;
+        self.selection_fg_override = None;
+        self.selection_bg_override = None;
         self.palette_overrides.fill(None);
+        self.osc99_pending.clear();
+        self.attention_requested = false;
+        self.last_text_sizing = None;
         self.progress = None;
         self.pointer_shape = None;
         self.viewport_scroll = 0;
@@ -1861,11 +2115,38 @@ impl Terminal {
     }
 
     pub(crate) fn handle_dcs(&mut self, raw: &[u8]) {
+        if self.inspector_recording {
+            let snippet = String::from_utf8_lossy(&raw[..raw.len().min(120)]);
+            self.record_vt_event(format!("DCS {snippet}"));
+        }
         if let Some(rest) = raw.strip_prefix(b"+q") {
             self.handle_xtgettcap(rest);
         } else if let Some(rest) = raw.strip_prefix(b"$q") {
             self.handle_decrqss(rest);
         }
+    }
+
+    pub(crate) fn enter_tmux_mode(&mut self) {
+        self.tmux_parser.reset();
+        if self.inspector_recording {
+            self.record_vt_event("DCS 1000p (tmux enter)".to_owned());
+        }
+        self.pending_tmux_events.push(TmuxEvent::Enter);
+    }
+
+    pub(crate) fn feed_tmux_byte(&mut self, byte: u8) {
+        if let Some(ev) = self.tmux_parser.put(byte) {
+            self.pending_tmux_events.push(ev);
+        }
+    }
+
+    pub(crate) fn exit_tmux_mode(&mut self) {
+        self.tmux_parser.reset();
+        if self.inspector_recording {
+            self.record_vt_event("DCS 1000p (tmux exit)".to_owned());
+        }
+        self.pending_tmux_events
+            .push(TmuxEvent::Exit { reason: None });
     }
 
     fn handle_xtgettcap(&mut self, payload: &[u8]) {
@@ -2083,7 +2364,302 @@ impl Terminal {
         self.prompts.handle_osc133(payload, abs_row);
     }
 
+    pub(crate) fn handle_osc21(&mut self, rest: &str, used_bel: bool) {
+        let term_seq = if used_bel { "\x07" } else { "\x1b\\" };
+        for kv in rest.split(';') {
+            if kv.is_empty() {
+                continue;
+            }
+            let (key, val) = match kv.split_once('=') {
+                Some((k, v)) => (k, v.trim()),
+                None => (kv, ""),
+            };
+            if key.is_empty() {
+                continue;
+            }
+            let palette_idx = if key.bytes().all(|b| b.is_ascii_digit()) {
+                key.parse::<u8>().ok()
+            } else {
+                None
+            };
+            if val.is_empty() {
+                match (key, palette_idx) {
+                    ("foreground", _) => self.fg_override = None,
+                    ("background", _) => self.bg_override = None,
+                    ("cursor", _) => self.cursor_override = None,
+                    ("cursor_text", _) => self.cursor_text_override = None,
+                    ("selection_foreground", _) => self.selection_fg_override = None,
+                    ("selection_background", _) => self.selection_bg_override = None,
+                    (_, Some(idx)) => self.palette_overrides[idx as usize] = None,
+                    _ => {}
+                }
+            } else if val == "?" {
+                let rgb = match (key, palette_idx) {
+                    ("foreground", _) => self.fg_override.unwrap_or(self.default_fg),
+                    ("background", _) => self.bg_override.unwrap_or(self.default_bg),
+                    ("cursor", _) => self.cursor_override.unwrap_or(self.default_cursor),
+                    ("cursor_text", _) => {
+                        self.cursor_text_override.unwrap_or(self.default_bg)
+                    }
+                    ("selection_foreground", _) => {
+                        self.selection_fg_override.unwrap_or(self.default_bg)
+                    }
+                    ("selection_background", _) => {
+                        self.selection_bg_override.unwrap_or(self.default_fg)
+                    }
+                    (_, Some(idx)) => {
+                        self.palette_overrides[idx as usize].unwrap_or(self.default_palette[idx as usize])
+                    }
+                    _ => continue,
+                };
+                let formatted = format_osc_color(rgb, self.osc_color_report_16bit);
+                self.pending_replies
+                    .push(format!("\x1b]21;{key}={formatted}{term_seq}").into_bytes());
+            } else if let Some(rgb) = parse_osc_color(val) {
+                match (key, palette_idx) {
+                    ("foreground", _) => self.fg_override = Some(rgb),
+                    ("background", _) => self.bg_override = Some(rgb),
+                    ("cursor", _) => self.cursor_override = Some(rgb),
+                    ("cursor_text", _) => self.cursor_text_override = Some(rgb),
+                    ("selection_foreground", _) => self.selection_fg_override = Some(rgb),
+                    ("selection_background", _) => self.selection_bg_override = Some(rgb),
+                    (_, Some(idx)) => self.palette_overrides[idx as usize] = Some(rgb),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub(crate) fn handle_osc66(&mut self, rest: &str) {
+        let Some((meta, payload)) = rest.split_once(';') else {
+            return;
+        };
+        if payload.len() > 4096 || payload.bytes().any(|b| b < 0x20 || b == 0x7F) {
+            return;
+        }
+        let mut sizing = KittyTextSizing {
+            scale: 1,
+            width: 0,
+            numerator: 0,
+            denominator: 0,
+        };
+        if !meta.is_empty() {
+            for kv in meta.split(':') {
+                let Some((k, v)) = kv.split_once('=') else {
+                    continue;
+                };
+                if !v.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                let Ok(num) = v.parse::<u8>() else {
+                    continue;
+                };
+                match k {
+                    "s" if (1..=7).contains(&num) => sizing.scale = num,
+                    "w" if num <= 7 => sizing.width = num,
+                    "n" if num <= 15 => sizing.numerator = num,
+                    "d" if num <= 15 => sizing.denominator = num,
+                    _ => {}
+                }
+            }
+        }
+        self.last_text_sizing = Some(sizing);
+        for ch in payload.chars() {
+            self.write_char(ch);
+        }
+    }
+
+    pub(crate) fn handle_osc99(&mut self, rest: &str) {
+        let Some((meta, raw_payload)) = rest.split_once(';') else {
+            return;
+        };
+        let mut id = String::new();
+        let mut done = true;
+        let mut payload_kind = "title";
+        let mut encoded = false;
+        let mut urgency = 1u8;
+        let mut occasion = Osc99Occasion::Always;
+
+        for kv in meta.split(':') {
+            let Some((k, v)) = kv.split_once('=') else {
+                continue;
+            };
+            match k {
+                "i" => id = v.to_owned(),
+                "d" => done = v != "0",
+                "p" => payload_kind = v,
+                "e" => encoded = v == "1",
+                "u" => {
+                    urgency = match v {
+                        "0" => 0,
+                        "2" => 2,
+                        _ => 1,
+                    };
+                }
+                "o" => {
+                    occasion = match v {
+                        "unfocused" => Osc99Occasion::Unfocused,
+                        "never" => Osc99Occasion::Never,
+                        _ => Osc99Occasion::Always,
+                    };
+                }
+                _ => {}
+            }
+        }
+
+        let decoded_owned;
+        let text = if encoded {
+            let Ok(bytes) = decode_base64(raw_payload.as_bytes()) else {
+                return;
+            };
+            let Ok(s) = String::from_utf8(bytes) else {
+                return;
+            };
+            decoded_owned = s;
+            decoded_owned.as_str()
+        } else {
+            raw_payload
+        };
+
+        if !done && self.osc99_pending.len() >= OSC99_PENDING_CAP && !self.osc99_pending.contains_key(&id) {
+            return;
+        }
+        let mut pending = self.osc99_pending.remove(&id).unwrap_or_default();
+        pending.urgency = urgency;
+        if occasion != Osc99Occasion::Always {
+            pending.occasion = occasion;
+        }
+        match payload_kind {
+            "title" => pending.title.push_str(text),
+            "body" => pending.body.push_str(text),
+            _ => {}
+        }
+
+        if done {
+            if pending.occasion != Osc99Occasion::Never
+                && (!pending.title.is_empty() || !pending.body.is_empty())
+            {
+                self.pending_notifications
+                    .push((pending.title, pending.body));
+            }
+        } else {
+            self.osc99_pending.insert(id, pending);
+        }
+    }
+
+    pub(crate) fn handle_osc1337(&mut self, rest: &str) {
+        let Some((key, value)) = rest.split_once('=') else {
+            return;
+        };
+        if key.eq_ignore_ascii_case("CurrentDir") {
+            if !value.is_empty() {
+                self.set_cwd(value);
+            }
+        } else if key.eq_ignore_ascii_case("SetUserVar") {
+            if let Some((var_name, b64_val)) = value.split_once('=')
+                && !var_name.is_empty()
+            {
+                if b64_val.is_empty() {
+                    self.user_vars.remove(var_name);
+                } else if let Ok(bytes) = decode_base64(b64_val.as_bytes())
+                    && let Ok(decoded) = String::from_utf8(bytes)
+                {
+                    self.user_vars.insert(var_name.to_owned(), decoded);
+                }
+            }
+        } else if key.eq_ignore_ascii_case("CursorShape") {
+            let style = match value {
+                "0" => CursorStyle::Block,
+                "1" => CursorStyle::Bar,
+                "2" => CursorStyle::Underline,
+                _ => return,
+            };
+            self.screen_mut().cursor.style = style;
+        } else if key.eq_ignore_ascii_case("RequestAttention") {
+            self.attention_requested = !value.eq_ignore_ascii_case("no")
+                && !value.eq_ignore_ascii_case("false")
+                && value != "0";
+        }
+    }
+
+    pub(crate) fn handle_osc5522(&mut self, rest: &str) {
+        let (meta, raw_payload) = match rest.split_once(';') {
+            Some((m, p)) => (m, Some(p)),
+            None => (rest, None),
+        };
+        let mut op = "";
+        let mut id: Option<String> = None;
+        let mut mime: Option<String> = None;
+        let mut loc: Option<String> = None;
+
+        for kv in meta.split(':') {
+            let Some((k, v)) = kv.split_once('=') else {
+                continue;
+            };
+            if v.is_empty() {
+                continue;
+            }
+            match k {
+                "type" => op = v,
+                "id" => id = Some(v.to_owned()),
+                "mime" => mime = Some(v.to_owned()),
+                "loc" => loc = Some(v.to_owned()),
+                _ => {}
+            }
+        }
+
+        let decode_mimes = |payload: Option<&str>, fallback_mime: &Option<String>| -> Vec<String> {
+            if let Some(p) = payload
+                && !p.is_empty()
+                && let Ok(bytes) = decode_base64(p.as_bytes())
+                && let Ok(s) = core::str::from_utf8(&bytes)
+            {
+                let list: Vec<String> = s
+                    .split_ascii_whitespace()
+                    .filter(|m| !m.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect();
+                if !list.is_empty() {
+                    return list;
+                }
+            }
+            fallback_mime.iter().cloned().collect()
+        };
+
+        let event = match op {
+            "write" => KittyClipboardEvent::Write {
+                id,
+                mimes: decode_mimes(raw_payload, &mime),
+                loc,
+            },
+            "read" => KittyClipboardEvent::Read {
+                id,
+                mimes: decode_mimes(raw_payload, &mime),
+                loc,
+            },
+            "wdata" => {
+                let data = raw_payload
+                    .and_then(|p| decode_base64(p.as_bytes()).ok())
+                    .unwrap_or_default();
+                KittyClipboardEvent::WriteData { id, mime, data }
+            }
+            "rdata" => {
+                let data = raw_payload
+                    .and_then(|p| decode_base64(p.as_bytes()).ok())
+                    .unwrap_or_default();
+                KittyClipboardEvent::ReadData { id, mime, data }
+            }
+            _ => return,
+        };
+        self.pending_kitty_clipboard.push(event);
+    }
+
     pub(crate) fn handle_apc(&mut self, raw: &[u8]) {
+        if self.inspector_recording {
+            let hdr_end = memchr::memchr(b';', raw).unwrap_or(raw.len()).min(100);
+            let hdr = String::from_utf8_lossy(&raw[..hdr_end]);
+            self.record_vt_event(format!("APC {hdr} (len={})", raw.len()));
+        }
         let abs_row = self.screen().abs_row(self.screen().cursor.row);
         let col = self.screen().cursor.col;
         self.graphics.handle_apc(raw, abs_row, col);
@@ -2210,7 +2786,122 @@ fn parse_osc_color(spec: &str) -> Option<(u8, u8, u8)> {
         let b = parse_hex_channel(&hex[step * 2..step * 3])?;
         return Some((r, g, b));
     }
+    if let Some(rgbi_part) = spec.strip_prefix("rgbi:") {
+        let mut it = rgbi_part.split('/');
+        let r = parse_unit_float_channel(it.next()?)?;
+        let g = parse_unit_float_channel(it.next()?)?;
+        let b = parse_unit_float_channel(it.next()?)?;
+        if it.next().is_some() {
+            return None;
+        }
+        return Some((r, g, b));
+    }
     None
+}
+
+fn parse_unit_float_channel(s: &str) -> Option<u8> {
+    let val = s.parse::<f32>().ok()?;
+    if !(0.0..=1.0).contains(&val) {
+        return None;
+    }
+    Some((val * 255.0).round() as u8)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct IncompletePlaceholder {
+    image_id_low: u32,
+    image_id_high: Option<u8>,
+    placement_id: Option<u32>,
+    row: Option<u32>,
+    image_col: Option<u32>,
+}
+
+impl IncompletePlaceholder {
+    fn start(self, abs_row: usize, col: u16) -> PlaceholderRun {
+        PlaceholderRun {
+            abs_row,
+            col,
+            image_id_low: self.image_id_low,
+            image_id_high: self.image_id_high,
+            placement_id: self.placement_id,
+            row: self.row.unwrap_or(0),
+            image_col: self.image_col.unwrap_or(0),
+            width: 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PlaceholderRun {
+    abs_row: usize,
+    col: u16,
+    image_id_low: u32,
+    image_id_high: Option<u8>,
+    placement_id: Option<u32>,
+    row: u32,
+    image_col: u32,
+    width: u32,
+}
+
+impl PlaceholderRun {
+    fn can_append(&self, next: &IncompletePlaceholder) -> bool {
+        self.image_id_low == next.image_id_low
+            && self.placement_id == next.placement_id
+            && (next.row.is_none() || next.row == Some(self.row))
+            && (next.image_col.is_none() || next.image_col == Some(self.image_col + self.width))
+            && (next.image_id_high.is_none() || next.image_id_high == self.image_id_high)
+    }
+
+    fn image_id(&self) -> u32 {
+        self.image_id_low | ((self.image_id_high.unwrap_or(0) as u32) << 24)
+    }
+}
+
+fn color_to_kitty_id(c: Color) -> u32 {
+    match c {
+        Color::Default => 0,
+        Color::Indexed(v) => v as u32,
+        Color::Rgb(r, g, b) => ((r as u32) << 16) | ((g as u32) << 8) | (b as u32),
+    }
+}
+
+fn parse_placeholder_cell(
+    cell: Cell,
+    styles: &StyleTable,
+    graphemes: &GraphemePool,
+) -> Option<IncompletePlaceholder> {
+    let mut row = None;
+    let mut image_col = None;
+    let mut image_id_high = None;
+
+    if cell.is_grapheme() {
+        let g = graphemes.get(cell.raw_value())?;
+        let mut chars = g.chars();
+        if chars.next()? != KITTY_UNICODE_PLACEHOLDER {
+            return None;
+        }
+        if let Some(c0) = chars.next() {
+            row = kitty_diacritic_index(c0);
+            if let Some(c1) = chars.next() {
+                image_col = kitty_diacritic_index(c1);
+                if let Some(c2) = chars.next() {
+                    image_id_high = kitty_diacritic_index(c2).and_then(|v| u8::try_from(v).ok());
+                }
+            }
+        }
+    } else if cell.as_char()? != KITTY_UNICODE_PLACEHOLDER {
+        return None;
+    }
+
+    let style = styles.get(cell.style_id);
+    let pid = color_to_kitty_id(style.underline_color);
+    Some(IncompletePlaceholder {
+        image_id_low: color_to_kitty_id(style.fg),
+        image_id_high,
+        placement_id: (pid != 0).then_some(pid),
+        row,
+        image_col,
+    })
 }
 
 fn parse_hex_channel(s: &str) -> Option<u8> {
@@ -2299,7 +2990,7 @@ fn xtgettcap_lookup(name: &str) -> Option<&'static str> {
     }
 }
 
-fn serialize_sgr(style: Style) -> String {
+pub(crate) fn serialize_sgr(style: Style) -> String {
     use crate::cell::{Color, StyleFlags, UnderlineStyle};
     let mut parts: Vec<String> = vec!["0".into()];
     if style.flags.contains(StyleFlags::BOLD) {

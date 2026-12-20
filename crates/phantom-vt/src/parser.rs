@@ -35,6 +35,7 @@ pub struct Parser {
     osc_buf: Vec<u8>,
     dcs_buf: Vec<u8>,
     apc_buf: Vec<u8>,
+    tmux_active: bool,
     esc_pending_after_osc: bool,
     utf8_buf: [u8; 4],
     utf8_len: u8,
@@ -62,6 +63,7 @@ impl Parser {
             osc_buf: Vec::with_capacity(256),
             dcs_buf: Vec::new(),
             apc_buf: Vec::new(),
+            tmux_active: false,
             esc_pending_after_osc: false,
             utf8_buf: [0; 4],
             utf8_len: 0,
@@ -207,6 +209,7 @@ impl Parser {
             }
             b'P' => {
                 self.dcs_buf.clear();
+                self.tmux_active = false;
                 self.esc_pending_after_osc = false;
                 self.state = State::DcsString;
             }
@@ -345,18 +348,35 @@ impl Parser {
         if self.esc_pending_after_osc {
             self.esc_pending_after_osc = false;
             if b == b'\\' {
-                let raw = core::mem::take(&mut self.dcs_buf);
-                term.handle_dcs(&raw);
-                self.dcs_buf = raw;
-                self.dcs_buf.clear();
+                if self.tmux_active {
+                    self.tmux_active = false;
+                    term.exit_tmux_mode();
+                } else {
+                    let raw = core::mem::take(&mut self.dcs_buf);
+                    term.handle_dcs(&raw);
+                    self.dcs_buf = raw;
+                    self.dcs_buf.clear();
+                }
                 self.state = State::Ground;
                 return;
             } else {
+                if self.tmux_active {
+                    self.tmux_active = false;
+                    term.exit_tmux_mode();
+                }
                 self.dcs_buf.clear();
                 self.enter_escape();
                 self.step_escape(term, b);
                 return;
             }
+        }
+        if self.tmux_active {
+            if b == 0x1B {
+                self.esc_pending_after_osc = true;
+            } else {
+                term.feed_tmux_byte(b);
+            }
+            return;
         }
         match b {
             0x07 => {
@@ -370,6 +390,11 @@ impl Parser {
             _ => {
                 if self.dcs_buf.len() < MAX_DCS_LEN {
                     self.dcs_buf.push(b);
+                    if self.dcs_buf == b"1000p" {
+                        self.dcs_buf.clear();
+                        self.tmux_active = true;
+                        term.enter_tmux_mode();
+                    }
                 }
             }
         }
@@ -471,6 +496,23 @@ impl Parser {
     fn dispatch_csi(&mut self, term: &mut Terminal, final_byte: u8) {
         let params = &self.params[..self.param_len];
         let private = self.private_marker;
+        if term.inspector_recording {
+            let mut summary = String::from("CSI ");
+            if let Some(pm) = private {
+                summary.push(pm as char);
+            }
+            for (i, &p) in params.iter().enumerate() {
+                if i > 0 {
+                    summary.push(';');
+                }
+                summary.push_str(&p.to_string());
+            }
+            for &inter in &self.intermediates[..self.intermediate_len] {
+                summary.push(inter as char);
+            }
+            summary.push(final_byte as char);
+            term.record_vt_event(summary);
+        }
 
         if private == Some(b'?') {
             if self.intermediate_len == 1 && self.intermediates[0] == b'$' && final_byte == b'p' {
@@ -705,6 +747,10 @@ impl Parser {
         let Ok(s) = simdutf8::basic::from_utf8(raw) else {
             return;
         };
+        if term.inspector_recording {
+            let snippet: String = s.chars().take(120).collect();
+            term.record_vt_event(format!("OSC {snippet}"));
+        }
         let (cmd, rest) = s.split_once(';').unwrap_or((s, ""));
         match cmd {
             "0" => {
@@ -729,6 +775,7 @@ impl Parser {
             "10" => term.handle_osc_dynamic_color(10, rest, used_bel),
             "11" => term.handle_osc_dynamic_color(11, rest, used_bel),
             "12" => term.handle_osc_dynamic_color(12, rest, used_bel),
+            "21" => term.handle_osc21(rest, used_bel),
             "22" => term.set_pointer_shape(rest),
             "52" => {
                 if let Some((sel, b64)) = rest.split_once(';') {
@@ -736,12 +783,16 @@ impl Parser {
                     term.handle_osc52(sel_byte, b64.as_bytes());
                 }
             }
+            "66" => term.handle_osc66(rest),
+            "99" => term.handle_osc99(rest),
             "104" => term.reset_palette_colors(rest),
             "110" => term.reset_fg_color(),
             "111" => term.reset_bg_color(),
             "112" => term.reset_cursor_color(),
             "133" => term.handle_osc133(rest),
             "777" => term.handle_osc777(rest),
+            "1337" => term.handle_osc1337(rest),
+            "5522" => term.handle_osc5522(rest),
             _ => {}
         }
     }
