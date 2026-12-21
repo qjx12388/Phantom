@@ -404,13 +404,35 @@ impl WorkspaceLayout {
         self.active_tab().active_pane
     }
 
+    pub fn set_initial_pane_id(&mut self, pane_id: PaneId) {
+        if let Some(tab) = self.tabs.first_mut()
+            && matches!(tab.root, SplitNode::Leaf(_))
+        {
+            tab.root = SplitNode::Leaf(pane_id);
+            tab.active_pane = pane_id;
+            if tab.zoomed_pane.is_some() {
+                tab.zoomed_pane = Some(pane_id);
+            }
+        }
+        self.next_pane_id = self.next_pane_id.max(pane_id.0 + 1);
+    }
+
     pub fn new_tab(&mut self, title: impl Into<String>) -> PaneId {
         self.new_tab_at_position(title, false)
     }
 
     pub fn new_tab_at_position(&mut self, title: impl Into<String>, at_current: bool) -> PaneId {
         let pane_id = PaneId(self.next_pane_id);
-        self.next_pane_id += 1;
+        self.new_tab_with_id(pane_id, title, at_current)
+    }
+
+    pub fn new_tab_with_id(
+        &mut self,
+        pane_id: PaneId,
+        title: impl Into<String>,
+        at_current: bool,
+    ) -> PaneId {
+        self.next_pane_id = self.next_pane_id.max(pane_id.0 + 1);
         let tab_id = TabId(self.next_tab_id);
         self.next_tab_id += 1;
         let tab = Tab {
@@ -451,13 +473,22 @@ impl WorkspaceLayout {
 
     pub fn split_active_dir(&mut self, axis: SplitAxis, insert_first: bool) -> PaneId {
         let new_id = PaneId(self.next_pane_id);
-        self.next_pane_id += 1;
+        self.split_active_dir_with_id(new_id, axis, insert_first)
+    }
+
+    pub fn split_active_dir_with_id(
+        &mut self,
+        pane_id: PaneId,
+        axis: SplitAxis,
+        insert_first: bool,
+    ) -> PaneId {
+        self.next_pane_id = self.next_pane_id.max(pane_id.0 + 1);
         let tab = self.active_tab_mut();
         tab.zoomed_pane = None;
         let target = tab.active_pane;
-        tab.root.split_leaf_dir(target, new_id, axis, insert_first);
-        tab.active_pane = new_id;
-        new_id
+        tab.root.split_leaf_dir(target, pane_id, axis, insert_first);
+        tab.active_pane = pane_id;
+        pane_id
     }
 
     pub fn toggle_zoom_split(&mut self) -> bool {

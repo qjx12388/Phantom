@@ -16,11 +16,11 @@ use phantom_gpu::image_pipeline::{
     decode_png_bytes,
 };
 use phantom_gpu::renderer::{
-    AlphaBlending, FLAG_BLINK, FLAG_CURSOR_BLOCK, FLAG_CURSOR_HOLLOW, FLAG_CUSTOM_DECO_RGBA,
-    FLAG_DEFAULT_BG, FLAG_HIDDEN, FLAG_HYPERLINK_HOVER, FLAG_OVERLINE, FLAG_SELECTED,
-    GpuCellInstance, PaneRenderExtras, RenderStyleOptions, SearchHighlightRange, UiGlyphInstance,
-    UiRectInstance, build_pane_cells_ex, enforce_minimum_contrast, hash_kitty_image,
-    wcag_contrast_ratio,
+    AlphaBlending, FLAG_BLINK, FLAG_CURSOR_BEAM, FLAG_CURSOR_BLOCK, FLAG_CURSOR_HOLLOW,
+    FLAG_CURSOR_UNDERLINE, FLAG_CUSTOM_DECO_RGBA, FLAG_DEFAULT_BG, FLAG_HIDDEN,
+    FLAG_HYPERLINK_HOVER, FLAG_OVERLINE, FLAG_SELECTED, GpuCellInstance, PaneRenderExtras,
+    RenderStyleOptions, SearchHighlightRange, UiGlyphInstance, UiRectInstance, build_pane_cells_ex,
+    enforce_minimum_contrast, hash_kitty_image, wcag_contrast_ratio,
 };
 use phantom_vt::{Cell, KittyImageFormat, Terminal};
 
@@ -241,6 +241,7 @@ fn sgr_cursor_search_bold_bright_and_opacity_cells_parity() {
         }],
         hovered_hyperlink_id: Some(1),
         use_clear_bg_override: false,
+        focused: true,
     };
 
     let mut cells = Vec::new();
@@ -910,5 +911,50 @@ fn color_atlas_growth_preserves_mask_slots_and_drops_stale_color_uploads() {
                 up.h
             );
         }
+    }
+}
+
+#[test]
+fn unfocused_split_pane_renders_steady_hollow_cursor() {
+    use phantom_vt::CursorStyle;
+
+    let theme = Theme::default();
+    let mut atlas = GlyphAtlas::new("", 13.0, 2.0);
+    let opts = RenderStyleOptions {
+        focused: true,
+        ..Default::default()
+    };
+
+    for (style, expected_flag) in [
+        (CursorStyle::Block, FLAG_CURSOR_BLOCK),
+        (CursorStyle::Bar, FLAG_CURSOR_BEAM),
+        (CursorStyle::Underline, FLAG_CURSOR_UNDERLINE),
+    ] {
+        let mut term = Terminal::new(10, 2);
+        term.screen_mut().cursor.style = style;
+
+        // Focused pane inside focused window renders its requested cursor without hollow bit.
+        let mut cells = Vec::new();
+        let active_extras = PaneRenderExtras {
+            focused: true,
+            ..Default::default()
+        };
+        build_pane_cells_ex(&mut term, &theme, 0.5, &opts, &active_extras, 1.0, &mut atlas, &mut cells);
+        let active_cur = cells.iter().find(|c| c.grid_pos == [0, 0]).unwrap();
+        assert_ne!(active_cur.flags_deco & expected_flag, 0);
+        assert_eq!(active_cur.flags_deco & FLAG_CURSOR_HOLLOW, 0);
+
+        // Inactive split pane inside focused window always renders hollow block cursor.
+        cells.clear();
+        let inactive_extras = PaneRenderExtras {
+            focused: false,
+            ..Default::default()
+        };
+        build_pane_cells_ex(&mut term, &theme, 0.5, &opts, &inactive_extras, 1.0, &mut atlas, &mut cells);
+        let inactive_cur = cells.iter().find(|c| c.grid_pos == [0, 0]).unwrap();
+        assert_ne!(inactive_cur.flags_deco & FLAG_CURSOR_BLOCK, 0);
+        assert_ne!(inactive_cur.flags_deco & FLAG_CURSOR_HOLLOW, 0);
+        assert_eq!(inactive_cur.flags_deco & FLAG_CURSOR_BEAM, 0);
+        assert_eq!(inactive_cur.flags_deco & FLAG_CURSOR_UNDERLINE, 0);
     }
 }

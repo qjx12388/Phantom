@@ -41,7 +41,7 @@ use phantom_sync::{
     connect_quic, connect_ws, smart_connect,
 };
 use phantom_ui::anim::Spring;
-use phantom_ui::layout::{FocusDir, PaneId, SplitAxis, SplitNode, Tab};
+use phantom_ui::layout::{FocusDir, PaneId, SplitAxis, Tab};
 use phantom_ui::mobile_bar::{MobileBar, MobileKey};
 use phantom_ui::palette::{CustomPaletteEntry, PaletteAction, PaletteCommand};
 use phantom_ui::switcher::{SwitcherEntry, SwitcherTarget};
@@ -466,28 +466,6 @@ impl PhantomApp {
         id
     }
 
-    fn remap_pane_in_layout(layout: &mut phantom_ui::layout::WorkspaceLayout, old_id: PaneId, new_id: PaneId) {
-        fn replace_in_node(node: &mut SplitNode, old_id: PaneId, new_id: PaneId) {
-            match node {
-                SplitNode::Leaf(id) if *id == old_id => *id = new_id,
-                SplitNode::Leaf(_) => {}
-                SplitNode::Split { first, second, .. } => {
-                    replace_in_node(first, old_id, new_id);
-                    replace_in_node(second, old_id, new_id);
-                }
-            }
-        }
-        for tab in &mut layout.tabs {
-            replace_in_node(&mut tab.root, old_id, new_id);
-            if tab.active_pane == old_id {
-                tab.active_pane = new_id;
-            }
-            if tab.zoomed_pane == Some(old_id) {
-                tab.zoomed_pane = Some(new_id);
-            }
-        }
-    }
-
     fn compute_default_window_size(&self) -> (f64, f64) {
         let init_w = if self.config.window_width > 0 {
             (self.config.window_width as f64 * (self.config.font_size as f64 * 0.62)
@@ -596,9 +574,8 @@ impl PhantomApp {
             ui.layout.tabs = vec![moved.tab.clone()];
             ui.layout.active_tab = 0;
         } else {
-            let old_id = ui.layout.active_pane();
             let new_id = self.alloc_pane_id();
-            Self::remap_pane_in_layout(&mut ui.layout, old_id, new_id);
+            ui.layout.set_initial_pane_id(new_id);
         }
 
         let sz = win.inner_size();
@@ -1146,6 +1123,19 @@ impl PhantomApp {
         parse_osc7_cwd(cwd)
     }
 
+    pub(crate) fn write_to_pane(&mut self, win_id: WindowId, pane_id: PaneId, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let sync_conn = self.sync_conn.as_ref();
+        if let Some(ws) = self.windows.get_mut(&win_id)
+            && let Some(pane) = ws.panes.get_mut(&pane_id)
+            && !pane.readonly
+        {
+            Self::send_backend_bytes(&pane.backend, sync_conn, bytes);
+        }
+    }
+
     pub(crate) fn write_to_active_pane(&mut self, win_id: WindowId, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
@@ -1306,17 +1296,17 @@ impl PhantomApp {
         };
         let at_current = self.config.window_new_tab_position.trim().eq_ignore_ascii_case("current");
         let new_id = self.alloc_pane_id();
-        if let Some(ws) = self.windows.get_mut(&win_id) {
-            let raw_id = ws.ui.layout.new_tab_at_position("Shell", at_current);
-            Self::remap_pane_in_layout(&mut ws.ui.layout, raw_id, new_id);
+        let prev_pid = if let Some(ws) = self.windows.get_mut(&win_id) {
+            let prev = ws.ui.layout.active_pane();
+            ws.ui.layout.new_tab_with_id(new_id, "Shell", at_current);
+            Some(prev)
         } else {
             return;
-        }
+        };
         let init_grid = self.compute_pane_grid(win_id, new_id);
         self.spawn_local_pane(win_id, new_id, false, cwd, init_grid);
         self.sync_pane_grid_sizes(win_id);
-        self.sync_secure_input();
-        self.request_redraw_win(win_id);
+        self.on_active_pane_changed(win_id, prev_pid, new_id);
     }
 
     pub(crate) fn split_active_in(
@@ -1331,17 +1321,17 @@ impl PhantomApp {
             None
         };
         let new_id = self.alloc_pane_id();
-        if let Some(ws) = self.windows.get_mut(&win_id) {
-            let raw_id = ws.ui.layout.split_active_dir(axis, insert_first);
-            Self::remap_pane_in_layout(&mut ws.ui.layout, raw_id, new_id);
+        let prev_pid = if let Some(ws) = self.windows.get_mut(&win_id) {
+            let prev = ws.ui.layout.active_pane();
+            ws.ui.layout.split_active_dir_with_id(new_id, axis, insert_first);
+            Some(prev)
         } else {
             return;
-        }
+        };
         let init_grid = self.compute_pane_grid(win_id, new_id);
         self.spawn_local_pane(win_id, new_id, false, cwd, init_grid);
         self.sync_pane_grid_sizes(win_id);
-        self.sync_secure_input();
-        self.request_redraw_win(win_id);
+        self.on_active_pane_changed(win_id, prev_pid, new_id);
     }
 
     pub(crate) fn execute_palette_action_in(
@@ -1905,7 +1895,9 @@ impl PhantomApp {
         if let Some(pids) = removed {
             self.dispose_panes(win_id, &pids);
             self.sync_pane_grid_sizes(win_id);
-            self.request_redraw_win(win_id);
+            if let Some(next) = self.windows.get(&win_id).map(|ws| ws.ui.layout.active_pane()) {
+                self.on_active_pane_changed(win_id, None, next);
+            }
         } else {
             self.close_window_now(win_id, event_loop);
         }
@@ -1985,24 +1977,38 @@ impl PhantomApp {
         self.pane_to_win.remove(&target);
         self.remote_to_pane.retain(|_, &mut pid| pid != target);
 
-        let kept_window = self
-            .windows
-            .get_mut(&win_id)
-            .is_some_and(|ws| ws.ui.layout.close_pane(target));
+        let mut prev_active = None;
+        let mut next_active = None;
+        let kept_window = if let Some(ws) = self.windows.get_mut(&win_id) {
+            prev_active = Some(ws.ui.layout.active_pane());
+            let kept = ws.ui.layout.close_pane(target);
+            if kept {
+                next_active = Some(ws.ui.layout.active_pane());
+            }
+            kept
+        } else {
+            false
+        };
         if kept_window {
             self.sync_pane_grid_sizes(win_id);
-            if self.config.window_title.is_none()
-                && let Some(ws) = self.windows.get(&win_id)
-                && ws.window_title_override.is_none()
-                && let Some(active_pane) = ws.panes.get(&ws.ui.layout.active_pane())
+            if let Some(next) = next_active
+                && (prev_active == Some(target) || Some(next) != prev_active)
             {
-                ws.window.set_title(&format_window_title(
-                    &active_pane.terminal.title,
-                    ws.bell_title_marker,
-                ));
+                self.on_active_pane_changed(win_id, None, next);
+            } else {
+                if self.config.window_title.is_none()
+                    && let Some(ws) = self.windows.get(&win_id)
+                    && ws.window_title_override.is_none()
+                    && let Some(active_pane) = ws.panes.get(&ws.ui.layout.active_pane())
+                {
+                    ws.window.set_title(&format_window_title(
+                        &active_pane.terminal.title,
+                        ws.bell_title_marker,
+                    ));
+                }
+                self.sync_menu_checks(win_id);
+                self.request_redraw_win(win_id);
             }
-            self.sync_menu_checks(win_id);
-            self.request_redraw_win(win_id);
         } else {
             self.close_window_now(win_id, event_loop);
         }
@@ -2718,16 +2724,34 @@ impl PhantomApp {
                 macos_menu::toggle_visibility();
             }
             MenuAction::PreviousTab => {
+                let mut changed = None;
                 if let Some(ws) = self.windows.get_mut(&win_id) {
+                    let prev = ws.ui.layout.active_pane();
                     ws.ui.layout.prev_tab();
+                    let next = ws.ui.layout.active_pane();
+                    if next != prev {
+                        changed = Some((prev, next));
+                    }
                 }
                 self.sync_pane_grid_sizes(win_id);
+                if let Some((prev, next)) = changed {
+                    self.on_active_pane_changed(win_id, Some(prev), next);
+                }
             }
             MenuAction::NextTab => {
+                let mut changed = None;
                 if let Some(ws) = self.windows.get_mut(&win_id) {
+                    let prev = ws.ui.layout.active_pane();
                     ws.ui.layout.next_tab();
+                    let next = ws.ui.layout.active_pane();
+                    if next != prev {
+                        changed = Some((prev, next));
+                    }
                 }
                 self.sync_pane_grid_sizes(win_id);
+                if let Some((prev, next)) = changed {
+                    self.on_active_pane_changed(win_id, Some(prev), next);
+                }
             }
             MenuAction::ZoomSplit => {
                 if let Some(ws) = self.windows.get_mut(&win_id) {
@@ -2742,14 +2766,32 @@ impl PhantomApp {
                 self.sync_pane_grid_sizes(win_id);
             }
             MenuAction::SelectPrevSplit => {
+                let mut changed = None;
                 if let Some(ws) = self.windows.get_mut(&win_id) {
-                    ws.ui.layout.focus_cycle_split(-1);
+                    let prev = ws.ui.layout.active_pane();
+                    if let Some(next) = ws.ui.layout.focus_cycle_split(-1)
+                        && next != prev
+                    {
+                        changed = Some((prev, next));
+                    }
+                }
+                if let Some((prev, next)) = changed {
+                    self.on_active_pane_changed(win_id, Some(prev), next);
                 }
                 self.sync_pane_grid_sizes(win_id);
             }
             MenuAction::SelectNextSplit => {
+                let mut changed = None;
                 if let Some(ws) = self.windows.get_mut(&win_id) {
-                    ws.ui.layout.focus_cycle_split(1);
+                    let prev = ws.ui.layout.active_pane();
+                    if let Some(next) = ws.ui.layout.focus_cycle_split(1)
+                        && next != prev
+                    {
+                        changed = Some((prev, next));
+                    }
+                }
+                if let Some((prev, next)) = changed {
+                    self.on_active_pane_changed(win_id, Some(prev), next);
                 }
                 self.sync_pane_grid_sizes(win_id);
             }
@@ -2757,17 +2799,26 @@ impl PhantomApp {
             | MenuAction::SelectSplitBelow
             | MenuAction::SelectSplitLeft
             | MenuAction::SelectSplitRight => {
+                let mut changed = None;
                 if let Some(ws) = self.windows.get_mut(&win_id)
                     && let Some(r) = &ws.renderer
                 {
                     let (vw, vh) = r.viewport_size();
+                    let prev = ws.ui.layout.active_pane();
                     let dir = match action {
                         MenuAction::SelectSplitAbove => FocusDir::Up,
                         MenuAction::SelectSplitBelow => FocusDir::Down,
                         MenuAction::SelectSplitLeft => FocusDir::Left,
                         _ => FocusDir::Right,
                     };
-                    ws.ui.layout.focus_direction(dir, vw as f32, vh as f32);
+                    if let Some(next) = ws.ui.layout.focus_direction(dir, vw as f32, vh as f32)
+                        && next != prev
+                    {
+                        changed = Some((prev, next));
+                    }
+                }
+                if let Some((prev, next)) = changed {
+                    self.on_active_pane_changed(win_id, Some(prev), next);
                 }
                 self.sync_pane_grid_sizes(win_id);
             }
@@ -3993,10 +4044,11 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
                     }
                     if changed {
                         let seq = if f { b"\x1b[I" } else { b"\x1b[O" };
-                        for pane in ws.panes.values() {
-                            if pane.terminal.modes.focus_events {
-                                Self::send_backend_bytes(&pane.backend, sync_conn, seq);
-                            }
+                        let active_pid = ws.ui.layout.active_pane();
+                        if let Some(pane) = ws.panes.get(&active_pid)
+                            && pane.terminal.modes.focus_events
+                        {
+                            Self::send_backend_bytes(&pane.backend, sync_conn, seq);
                         }
                     }
                     if !f {
@@ -4015,6 +4067,9 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
                     }
                 } else {
                     self.cursor_blink_on = true;
+                    if f {
+                        self.next_blink_at = Instant::now() + Duration::from_millis(530);
+                    }
                     self.apply_font_reconfigure(window_id);
                     if f {
                         self.update_ime_cursor_area(window_id);
@@ -4534,18 +4589,27 @@ impl PhantomApp {
         handled && !rule.unconsumed
     }
 
-    fn should_report_mouse(&self, win_id: WindowId, mods: ModifiersState) -> Option<(MouseTrackingMode, bool)> {
+    fn should_report_mouse_for_pane(
+        &self,
+        win_id: WindowId,
+        pane_id: PaneId,
+        mods: ModifiersState,
+    ) -> Option<(MouseTrackingMode, bool)> {
         if !self.config.mouse_reporting || !self.mouse_reporting_enabled {
             return None;
         }
-        let pane = self.active_pane_in(win_id)?;
+        let pane = self.windows.get(&win_id)?.panes.get(&pane_id)?;
         let mode = pane.terminal.modes.mouse_mode;
         if mode == MouseTrackingMode::None {
             return None;
         }
         if mods.shift_key() {
             let capture = matches!(
-                self.config.mouse_shift_capture.trim().to_ascii_lowercase().as_str(),
+                self.config
+                    .mouse_shift_capture
+                    .trim()
+                    .to_ascii_lowercase()
+                    .as_str(),
                 "true" | "always"
             );
             if !capture {
@@ -4553,6 +4617,11 @@ impl PhantomApp {
             }
         }
         Some((mode, pane.terminal.modes.mouse_sgr))
+    }
+
+    fn should_report_mouse(&self, win_id: WindowId, mods: ModifiersState) -> Option<(MouseTrackingMode, bool)> {
+        let active_pid = self.windows.get(&win_id)?.ui.layout.active_pane();
+        self.should_report_mouse_for_pane(win_id, active_pid, mods)
     }
 
     fn execute_palette_command(
@@ -4573,6 +4642,7 @@ impl PhantomApp {
     }
 
     fn execute_switcher_target(&mut self, win_id: WindowId, target: SwitcherTarget) {
+        let prev_pid = self.windows.get(&win_id).map(|ws| ws.ui.layout.active_pane());
         match target {
             SwitcherTarget::LocalPane(pid) => {
                 if let Some(ws) = self.windows.get_mut(&win_id) {
@@ -4590,8 +4660,7 @@ impl PhantomApp {
             SwitcherTarget::RemoteSession(sess) => {
                 let pid = self.alloc_pane_id();
                 if let Some(ws) = self.windows.get_mut(&win_id) {
-                    let raw = ws.ui.layout.new_tab(&sess.name);
-                    Self::remap_pane_in_layout(&mut ws.ui.layout, raw, pid);
+                    ws.ui.layout.new_tab_with_id(pid, &sess.name, false);
                 }
                 self.spawn_local_pane(win_id, pid, false, None, None);
                 self.attach_remote_session(win_id, pid, sess.session_id);
@@ -4599,13 +4668,17 @@ impl PhantomApp {
             SwitcherTarget::SshHost(prof) => {
                 let pid = self.alloc_pane_id();
                 if let Some(ws) = self.windows.get_mut(&win_id) {
-                    let raw = ws.ui.layout.new_tab(&prof.name);
-                    Self::remap_pane_in_layout(&mut ws.ui.layout, raw, pid);
+                    ws.ui.layout.new_tab_with_id(pid, &prof.name, false);
                 }
                 self.spawn_ssh_pane(win_id, pid, prof);
             }
         }
         self.sync_pane_grid_sizes(win_id);
+        if let Some(next) = self.windows.get(&win_id).map(|ws| ws.ui.layout.active_pane())
+            && Some(next) != prev_pid
+        {
+            self.on_active_pane_changed(win_id, prev_pid, next);
+        }
     }
 
     fn handle_cursor_moved(&mut self, win_id: WindowId, mx: f32, my: f32) {
@@ -4693,12 +4766,11 @@ impl PhantomApp {
             return;
         }
 
-        if !selecting && self.config.focus_follows_mouse {
-            let prev = self.windows.get(&win_id).map(|w| w.ui.layout.active_pane());
-            self.focus_pane_at(win_id, mx, my);
-            if self.windows.get(&win_id).map(|w| w.ui.layout.active_pane()) != prev {
-                self.request_redraw_win(win_id);
-            }
+        if !selecting
+            && self.config.focus_follows_mouse
+            && let Some(target) = self.pane_at(win_id, mx, my)
+        {
+            self.focus_pane_in(win_id, target);
         }
 
         if let Some((mode, sgr)) = self.should_report_mouse(win_id, mods) {
@@ -4708,7 +4780,8 @@ impl PhantomApp {
                 _ => false,
             };
             if send_motion
-                && let Some((col, row, _)) = self.hit_test_cell(win_id, mx, my)
+                && let Some((col, row, _)) =
+                    self.hit_test_cell(win_id, mx, my, active_btn.is_some())
             {
                 let btn = active_btn.unwrap_or(MouseButtonKind::None);
                 if let Some(bytes) = encode_mouse_event(
@@ -4728,7 +4801,7 @@ impl PhantomApp {
         }
 
         if selecting {
-            if let Some((col, _, abs_row)) = self.hit_test_cell(win_id, mx, my)
+            if let Some((col, _, abs_row)) = self.hit_test_cell(win_id, mx, my, true)
                 && let Some(pane) = self.active_pane_mut_in(win_id)
                 && let Some(sel) = &mut pane.terminal.selection
             {
@@ -4743,7 +4816,7 @@ impl PhantomApp {
         let allow_osc8 = self.config.link_osc8;
         let allow_url = self.config.link_url;
         let custom_links = self.config.custom_links.clone();
-        let cell_opt = self.hit_test_cell(win_id, mx, my);
+        let cell_opt = self.hit_test_cell(win_id, mx, my, false);
         let (new_hid, new_url) = if let Some((col, row, _)) = cell_opt
             && (allow_osc8 || allow_url)
             && let Some(pane) = self.active_pane_mut_in(win_id)
@@ -4789,11 +4862,12 @@ impl PhantomApp {
         if state == ElementState::Released {
             let mut was_dragging_sash = false;
             let mut overlay_open = false;
+            let mut had_reported_press = false;
             let was_selecting = self.windows.get_mut(&win_id).is_some_and(|ws| {
                 was_dragging_sash = ws.dragging_sash.take().is_some();
                 ws.dragging_scrollbar = None;
                 ws.dragging_overlay_scrollbar = false;
-                ws.active_mouse_button = None;
+                had_reported_press = ws.active_mouse_button.take().is_some();
                 overlay_open = ws.ui.palette.open || ws.ui.switcher.open;
                 std::mem::replace(&mut ws.selecting, false)
             });
@@ -4804,8 +4878,9 @@ impl PhantomApp {
             if overlay_open {
                 return;
             }
-            if let Some((mode, sgr)) = self.should_report_mouse(win_id, mods)
-                && let Some((col, row, _)) = self.hit_test_cell(win_id, mx, my)
+            if had_reported_press
+                && let Some((mode, sgr)) = self.should_report_mouse(win_id, mods)
+                && let Some((col, row, _)) = self.hit_test_cell(win_id, mx, my, true)
                 && let Some(btn) = map_mouse_button(button)
                 && let Some(bytes) = encode_mouse_event(
                     btn,
@@ -4961,9 +5036,18 @@ impl PhantomApp {
                 .get(&win_id)
                 .and_then(|ws| ws.ui.hit_test_tab_overview(mx, my))
             {
+                let mut changed = None;
                 if let Some(ws) = self.windows.get_mut(&win_id) {
+                    let prev = ws.ui.layout.active_pane();
                     ws.ui.layout.select_tab(idx);
                     ws.ui.tab_overview.open = false;
+                    let next = ws.ui.layout.active_pane();
+                    if next != prev {
+                        changed = Some((prev, next));
+                    }
+                }
+                if let Some((prev, next)) = changed {
+                    self.on_active_pane_changed(win_id, Some(prev), next);
                 }
                 self.sync_pane_grid_sizes(win_id);
                 self.request_redraw_win(win_id);
@@ -4998,8 +5082,17 @@ impl PhantomApp {
                 .get(&win_id)
                 .and_then(|ws| ws.ui.hit_test_tab(mx, my))
             {
+                let mut changed = None;
                 if let Some(ws) = self.windows.get_mut(&win_id) {
+                    let prev = ws.ui.layout.active_pane();
                     ws.ui.layout.select_tab(tab_idx);
+                    let next = ws.ui.layout.active_pane();
+                    if next != prev {
+                        changed = Some((prev, next));
+                    }
+                }
+                if let Some((prev, next)) = changed {
+                    self.on_active_pane_changed(win_id, Some(prev), next);
                 }
                 self.sync_pane_grid_sizes(win_id);
                 self.request_redraw_win(win_id);
@@ -5037,9 +5130,20 @@ impl PhantomApp {
             }
         }
 
+        // Transfer split focus before mouse reporting, URL open, or selection.
+        // Consume Left clicks (and mouse-reporting Middle/Right clicks) used to switch panes.
+        let clicked_pane = self.pane_at(win_id, mx, my);
+        if let Some(target) = clicked_pane
+            && self.focus_pane_in(win_id, target)
+            && (button == MouseButton::Left
+                || self.should_report_mouse_for_pane(win_id, target, mods).is_some())
+        {
+            return;
+        }
+
         // Mouse protocol reporting to PTY.
         if let Some((mode, sgr)) = self.should_report_mouse(win_id, mods)
-            && let Some((col, row, _)) = self.hit_test_cell(win_id, mx, my)
+            && let Some((col, row, _)) = self.hit_test_cell(win_id, mx, my, false)
             && let Some(btn) = map_mouse_button(button)
             && let Some(bytes) = encode_mouse_event(
                 btn,
@@ -5082,8 +5186,7 @@ impl PhantomApp {
             return;
         }
 
-        self.focus_pane_at(win_id, mx, my);
-        let Some((col, row, abs_row)) = self.hit_test_cell(win_id, mx, my) else {
+        let Some((col, row, abs_row)) = self.hit_test_cell(win_id, mx, my, false) else {
             return;
         };
 
@@ -5300,8 +5403,13 @@ impl PhantomApp {
             }
             return;
         }
-        let (mx, my, mods) = match self.windows.get(&win_id) {
-            Some(ws) => (ws.mouse_pos.0, ws.mouse_pos.1, ws.modifiers),
+        let (mx, my, mods, active_pid) = match self.windows.get(&win_id) {
+            Some(ws) => (
+                ws.mouse_pos.0,
+                ws.mouse_pos.1,
+                ws.modifiers,
+                ws.ui.layout.active_pane(),
+            ),
             None => return,
         };
         let mult = self.config.mouse_scroll_multiplier.clamp(0.1, 20.0);
@@ -5314,8 +5422,9 @@ impl PhantomApp {
         if lines == 0 {
             return;
         }
-        if let Some((mode, sgr)) = self.should_report_mouse(win_id, mods)
-            && let Some((col, row, _)) = self.hit_test_cell(win_id, mx, my)
+        let target_pid = self.pane_at(win_id, mx, my).unwrap_or(active_pid);
+        if let Some((mode, sgr)) = self.should_report_mouse_for_pane(win_id, target_pid, mods)
+            && let Some((col, row, _)) = self.hit_test_cell_in_pane(win_id, target_pid, mx, my, false)
         {
             let btn = if lines > 0 {
                 MouseButtonKind::WheelUp
@@ -5333,26 +5442,25 @@ impl PhantomApp {
                 sgr,
             ) {
                 for _ in 0..lines.unsigned_abs().min(5) {
-                    self.write_to_active_pane(win_id, &bytes);
+                    self.write_to_pane(win_id, target_pid, &bytes);
                 }
                 return;
             }
         }
-        if let Some(ws) = self.windows.get_mut(&win_id) {
-            let pid = ws.ui.layout.active_pane();
-            if let Some(pane) = ws.panes.get_mut(&pid) {
-                pane.terminal.scroll_viewport(lines);
-                let sp = ws
-                    .ui
-                    .scroll_springs
-                    .entry(pid)
-                    .or_insert_with(|| Spring::new(0.0, 28.0));
-                if self.config.smooth_scroll {
-                    sp.value += (lines as f32) * 8.0;
-                    sp.set_target(0.0);
-                }
-                ws.window.request_redraw();
+        if let Some(ws) = self.windows.get_mut(&win_id)
+            && let Some(pane) = ws.panes.get_mut(&target_pid)
+        {
+            pane.terminal.scroll_viewport(lines);
+            let sp = ws
+                .ui
+                .scroll_springs
+                .entry(target_pid)
+                .or_insert_with(|| Spring::new(0.0, 28.0));
+            if self.config.smooth_scroll {
+                sp.value += (lines as f32) * 8.0;
+                sp.set_target(0.0);
             }
+            ws.window.request_redraw();
         }
     }
 
@@ -5496,35 +5604,97 @@ impl PhantomApp {
         self.sync_ime_cursor_area(win_id, None);
     }
 
-    fn focus_pane_at(&mut self, win_id: WindowId, x: f32, y: f32) {
-        let padding = self.current_padding();
-        let padding_balance = self.config.window_padding_balance;
-        if let Some(ws) = self.windows.get_mut(&win_id)
-            && let Some(r) = &ws.renderer
-        {
-            let (vw, vh) = r.viewport_size();
-            let scale = ws.window.scale_factor() as f32;
-            let m = r.atlas.metrics();
-            let dl = ws.ui.build_draw_list_ex(
-                vw as f32,
-                vh as f32,
-                scale,
-                &self.config.theme,
-                padding,
-                Some((m.cell_w, m.cell_h)),
-                padding_balance,
-            );
-            if let Some(vp) = dl
-                .pane_viewports
-                .iter()
-                .find(|p| x >= p.x && x <= p.x + p.w && y >= p.y && y <= p.y + p.h)
-            {
-                ws.ui.layout.active_tab_mut().active_pane = vp.pane_id;
-            }
-        }
+    fn pane_at(&self, win_id: WindowId, x: f32, y: f32) -> Option<PaneId> {
+        let ws = self.windows.get(&win_id)?;
+        let r = ws.renderer.as_ref()?;
+        let (vw, vh) = r.viewport_size();
+        let scale = ws.window.scale_factor() as f32;
+        let m = r.atlas.metrics();
+        let dl = ws.ui.build_draw_list_ex(
+            vw as f32,
+            vh as f32,
+            scale,
+            &self.config.theme,
+            self.current_padding(),
+            Some((m.cell_w, m.cell_h)),
+            self.config.window_padding_balance,
+        );
+        dl.pane_viewports
+            .iter()
+            .find(|p| x >= p.x && x <= p.x + p.w && y >= p.y && y <= p.y + p.h)
+            .map(|p| p.pane_id)
     }
 
-    fn hit_test_cell(&self, win_id: WindowId, x: f32, y: f32) -> Option<(u16, u16, usize)> {
+    pub(crate) fn on_active_pane_changed(
+        &mut self,
+        win_id: WindowId,
+        prev_pid: Option<PaneId>,
+        new_pid: PaneId,
+    ) {
+        let sync_conn = self.sync_conn.as_ref();
+        let update_title = self.config.window_title.is_none();
+        if let Some(ws) = self.windows.get_mut(&win_id) {
+            if ws.focused {
+                if let Some(prev) = prev_pid
+                    && prev != new_pid
+                    && let Some(prev_pane) = ws.panes.get(&prev)
+                    && prev_pane.terminal.modes.focus_events
+                {
+                    Self::send_backend_bytes(&prev_pane.backend, sync_conn, b"\x1b[O");
+                }
+                if let Some(new_pane) = ws.panes.get(&new_pid)
+                    && new_pane.terminal.modes.focus_events
+                {
+                    Self::send_backend_bytes(&new_pane.backend, sync_conn, b"\x1b[I");
+                }
+            }
+            ws.hovered_hyperlink_id = None;
+            ws.hovered_url = None;
+            ws.ui.hovered_url = None;
+            ws.window.set_cursor(CursorIcon::Text);
+            if update_title
+                && ws.window_title_override.is_none()
+                && let Some(new_pane) = ws.panes.get(&new_pid)
+            {
+                ws.window.set_title(&format_window_title(
+                    &new_pane.terminal.title,
+                    ws.bell_title_marker,
+                ));
+            }
+        }
+        self.cursor_blink_on = true;
+        self.next_blink_at = Instant::now() + Duration::from_millis(530);
+        self.update_ime_cursor_area(win_id);
+        self.refresh_inspector_lines(win_id);
+        self.sync_secure_input();
+        self.sync_menu_checks(win_id);
+        self.request_redraw_win(win_id);
+    }
+
+    fn focus_pane_in(&mut self, win_id: WindowId, target: PaneId) -> bool {
+        let prev = {
+            let Some(ws) = self.windows.get_mut(&win_id) else {
+                return false;
+            };
+            let prev = ws.ui.layout.active_pane();
+            if prev == target {
+                return false;
+            }
+            ws.ui.layout.active_tab_mut().active_pane = target;
+            prev
+        };
+        self.on_active_pane_changed(win_id, Some(prev), target);
+        true
+    }
+
+    fn hit_test_cell_in_pane(
+        &self,
+        win_id: WindowId,
+        pane_id: PaneId,
+        x: f32,
+        y: f32,
+        clamp: bool,
+    ) -> Option<(u16, u16, usize)> {
         let ws = self.windows.get(&win_id)?;
         let r = ws.renderer.as_ref()?;
         let (vw, vh) = r.viewport_size();
@@ -5539,7 +5709,10 @@ impl PhantomApp {
             Some((metrics.cell_w, metrics.cell_h)),
             self.config.window_padding_balance,
         );
-        let vp = dl.pane_viewports.iter().find(|p| p.focused)?;
+        let vp = dl.pane_viewports.iter().find(|p| p.pane_id == pane_id)?;
+        if !clamp && (x < vp.x || x >= vp.x + vp.w || y < vp.y || y >= vp.y + vp.h) {
+            return None;
+        }
         let pane = ws.panes.get(&vp.pane_id)?;
         let col = (((x - vp.x).max(0.0) / metrics.cell_w).floor() as u16)
             .min(pane.terminal.cols().saturating_sub(1));
@@ -5551,6 +5724,17 @@ impl PhantomApp {
             .viewport_base_abs_row()
             .saturating_sub(pane.terminal.viewport_scroll);
         Some((col, row, base + row as usize))
+    }
+
+    fn hit_test_cell(
+        &self,
+        win_id: WindowId,
+        x: f32,
+        y: f32,
+        clamp: bool,
+    ) -> Option<(u16, u16, usize)> {
+        let active_pid = self.windows.get(&win_id)?.ui.layout.active_pane();
+        self.hit_test_cell_in_pane(win_id, active_pid, x, y, clamp)
     }
 
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -5729,6 +5913,7 @@ impl PhantomApp {
                     },
                     hovered_hyperlink_id: if is_active { hovered_hid } else { None },
                     use_clear_bg_override: false,
+                    focused: focused && is_active,
                 });
             }
         }

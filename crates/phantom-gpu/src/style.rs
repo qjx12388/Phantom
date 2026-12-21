@@ -117,13 +117,26 @@ pub struct SearchHighlightRange {
 }
 
 /// Optional per-pane rendering overlays supplied to `Renderer::render_frame_ex`.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct PaneRenderExtras {
     pub search_matches: Vec<SearchHighlightRange>,
     pub hovered_hyperlink_id: Option<u16>,
     /// When true, the render pass clear color already applies this pane's OSC 11 background
     /// override so default-background cells stay transparent and let `background-image` show.
     pub use_clear_bg_override: bool,
+    /// Per-pane focus state combined with `RenderStyleOptions::focused`.
+    pub focused: bool,
+}
+
+impl Default for PaneRenderExtras {
+    fn default() -> Self {
+        Self {
+            search_matches: Vec::new(),
+            hovered_hyperlink_id: None,
+            use_clear_bg_override: false,
+            focused: true,
+        }
+    }
 }
 
 /// Converts a single sRGB channel (`0..=255`) to linear light (`0.0..=1.0`).

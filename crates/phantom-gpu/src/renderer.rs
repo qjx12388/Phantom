@@ -1375,8 +1375,9 @@ impl Renderer {
         let metrics = self.atlas.metrics();
         let vp = [self.config.width as f32, self.config.height as f32];
 
-        // Update cursor tracking state for Shadertoy custom shaders from pane 0.
-        if let Some(first_pane) = panes.first() {
+        // Update cursor tracking state for Shadertoy custom shaders from the active pane.
+        let active_idx = extras.iter().position(|e| e.focused).unwrap_or(0);
+        if let Some(first_pane) = panes.get(active_idx).or_else(|| panes.first()) {
             let cur = first_pane.terminal.screen().cursor;
             let cw = metrics.cell_w;
             let ch = metrics.cell_h;
@@ -1392,9 +1393,11 @@ impl Renderer {
             let next_color = rgba_to_f32_array(next_cur_rgb.to_rgba_u32(
                 (self.style_options.cursor_opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
             ));
+            let active_focused = self.style_options.focused
+                && extras.get(active_idx).is_none_or(|e| e.focused);
             let next_style = match cur.style {
-                CursorStyle::Block if self.style_options.focused => CURSORSTYLE_BLOCK,
-                CursorStyle::Block => CURSORSTYLE_BLOCK_HOLLOW,
+                _ if !active_focused => CURSORSTYLE_BLOCK_HOLLOW,
+                CursorStyle::Block => CURSORSTYLE_BLOCK,
                 CursorStyle::Bar => CURSORSTYLE_BAR,
                 CursorStyle::Underline => CURSORSTYLE_UNDERLINE,
             };
@@ -1627,6 +1630,8 @@ impl Renderer {
         for (idx, &(px, py, _pw, _ph, _start, _count)) in
             pane_ranges.iter().take(MAX_PANE_UNIFORMS).enumerate()
         {
+            let pane_focused =
+                self.style_options.focused && extras.get(idx).is_none_or(|e| e.focused);
             let pane_cur = pane_cursor_overrides
                 .get(idx)
                 .copied()
@@ -1644,7 +1649,7 @@ impl Renderer {
                     atlas_size: atlas_sz,
                     pane_origin: [px, py],
                     time_secs,
-                    cursor_blink: if cursor_blink_on { 1.0 } else { 0.0 },
+                    cursor_blink: if !pane_focused || cursor_blink_on { 1.0 } else { 0.0 },
                     cursor_opacity: self.style_options.cursor_opacity.clamp(0.0, 1.0),
                     alpha_blending_linear: self.alpha_blending().as_uniform_f32(),
                     cursor_color: cur_rgb,
@@ -2180,15 +2185,15 @@ pub fn build_pane_cells_ex(
                 && r == cur.row
                 && (cur.col == c as u16 || (is_wide && cur.col == c as u16 + 1))
             {
-                match cur.style {
-                    CursorStyle::Block => {
-                        flags_deco |= FLAG_CURSOR_BLOCK;
-                        if !opts.focused {
-                            flags_deco |= FLAG_CURSOR_HOLLOW;
-                        }
+                let pane_focused = opts.focused && extras.focused;
+                if !pane_focused {
+                    flags_deco |= FLAG_CURSOR_BLOCK | FLAG_CURSOR_HOLLOW;
+                } else {
+                    match cur.style {
+                        CursorStyle::Block => flags_deco |= FLAG_CURSOR_BLOCK,
+                        CursorStyle::Bar => flags_deco |= FLAG_CURSOR_BEAM,
+                        CursorStyle::Underline => flags_deco |= FLAG_CURSOR_UNDERLINE,
                     }
-                    CursorStyle::Bar => flags_deco |= FLAG_CURSOR_BEAM,
-                    CursorStyle::Underline => flags_deco |= FLAG_CURSOR_UNDERLINE,
                 }
             }
 

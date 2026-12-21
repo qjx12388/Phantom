@@ -947,3 +947,37 @@ fn terminal_inspector_four_tabs_scroll_hit_test_and_opacity() {
     assert!(dl_legacy.text_runs.iter().any(|t| t.text == "legacy line"));
     assert!(ui.hit_test_inspector(panel[0] + 40.0, panel[1] + 150.0).is_none());
 }
+
+#[test]
+fn explicit_pane_ids_avoid_collisions_after_divergence() {
+    use phantom_ui::layout::PaneId;
+
+    let mut ws = WorkspaceLayout::new();
+    ws.set_initial_pane_id(PaneId(1));
+    assert_eq!(ws.active_pane(), PaneId(1));
+
+    // Simulate another window having consumed PaneId(2) before splitting here.
+    let p3 = ws.split_active_dir_with_id(PaneId(3), SplitAxis::Horizontal, false);
+    let p4 = ws.split_active_dir_with_id(PaneId(4), SplitAxis::Vertical, false);
+    assert_eq!(p3, PaneId(3));
+    assert_eq!(p4, PaneId(4));
+
+    let (vps, _) = ws.compute_active_layout(0.0, 0.0, 1200.0, 800.0, 2.0);
+    assert_eq!(vps.len(), 3);
+    let mut ids: Vec<u64> = vps.iter().map(|v| v.pane_id.0).collect();
+    ids.sort();
+    assert_eq!(ids, vec![1, 3, 4]);
+    for i in 0..vps.len() {
+        for j in (i + 1)..vps.len() {
+            let a = vps[i];
+            let b = vps[j];
+            let overlaps = a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+            assert!(!overlaps, "viewports {a:?} and {b:?} overlap");
+        }
+    }
+
+    // new_tab_with_id keeps IDs distinct even with gaps.
+    let p9 = ws.new_tab_with_id(PaneId(9), "Tab 2", false);
+    assert_eq!(p9, PaneId(9));
+    assert_eq!(ws.active_pane(), PaneId(9));
+}

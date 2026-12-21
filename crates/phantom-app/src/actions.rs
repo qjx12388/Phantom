@@ -267,27 +267,47 @@ pub(crate) fn execute_ghostty_action(
             app.execute_menu_action_in(win_id, MenuAction::NextTab, event_loop);
         }
         "last_tab" => {
+            let mut changed = None;
             if let Some(ws) = app.windows.get_mut(&win_id) {
+                let prev = ws.ui.layout.active_pane();
                 let last = ws.ui.layout.tabs.len().saturating_sub(1);
                 ws.ui.layout.select_tab(last);
+                let next = ws.ui.layout.active_pane();
+                if next != prev {
+                    changed = Some((prev, next));
+                }
             }
             app.sync_pane_grid_sizes(win_id);
-            app.sync_menu_checks(win_id);
-            app.request_redraw_win(win_id);
+            if let Some((prev, next)) = changed {
+                app.on_active_pane_changed(win_id, Some(prev), next);
+            } else {
+                app.sync_menu_checks(win_id);
+                app.request_redraw_win(win_id);
+            }
         }
         "goto_tab" => {
+            let mut changed = None;
             if let Ok(n) = arg.parse::<usize>()
                 && n > 0
                 && let Some(ws) = app.windows.get_mut(&win_id)
             {
+                let prev = ws.ui.layout.active_pane();
                 let idx = (n - 1).min(ws.ui.layout.tabs.len().saturating_sub(1));
                 ws.ui.layout.select_tab(idx);
+                let next = ws.ui.layout.active_pane();
+                if next != prev {
+                    changed = Some((prev, next));
+                }
             } else {
                 return false;
             }
             app.sync_pane_grid_sizes(win_id);
-            app.sync_menu_checks(win_id);
-            app.request_redraw_win(win_id);
+            if let Some((prev, next)) = changed {
+                app.on_active_pane_changed(win_id, Some(prev), next);
+            } else {
+                app.sync_menu_checks(win_id);
+                app.request_redraw_win(win_id);
+            }
         }
         "move_tab" => {
             let delta = arg.parse::<isize>().ok().unwrap_or(1);
