@@ -794,3 +794,121 @@ fn macos_shortcut_symbol_glyphs_rasterize() {
         assert!(g.w > 0 && g.h > 0, "empty glyph for {ch}");
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mask_atlas_growth_preserves_color_emoji_slots_and_drops_stale_mask_uploads() {
+    let mut atlas = GlyphAtlas::new("", 13.0, 2.0);
+    let moons = ['🌑', '🌒', '🌓', '🌔', '🌕', '🌖', '🌗', '🌘'];
+    let initial_color_size = atlas.color_packer.size;
+    let mut before = Vec::new();
+    for ch in moons {
+        let g = atlas
+            .get_char(ch, false, false, None)
+            .unwrap_or_else(|| panic!("missing moon emoji: {ch}"));
+        assert!(g.is_color, "expected {ch} to rasterize in color atlas");
+        before.push(g);
+    }
+    assert_eq!(atlas.color_packer.size, initial_color_size);
+
+    // Rasterize enough distinct CJK chars to force mask_packer to grow past color_packer.
+    for cp in 0x4e00u32..(0x4e00u32 + 500) {
+        if let Some(ch) = char::from_u32(cp) {
+            let _ = atlas.get_char(ch, false, false, None);
+        }
+    }
+    assert!(
+        atlas.mask_packer.size > atlas.color_packer.size,
+        "expected mask atlas ({}) to outgrow color atlas ({})",
+        atlas.mask_packer.size,
+        atlas.color_packer.size
+    );
+    assert_eq!(atlas.color_packer.size, initial_color_size);
+
+    // Cached color emoji slots must survive mask atlas growth untouched.
+    for (ch, orig) in moons.into_iter().zip(before) {
+        let after = atlas.get_char(ch, false, false, None).unwrap();
+        assert_eq!(after.u, orig.u, "{ch} u changed");
+        assert_eq!(after.v, orig.v, "{ch} v changed");
+        assert_eq!(after.w, orig.w, "{ch} w changed");
+        assert_eq!(after.h, orig.h, "{ch} h changed");
+        assert!(after.is_color);
+    }
+
+    // All remaining mask pending uploads must fit strictly inside the resized mask atlas.
+    let mask_sz = atlas.mask_packer.size;
+    for up in &atlas.pending_uploads {
+        if !up.is_color {
+            assert!(
+                up.x + up.w <= mask_sz && up.y + up.h <= mask_sz,
+                "stale mask upload out of bounds: ({}, {}, {}, {}) > {mask_sz}",
+                up.x,
+                up.y,
+                up.w,
+                up.h
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn color_atlas_growth_preserves_mask_slots_and_drops_stale_color_uploads() {
+    let mut atlas = GlyphAtlas::new("", 13.0, 2.0);
+    let mask_chars: Vec<char> = ('A'..='Z').chain(['中', '文']).collect();
+    let initial_mask_size = atlas.mask_packer.size;
+    let mut before = Vec::new();
+    for &ch in &mask_chars {
+        let g = atlas
+            .get_char(ch, false, false, None)
+            .unwrap_or_else(|| panic!("missing mask glyph: {ch}"));
+        assert!(!g.is_color, "expected {ch} to rasterize in mask atlas");
+        before.push(g);
+    }
+    assert_eq!(atlas.mask_packer.size, initial_mask_size);
+
+    // Rasterize enough distinct color emojis to force color_packer to grow past mask_packer.
+    for cp in (0x1F300u32..=0x1F5FF)
+        .chain(0x1F600u32..=0x1F64F)
+        .chain(0x1F900u32..=0x1F9FF)
+    {
+        if atlas.color_packer.size > atlas.mask_packer.size {
+            break;
+        }
+        if let Some(ch) = char::from_u32(cp) {
+            let _ = atlas.get_char(ch, false, false, None);
+        }
+    }
+    assert!(
+        atlas.color_packer.size > atlas.mask_packer.size,
+        "expected color atlas ({}) to outgrow mask atlas ({})",
+        atlas.color_packer.size,
+        atlas.mask_packer.size
+    );
+    assert_eq!(atlas.mask_packer.size, initial_mask_size);
+
+    // Cached ASCII & CJK mask slots must survive color atlas growth untouched.
+    for (ch, orig) in mask_chars.into_iter().zip(before) {
+        let after = atlas.get_char(ch, false, false, None).unwrap();
+        assert_eq!(after.u, orig.u, "{ch} u changed");
+        assert_eq!(after.v, orig.v, "{ch} v changed");
+        assert_eq!(after.w, orig.w, "{ch} w changed");
+        assert_eq!(after.h, orig.h, "{ch} h changed");
+        assert!(!after.is_color);
+    }
+
+    // All remaining color pending uploads must fit strictly inside the resized color atlas.
+    let color_sz = atlas.color_packer.size;
+    for up in &atlas.pending_uploads {
+        if up.is_color {
+            assert!(
+                up.x + up.w <= color_sz && up.y + up.h <= color_sz,
+                "stale color upload out of bounds: ({}, {}, {}, {}) > {color_sz}",
+                up.x,
+                up.y,
+                up.w,
+                up.h
+            );
+        }
+    }
+}

@@ -4,7 +4,7 @@
 struct Uniforms {
     viewport_size: vec2<f32>,
     cell_size: vec2<f32>,
-    atlas_size: vec2<f32>,
+    atlas_size: vec2<f32>,        // (mask_atlas_size, color_atlas_size)
     pane_origin: vec2<f32>,
     time_secs: f32,
     cursor_blink: f32,
@@ -177,8 +177,10 @@ fn vs_main(
     var out: VsOut;
     out.clip_pos = vec4<f32>(ndc, 0.0, 1.0);
     out.local_uv = corner;
-    out.atlas_uv = vec2<f32>(f32(inst.atlas_uv.x), f32(inst.atlas_uv.y)) / u.atlas_size;
-    out.glyph_uv_norm = vec2<f32>(gw, gh) / u.atlas_size;
+    let is_color_glyph = (inst.flags_deco & (1u << 8u)) != 0u;
+    let tex_size = vec2<f32>(select(u.atlas_size.x, u.atlas_size.y, is_color_glyph));
+    out.atlas_uv = vec2<f32>(f32(inst.atlas_uv.x), f32(inst.atlas_uv.y)) / tex_size;
+    out.glyph_uv_norm = vec2<f32>(gw, gh) / tex_size;
     out.fg = unpack_rgba_linear(inst.fg_rgba);
     out.bg = unpack_rgba_linear(inst.bg_rgba);
     out.deco = unpack_rgba_linear(inst.deco_rgba);
@@ -249,7 +251,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 (in.local_uv.x - r.x) / max(r.z - r.x, 1e-5),
                 (in.local_uv.y - r.y) / max(r.w - r.y, 1e-5),
             );
-            let half_texel = vec2<f32>(0.5) / u.atlas_size;
+            let tex_size = vec2<f32>(select(u.atlas_size.x, u.atlas_size.y, is_color_glyph));
+            let half_texel = vec2<f32>(0.5) / tex_size;
             let uv_min = in.atlas_uv + half_texel;
             let uv_max = max(uv_min, in.atlas_uv + in.glyph_uv_norm - half_texel);
             let uv = clamp(in.atlas_uv + rel * in.glyph_uv_norm, uv_min, uv_max);

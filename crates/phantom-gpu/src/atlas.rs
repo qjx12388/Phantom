@@ -138,6 +138,7 @@ pub struct GlyphAtlas {
     pub pending_uploads: Vec<PendingUpload>,
     pub mask_resized_to: Option<u32>,
     pub color_resized_to: Option<u32>,
+    pub atlas_reset_gen: u64,
 }
 
 impl GlyphAtlas {
@@ -186,6 +187,7 @@ impl GlyphAtlas {
             pending_uploads: Vec::new(),
             mask_resized_to: None,
             color_resized_to: None,
+            atlas_reset_gen: 0,
         }
     }
 
@@ -374,6 +376,7 @@ impl GlyphAtlas {
         self.mask_packer.reset(self.mask_packer.size);
         self.color_packer.reset(self.color_packer.size);
         self.pending_uploads.clear();
+        self.atlas_reset_gen = self.atlas_reset_gen.wrapping_add(1);
     }
 
     /// O(1) array lookup for printable ASCII; rasterizes lazily on first miss.
@@ -967,8 +970,7 @@ impl GlyphAtlas {
         for _attempt in 0..2 {
             let mut results = Vec::with_capacity(slice_count);
             let mut pending_batch = Vec::with_capacity(slice_count);
-            let prev_mask_resize = self.mask_resized_to;
-            let prev_color_resize = self.color_resized_to;
+            let prev_gen = self.atlas_reset_gen;
             let mut resized = false;
 
             for i in 0..slice_count {
@@ -1007,9 +1009,7 @@ impl GlyphAtlas {
                 } else {
                     self.alloc_mask_slot(sw, canvas_h)
                 };
-                if self.mask_resized_to != prev_mask_resize
-                    || self.color_resized_to != prev_color_resize
-                {
+                if self.atlas_reset_gen != prev_gen {
                     resized = true;
                     break;
                 }
@@ -1051,9 +1051,12 @@ impl GlyphAtlas {
         let next_size = (self.mask_packer.size * 2).min(MAX_ATLAS_SIZE);
         self.mask_packer.reset(next_size);
         self.ascii_fast = [None; 128 * 4];
-        self.unicode_map.clear();
-        self.shaped_run_map.clear();
+        self.unicode_map.retain(|_, g| g.is_color);
+        self.shaped_run_map
+            .retain(|_, v| v.iter().all(|og| og.is_none_or(|g| g.is_color)));
+        self.pending_uploads.retain(|up| up.is_color);
         self.mask_resized_to = Some(next_size);
+        self.atlas_reset_gen = self.atlas_reset_gen.wrapping_add(1);
         self.mask_packer.alloc(w, h)
     }
 
@@ -1066,7 +1069,9 @@ impl GlyphAtlas {
         self.unicode_map.retain(|_, g| !g.is_color);
         self.shaped_run_map
             .retain(|_, v| v.iter().all(|og| og.is_none_or(|g| !g.is_color)));
+        self.pending_uploads.retain(|up| !up.is_color);
         self.color_resized_to = Some(next_size);
+        self.atlas_reset_gen = self.atlas_reset_gen.wrapping_add(1);
         self.color_packer.alloc(w, h)
     }
 }
@@ -1493,5 +1498,57 @@ fn apply_cell_adjust(
             .ceil()
             .max(6.0),
         baseline_y: base.baseline_y * (1.0 + base_pct / 100.0) + base_px * scale,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mask_atlas_reset_evicts_mixed_shaped_runs_and_keeps_pure_color_runs() {
+        let mut atlas = GlyphAtlas::new("", 13.0, 1.0);
+        let mask_g = AtlasGlyph {
+            u: 1,
+            v: 1,
+            w: 8,
+            h: 12,
+            left: 0,
+            top: 0,
+            is_color: false,
+        };
+        let color_g = AtlasGlyph {
+            u: 2,
+            v: 2,
+            w: 16,
+            h: 16,
+            left: 0,
+            top: 0,
+            is_color: true,
+        };
+        let mixed_key = ShapedRunKey {
+            text: "A🚀".into(),
+            style_bits: 0,
+            cell_count: 3,
+            slice_count: 3,
+        };
+        let color_key = ShapedRunKey {
+            text: "🚀".into(),
+            style_bits: 0,
+            cell_count: 2,
+            slice_count: 1,
+        };
+        atlas
+            .shaped_run_map
+            .insert(mixed_key.clone(), vec![Some(mask_g), Some(color_g), None]);
+        atlas
+            .shaped_run_map
+            .insert(color_key.clone(), vec![Some(color_g)]);
+
+        let oversized = atlas.mask_packer.size + 1;
+        let _ = atlas.alloc_mask_slot(oversized, 1);
+
+        assert!(!atlas.shaped_run_map.contains_key(&mixed_key));
+        assert!(atlas.shaped_run_map.contains_key(&color_key));
     }
 }

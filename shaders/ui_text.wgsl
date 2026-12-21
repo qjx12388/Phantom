@@ -1,7 +1,7 @@
 // Pixel-positioned UI text glyph shader sharing the demand-paged GlyphAtlas.
 struct UiTextUniforms {
     viewport_size: vec2<f32>,
-    atlas_size: vec2<f32>,
+    atlas_size: vec2<f32>, // (mask_atlas_size, color_atlas_size)
 };
 
 @group(0) @binding(0) var<uniform> u: UiTextUniforms;
@@ -56,11 +56,12 @@ fn vs_main(@builtin(vertex_index) vid: u32, inst: UiGlyphInstance) -> VsOut {
         1.0 - (px.y / u.viewport_size.y) * 2.0,
     );
 
-    let half_texel = vec2<f32>(0.5) / u.atlas_size;
-    let uv0 = vec2<f32>(f32(inst.atlas_uv.x), f32(inst.atlas_uv.y)) / u.atlas_size + half_texel;
+    let tex_size = vec2<f32>(select(u.atlas_size.x, u.atlas_size.y, inst.is_color != 0u));
+    let half_texel = vec2<f32>(0.5) / tex_size;
+    let uv0 = vec2<f32>(f32(inst.atlas_uv.x), f32(inst.atlas_uv.y)) / tex_size + half_texel;
     let uv1 = max(
         uv0,
-        vec2<f32>(f32(inst.atlas_uv.x + inst.atlas_uv.z), f32(inst.atlas_uv.y + inst.atlas_uv.w)) / u.atlas_size - half_texel,
+        vec2<f32>(f32(inst.atlas_uv.x + inst.atlas_uv.z), f32(inst.atlas_uv.y + inst.atlas_uv.w)) / tex_size - half_texel,
     );
 
     var out: VsOut;

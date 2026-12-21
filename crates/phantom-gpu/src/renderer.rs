@@ -106,7 +106,7 @@ pub const FLAG_CUSTOM_DECO_RGBA: u32 = 1 << 16;
 struct CellUniforms {
     viewport_size: [f32; 2],
     cell_size: [f32; 2],
-    atlas_size: [f32; 2],
+    atlas_size: [f32; 2], // [mask_atlas_size, color_atlas_size]
     pane_origin: [f32; 2],
     time_secs: f32,
     cursor_blink: f32,
@@ -146,7 +146,7 @@ struct UiUniforms {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct UiTextUniforms {
     viewport_size: [f32; 2],
-    atlas_size: [f32; 2],
+    atlas_size: [f32; 2], // [mask_atlas_size, color_atlas_size]
 }
 
 #[derive(Clone, Debug)]
@@ -1091,22 +1091,21 @@ impl Renderer {
             self.mask_view = view;
             rebind = true;
         }
-        if self.atlas.color_atlas_allocated && self.color_tex.width() == 1 {
-            let sz = self.atlas.color_packer.size;
+        if let Some(new_sz) = self.atlas.color_resized_to.take() {
             let (tex, view) = create_atlas_texture(
                 &self.device,
-                sz,
+                new_sz,
                 wgpu::TextureFormat::Rgba8UnormSrgb,
                 "color-atlas",
             );
             self.color_tex = tex;
             self.color_view = view;
             rebind = true;
-        }
-        if let Some(new_sz) = self.atlas.color_resized_to.take() {
+        } else if self.atlas.color_atlas_allocated && self.color_tex.width() == 1 {
+            let sz = self.atlas.color_packer.size;
             let (tex, view) = create_atlas_texture(
                 &self.device,
-                new_sz,
+                sz,
                 wgpu::TextureFormat::Rgba8UnormSrgb,
                 "color-atlas",
             );
@@ -1420,56 +1419,69 @@ impl Renderer {
         }
 
         // 1. Build cell instances across panes and UI text glyphs (populates GlyphAtlas uploads).
+        // Retry if an atlas grew/reset mid-frame so earlier instances never carry stale UVs.
         let mut all_cells: Vec<GpuCellInstance> = Vec::new();
         let mut pane_ranges: Vec<(f32, f32, f32, f32, u32, u32)> = Vec::with_capacity(panes.len());
         let mut pane_cursor_overrides: Vec<Option<(u8, u8, u8)>> = Vec::with_capacity(panes.len());
+        let mut ui_glyphs = Vec::new();
         let pane0_bg_override = panes
             .first()
             .and_then(|p| p.terminal.effective_bg_override());
 
         let single_pane = panes.len() == 1;
-        for (p_idx, pane) in panes.iter_mut().enumerate() {
-            let start = all_cells.len() as u32;
-            pane_cursor_overrides.push(pane.terminal.effective_cursor_override());
-            let mut pane_extra = extras.get(p_idx).cloned().unwrap_or_default();
-            if single_pane {
-                pane_extra.use_clear_bg_override = true;
-            }
-            build_pane_cells_ex(
-                pane.terminal,
-                theme,
-                self.faint_opacity,
-                &self.style_options,
-                &pane_extra,
-                opacity,
-                &mut self.atlas,
-                &mut all_cells,
-            );
-            let count = (all_cells.len() as u32) - start;
-            pane_ranges.push((
-                pane.x,
-                pane.y - pane.scroll_pixel_offset,
-                pane.w,
-                pane.h,
-                start,
-                count,
-            ));
-        }
+        for _attempt in 0..3 {
+            let prev_gen = self.atlas.atlas_reset_gen;
+            all_cells.clear();
+            pane_ranges.clear();
+            pane_cursor_overrides.clear();
+            ui_glyphs.clear();
 
-        let mut ui_glyphs = Vec::new();
-        for run in ui_text_runs {
-            let mut x = run.x;
-            for ch in run.text.chars() {
-                if let Some(g) = self.atlas.get_char(ch, false, false, Some(run.px_size)) {
-                    ui_glyphs.push(UiGlyphInstance {
-                        pos_px: [x + g.left as f32, run.y + g.top as f32],
-                        size_px: [g.w as f32, g.h as f32],
-                        atlas_uv: [g.u, g.v, g.w, g.h],
-                        fg_rgba: run.rgba,
-                        is_color: g.is_color as u32,
-                    });
+            for (p_idx, pane) in panes.iter_mut().enumerate() {
+                let start = all_cells.len() as u32;
+                pane_cursor_overrides.push(pane.terminal.effective_cursor_override());
+                let mut pane_extra = extras.get(p_idx).cloned().unwrap_or_default();
+                if single_pane {
+                    pane_extra.use_clear_bg_override = true;
                 }
-                x += self.atlas.measure_advance(ch, run.px_size);
+                build_pane_cells_ex(
+                    pane.terminal,
+                    theme,
+                    self.faint_opacity,
+                    &self.style_options,
+                    &pane_extra,
+                    opacity,
+                    &mut self.atlas,
+                    &mut all_cells,
+                );
+                let count = (all_cells.len() as u32) - start;
+                pane_ranges.push((
+                    pane.x,
+                    pane.y - pane.scroll_pixel_offset,
+                    pane.w,
+                    pane.h,
+                    start,
+                    count,
+                ));
+            }
+
+            for run in ui_text_runs {
+                let mut x = run.x;
+                for ch in run.text.chars() {
+                    if let Some(g) = self.atlas.get_char(ch, false, false, Some(run.px_size)) {
+                        ui_glyphs.push(UiGlyphInstance {
+                            pos_px: [x + g.left as f32, run.y + g.top as f32],
+                            size_px: [g.w as f32, g.h as f32],
+                            atlas_uv: [g.u, g.v, g.w, g.h],
+                            fg_rgba: run.rgba,
+                            is_color: g.is_color as u32,
+                        });
+                    }
+                    x += self.atlas.measure_advance(ch, run.px_size);
+                }
+            }
+
+            if self.atlas.atlas_reset_gen == prev_gen {
+                break;
             }
         }
 
@@ -1587,7 +1599,7 @@ impl Renderer {
 
         let atlas_sz = [
             self.atlas.mask_packer.size as f32,
-            self.atlas.mask_packer.size as f32,
+            self.atlas.color_packer.size as f32,
         ];
         self.queue.write_buffer(
             &self.ui_uniform_buf,
