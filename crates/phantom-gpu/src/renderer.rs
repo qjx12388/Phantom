@@ -1188,7 +1188,7 @@ impl Renderer {
                 .saturating_sub(pane.terminal.viewport_scroll);
             let scrolled_y = pane.y - pane.scroll_pixel_offset;
             let sx = (pane.x.max(0.0) as u32).min(self.config.width.saturating_sub(1));
-            let sy = (scrolled_y.max(0.0) as u32).min(self.config.height.saturating_sub(1));
+            let sy = (pane.y.max(0.0) as u32).min(self.config.height.saturating_sub(1));
             let sw = (pane.w.max(1.0) as u32).min(self.config.width - sx);
             let sh = (pane.h.max(1.0) as u32).min(self.config.height - sy);
             let scissor = [sx, sy, sw, sh];
@@ -1282,8 +1282,8 @@ impl Renderer {
 
                 if dest_x + dest_w <= pane.x
                     || dest_x >= pane.x + pane.w
-                    || dest_y + dest_h <= scrolled_y
-                    || dest_y >= scrolled_y + pane.h
+                    || dest_y + dest_h <= pane.y
+                    || dest_y >= pane.y + pane.h
                 {
                     continue;
                 }
@@ -1333,8 +1333,8 @@ impl Renderer {
                 let [dest_x, dest_y, dest_w, dest_h] = dest_rect;
                 if dest_x + dest_w <= pane.x
                     || dest_x >= pane.x + pane.w
-                    || dest_y + dest_h <= scrolled_y
-                    || dest_y >= scrolled_y + pane.h
+                    || dest_y + dest_h <= pane.y
+                    || dest_y >= pane.y + pane.h
                 {
                     continue;
                 }
@@ -1468,7 +1468,8 @@ impl Renderer {
         // 1. Build cell instances across panes and UI text glyphs (populates GlyphAtlas uploads).
         // Retry if an atlas grew/reset mid-frame so earlier instances never carry stale UVs.
         let mut all_cells: Vec<GpuCellInstance> = Vec::new();
-        let mut pane_ranges: Vec<(f32, f32, f32, f32, u32, u32)> = Vec::with_capacity(panes.len());
+        let mut pane_ranges: Vec<(f32, f32, f32, f32, f32, u32, u32)> =
+            Vec::with_capacity(panes.len());
         let mut pane_cursor_overrides: Vec<Option<(u8, u8, u8)>> = Vec::with_capacity(panes.len());
         let mut ui_glyphs = Vec::new();
         let pane0_bg_override = panes
@@ -1503,6 +1504,7 @@ impl Renderer {
                 let count = (all_cells.len() as u32) - start;
                 pane_ranges.push((
                     pane.x,
+                    pane.y,
                     pane.y - pane.scroll_pixel_offset,
                     pane.w,
                     pane.h,
@@ -1671,7 +1673,7 @@ impl Renderer {
         };
         let sel_bg_rgba = rgba_to_f32_array(theme.selection_bg.to_rgba_u32(255));
 
-        for (idx, &(px, py, _pw, _ph, _start, _count)) in
+        for (idx, &(px, _clip_y, draw_y, _pw, _ph, _start, _count)) in
             pane_ranges.iter().take(MAX_PANE_UNIFORMS).enumerate()
         {
             let pane_focused =
@@ -1691,7 +1693,7 @@ impl Renderer {
                     viewport_size: vp,
                     cell_size: [metrics.cell_w, metrics.cell_h],
                     atlas_size: atlas_sz,
-                    pane_origin: [px, py],
+                    pane_origin: [px, draw_y],
                     time_secs,
                     cursor_blink: if !pane_focused || cursor_blink_on { 1.0 } else { 0.0 },
                     cursor_opacity: self.style_options.cursor_opacity.clamp(0.0, 1.0),
@@ -1786,7 +1788,7 @@ impl Renderer {
             if !pane_ranges.is_empty() {
                 pass.set_pipeline(&self.cell_pipeline);
                 pass.set_vertex_buffer(0, self.cell_instance_buf.slice(..));
-                for (idx, (px, py, pw, ph, start, count)) in
+                for (idx, (px, clip_y, _draw_y, pw, ph, start, count)) in
                     pane_ranges.into_iter().take(MAX_PANE_UNIFORMS).enumerate()
                 {
                     if count == 0 || pw <= 1.0 || ph <= 1.0 {
@@ -1795,7 +1797,7 @@ impl Renderer {
                     let dyn_off = (idx * self.cell_uniform_stride) as u32;
                     pass.set_bind_group(0, &self.cell_bind_group, &[dyn_off]);
                     let sx = (px.max(0.0) as u32).min(self.config.width.saturating_sub(1));
-                    let sy = (py.max(0.0) as u32).min(self.config.height.saturating_sub(1));
+                    let sy = (clip_y.max(0.0) as u32).min(self.config.height.saturating_sub(1));
                     let sw = (pw.max(1.0) as u32).min(self.config.width - sx);
                     let sh = (ph.max(1.0) as u32).min(self.config.height - sy);
                     pass.set_scissor_rect(sx, sy, sw, sh);

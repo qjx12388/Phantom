@@ -32,19 +32,24 @@ impl ScrollbarRect {
             && y <= self.track_y + self.track_h
     }
 
+    pub fn target_viewport_scroll_for_y(&self, y: f32) -> (usize, f32) {
+        let usable = (self.track_h - self.thumb_h).max(1.0);
+        let top_ratio = ((y - self.thumb_h * 0.5 - self.track_y) / usable).clamp(0.0, 1.0);
+        let target_viewport_scroll = ((1.0 - top_ratio) * self.max_scroll as f32).round() as usize;
+        (target_viewport_scroll.min(self.max_scroll), top_ratio)
+    }
+
     pub fn hit_test(&self, x: f32, y: f32) -> Option<ScrollbarHit> {
         if !self.contains_point(x, y) {
             return None;
         }
         let on_thumb = y >= self.thumb_y && y <= self.thumb_y + self.thumb_h;
-        let usable = (self.track_h - self.thumb_h).max(1.0);
-        let top_ratio = ((y - self.thumb_h * 0.5 - self.track_y) / usable).clamp(0.0, 1.0);
-        let target_viewport_scroll = ((1.0 - top_ratio) * self.max_scroll as f32).round() as usize;
+        let (target_viewport_scroll, ratio) = self.target_viewport_scroll_for_y(y);
         Some(ScrollbarHit {
             pane_id: self.pane_id,
             on_thumb,
-            target_viewport_scroll: target_viewport_scroll.min(self.max_scroll),
-            ratio: top_ratio,
+            target_viewport_scroll,
+            ratio,
         })
     }
 }

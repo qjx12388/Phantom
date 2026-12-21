@@ -171,12 +171,14 @@ pub(crate) fn execute_ghostty_action(
                 let max_scroll = p.terminal.screen().viewport_base_abs_row();
                 p.terminal.viewport_scroll = max_scroll;
             }
+            app.snap_active_scroll_spring(win_id);
             app.request_redraw_win(win_id);
         }
         "scroll_to_bottom" => {
             if let Some(p) = app.active_pane_mut_in(win_id) {
                 p.terminal.viewport_scroll = 0;
             }
+            app.snap_active_scroll_spring(win_id);
             app.request_redraw_win(win_id);
         }
         "scroll_to_selection" => {
@@ -196,6 +198,7 @@ pub(crate) fn execute_ghostty_action(
                 let base = p.terminal.screen().viewport_base_abs_row();
                 p.terminal.viewport_scroll = base.saturating_sub(row);
             }
+            app.snap_active_scroll_spring(win_id);
             app.request_redraw_win(win_id);
         }
         "scroll_page_up" => {
@@ -203,6 +206,7 @@ pub(crate) fn execute_ghostty_action(
                 let rows = p.terminal.rows().max(1) as isize;
                 p.terminal.scroll_viewport(rows);
             }
+            app.snap_active_scroll_spring(win_id);
             app.request_redraw_win(win_id);
         }
         "scroll_page_down" => {
@@ -210,6 +214,7 @@ pub(crate) fn execute_ghostty_action(
                 let rows = p.terminal.rows().max(1) as isize;
                 p.terminal.scroll_viewport(-rows);
             }
+            app.snap_active_scroll_spring(win_id);
             app.request_redraw_win(win_id);
         }
         "scroll_page_fractional" => {
@@ -224,6 +229,7 @@ pub(crate) fn execute_ghostty_action(
                     p.terminal.scroll_viewport(delta);
                 }
             }
+            app.snap_active_scroll_spring(win_id);
             app.request_redraw_win(win_id);
         }
         "scroll_page_lines" => {
@@ -233,6 +239,7 @@ pub(crate) fn execute_ghostty_action(
             if let Some(p) = app.active_pane_mut_in(win_id) {
                 p.terminal.scroll_viewport(-lines);
             }
+            app.snap_active_scroll_spring(win_id);
             app.request_redraw_win(win_id);
         }
         "adjust_selection" => {

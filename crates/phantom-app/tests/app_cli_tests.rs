@@ -2,7 +2,9 @@ use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use phantom_app::cli::{CliOutcome, run_cli_args};
-use phantom_app::{format_window_title, sanitize_macos_modifiers, select_spawn_command};
+use phantom_app::{
+    format_window_title, next_smooth_scroll_offset, sanitize_macos_modifiers, select_spawn_command,
+};
 use phantom_app::keybinds::{
     KeybindMatch, KeybindState, format_ghostty_trigger, format_shortcut_display,
     normalize_trigger_token, triggers_equal,
@@ -720,4 +722,33 @@ fn sanitize_macos_modifiers_strips_stale_synthetic_command_only() {
         KeybindMatch::Rule(r) => assert_eq!(r.action, "toggle_fullscreen"),
         other => panic!("expected toggle_fullscreen for real super+enter, got {other:?}"),
     }
+}
+
+#[test]
+fn smooth_scroll_offset_suppresses_boundary_rubber_band_bounce() {
+    // At bottom, scrolling into bottom, at top, scrolling into top, alt-screen, disabled.
+    assert_eq!(next_smooth_scroll_offset(0.0, true, 0, 0, 100), None);
+    assert_eq!(next_smooth_scroll_offset(-16.0, true, 3, 0, 100), None);
+    assert_eq!(next_smooth_scroll_offset(0.0, true, 100, 100, 100), None);
+    assert_eq!(next_smooth_scroll_offset(16.0, true, 98, 100, 100), None);
+    assert_eq!(next_smooth_scroll_offset(0.0, true, 0, 0, 0), None);
+    assert_eq!(next_smooth_scroll_offset(0.0, false, 20, 18, 100), None);
+
+    // Mid-scrollback uses actual delta and clamps large bursts.
+    assert_eq!(
+        next_smooth_scroll_offset(0.0, true, 20, 18, 100),
+        Some(-16.0)
+    );
+    assert_eq!(
+        next_smooth_scroll_offset(0.0, true, 20, 22, 100),
+        Some(16.0)
+    );
+    assert_eq!(
+        next_smooth_scroll_offset(-40.0, true, 30, 20, 100),
+        Some(-48.0)
+    );
+    assert_eq!(
+        next_smooth_scroll_offset(40.0, true, 20, 30, 100),
+        Some(48.0)
+    );
 }

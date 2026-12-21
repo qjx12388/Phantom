@@ -141,6 +141,24 @@ pub fn sanitize_macos_modifiers(
     state
 }
 
+/// Compute the next smooth-scroll spring pixel offset after a viewport scroll step.
+/// Returns `None` when smooth scrolling is disabled, no scroll happened, or the viewport
+/// is at/reaches either scroll boundary (bottom `0` or top `max_scroll`), preventing
+/// rubber-band overscroll bounce.
+pub fn next_smooth_scroll_offset(
+    current_offset: f32,
+    smooth_scroll: bool,
+    before: usize,
+    after: usize,
+    max_scroll: usize,
+) -> Option<f32> {
+    let actual_delta = after as isize - before as isize;
+    if !smooth_scroll || actual_delta == 0 || after == 0 || after >= max_scroll {
+        return None;
+    }
+    Some((current_offset + (actual_delta as f32) * 8.0).clamp(-48.0, 48.0))
+}
+
 pub fn select_spawn_command<'a>(
     use_initial_cmd: bool,
     exec_command: Option<&'a str>,
@@ -1171,12 +1189,17 @@ impl PhantomApp {
                 }
                 if scroll_bottom {
                     pane.terminal.viewport_scroll = 0;
-                    if let Some(sp) = ws.ui.scroll_springs.get_mut(&pid) {
-                        sp.snap(0.0);
-                    }
+                    ws.ui.snap_scroll_spring(pid);
                 }
                 Self::send_backend_bytes(&pane.backend, sync_conn, bytes);
             }
+        }
+    }
+
+    pub(crate) fn snap_active_scroll_spring(&mut self, win_id: WindowId) {
+        if let Some(ws) = self.windows.get_mut(&win_id) {
+            let pid = ws.ui.layout.active_pane();
+            ws.ui.snap_scroll_spring(pid);
         }
     }
 
@@ -4785,12 +4808,16 @@ impl PhantomApp {
 
         if let Some(sb_pid) = prev_sb {
             if let Some(ws) = self.windows.get_mut(&win_id)
-                && let Some(hit) = ws.ui.hit_test_scrollbar(mx, my)
-                && hit.pane_id == sb_pid
+                && let Some(target) = ws.ui.scrollbar_target_for(sb_pid, my)
                 && let Some(pane) = ws.panes.get_mut(&sb_pid)
             {
-                pane.terminal.viewport_scroll = hit.target_viewport_scroll;
-                ws.window.request_redraw();
+                let target = target.min(pane.terminal.max_scroll_offset());
+                let changed = pane.terminal.viewport_scroll != target;
+                let snapped = ws.ui.snap_scroll_spring(sb_pid);
+                pane.terminal.viewport_scroll = target;
+                if changed || snapped {
+                    ws.window.request_redraw();
+                }
             }
             return;
         }
@@ -5147,7 +5174,11 @@ impl PhantomApp {
                 if let Some(ws) = self.windows.get_mut(&win_id)
                     && let Some(pane) = ws.panes.get_mut(&sb_hit.pane_id)
                 {
-                    pane.terminal.viewport_scroll = sb_hit.target_viewport_scroll;
+                    let target = sb_hit
+                        .target_viewport_scroll
+                        .min(pane.terminal.max_scroll_offset());
+                    pane.terminal.viewport_scroll = target;
+                    ws.ui.snap_scroll_spring(sb_hit.pane_id);
                     ws.dragging_scrollbar = Some(sb_hit.pane_id);
                     ws.window.request_redraw();
                 }
@@ -5479,17 +5510,32 @@ impl PhantomApp {
         if let Some(ws) = self.windows.get_mut(&win_id)
             && let Some(pane) = ws.panes.get_mut(&target_pid)
         {
+            let before = pane.terminal.viewport_scroll;
+            let max_scroll = pane.terminal.max_scroll_offset();
             pane.terminal.scroll_viewport(lines);
-            let sp = ws
-                .ui
-                .scroll_springs
-                .entry(target_pid)
-                .or_insert_with(|| Spring::new(0.0, 28.0));
-            if self.config.smooth_scroll {
-                sp.value += (lines as f32) * 8.0;
+            let after = pane.terminal.viewport_scroll;
+            let cur_offset = ws.ui.scroll_offset_for(target_pid);
+            if let Some(next_offset) = next_smooth_scroll_offset(
+                cur_offset,
+                self.config.smooth_scroll,
+                before,
+                after,
+                max_scroll,
+            ) {
+                let sp = ws
+                    .ui
+                    .scroll_springs
+                    .entry(target_pid)
+                    .or_insert_with(|| Spring::new(0.0, 28.0));
+                sp.value = next_offset;
                 sp.set_target(0.0);
+                ws.window.request_redraw();
+            } else {
+                let snapped = ws.ui.snap_scroll_spring(target_pid);
+                if after != before || snapped {
+                    ws.window.request_redraw();
+                }
             }
-            ws.window.request_redraw();
         }
     }
 
@@ -5510,6 +5556,7 @@ impl PhantomApp {
                         let pid = ws.ui.layout.active_pane();
                         if let Some(pane) = ws.panes.get_mut(&pid) {
                             pane.terminal.scroll_viewport(lines);
+                            ws.ui.snap_scroll_spring(pid);
                             ws.last_touch_y = Some(cur_y);
                             ws.window.request_redraw();
                         }

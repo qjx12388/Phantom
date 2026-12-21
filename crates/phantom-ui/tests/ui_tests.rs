@@ -981,3 +981,43 @@ fn explicit_pane_ids_avoid_collisions_after_divergence() {
     assert_eq!(p9, PaneId(9));
     assert_eq!(ws.active_pane(), PaneId(9));
 }
+
+#[test]
+fn scrollbar_drag_clamps_outside_track_and_snaps_scroll_spring() {
+    let mut ui = UiState::new(false);
+    let theme = Theme::default();
+    let p1 = ui.layout.active_pane();
+
+    let info = PaneScrollInfo {
+        pane_id: p1,
+        total_rows: 200,
+        visible_rows: 50,
+        viewport_scroll: 40,
+    };
+    ui.set_pane_scroll(info);
+    let _ = ui.build_draw_list(800.0, 600.0, 1.0, &theme, 0.0, 0.0);
+    let sb = compute_scrollbar_rect(0.0, 0.0, 800.0, 600.0, 1.0, &info).unwrap();
+
+    // Dragging past bottom or top clamps cleanly regardless of horizontal X position.
+    assert_eq!(
+        ui.scrollbar_target_for(p1, sb.track_y + sb.track_h + 250.0),
+        Some(0)
+    );
+    assert_eq!(ui.scrollbar_target_for(p1, sb.track_y - 250.0), Some(150));
+
+    // Snapping scroll spring zeroes non-zero offset/velocity once.
+    let mut sp = Spring::new(-24.0, 28.0);
+    sp.velocity = -120.0;
+    sp.set_target(0.0);
+    ui.scroll_springs.insert(p1, sp);
+    assert!(ui.snap_scroll_spring(p1));
+    assert_eq!(ui.scroll_offset_for(p1), 0.0);
+    assert!(!ui.snap_scroll_spring(p1));
+
+    // Never mode disables scrollbar drag targeting.
+    ui.set_scrollbar_mode("never");
+    assert_eq!(
+        ui.scrollbar_target_for(p1, sb.track_y + sb.track_h + 250.0),
+        None
+    );
+}

@@ -258,6 +258,16 @@ impl UiState {
             .unwrap_or(0.0)
     }
 
+    pub fn snap_scroll_spring(&mut self, pane: PaneId) -> bool {
+        if let Some(sp) = self.scroll_springs.get_mut(&pane) {
+            let moved = sp.value != 0.0 || sp.velocity != 0.0 || sp.target != 0.0;
+            sp.snap(0.0);
+            moved
+        } else {
+            false
+        }
+    }
+
     pub fn hit_test_tab(&self, x: f32, y: f32) -> Option<usize> {
         let cache = self.cached_geometry.lock().unwrap_or_else(|e| e.into_inner());
         cache
@@ -280,6 +290,18 @@ impl UiState {
         }
         let cache = self.cached_geometry.lock().unwrap_or_else(|e| e.into_inner());
         cache.scrollbars.iter().find_map(|sb| sb.hit_test(x, y))
+    }
+
+    pub fn scrollbar_target_for(&self, pane_id: PaneId, y: f32) -> Option<usize> {
+        if self.scrollbar_mode.eq_ignore_ascii_case("never") {
+            return None;
+        }
+        let cache = self.cached_geometry.lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .scrollbars
+            .iter()
+            .find(|sb| sb.pane_id == pane_id)
+            .map(|sb| sb.target_viewport_scroll_for_y(y).0)
     }
 
     pub fn hit_test_scrollbar_in(
