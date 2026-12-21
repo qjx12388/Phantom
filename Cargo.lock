@@ -2873,7 +2873,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 
 [[package]]
 name = "phantom-app"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "arboard",
  "dirs",
@@ -2895,7 +2895,7 @@ dependencies = [
 
 [[package]]
 name = "phantom-config"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "dirs",
  "notify",
@@ -2905,7 +2905,7 @@ dependencies = [
 
 [[package]]
 name = "phantom-desktop"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "clap",
  "phantom-app",
@@ -2916,7 +2916,7 @@ dependencies = [
 
 [[package]]
 name = "phantom-gpu"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "bytemuck",
  "cosmic-text",
@@ -2933,7 +2933,7 @@ dependencies = [
 
 [[package]]
 name = "phantom-mobile"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "android-activity",
  "phantom-app",
@@ -2942,7 +2942,7 @@ dependencies = [
 
 [[package]]
 name = "phantom-mux"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "phantom-pty",
  "phantom-ssh",
@@ -2954,7 +2954,7 @@ dependencies = [
 
 [[package]]
 name = "phantom-pty"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "libc",
  "portable-pty",
@@ -2963,7 +2963,7 @@ dependencies = [
 
 [[package]]
 name = "phantom-ssh"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "dirs",
  "phantom-config",
@@ -2976,7 +2976,7 @@ dependencies = [
 
 [[package]]
 name = "phantom-sync"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "chacha20poly1305",
  "ed25519-dalek 2.2.0",
@@ -3000,7 +3000,7 @@ dependencies = [
 
 [[package]]
 name = "phantom-ui"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "phantom-config",
  "phantom-gpu",
@@ -3010,7 +3010,7 @@ dependencies = [
 
 [[package]]
 name = "phantom-vt"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -3025,7 +3025,7 @@ dependencies = [
 
 [[package]]
 name = "phantomd"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "clap",
  "dirs",
