@@ -2,9 +2,10 @@ use std::collections::BTreeSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use phantom_app::cli::{CliOutcome, run_cli_args};
-use phantom_app::{format_window_title, select_spawn_command};
+use phantom_app::{format_window_title, sanitize_macos_modifiers, select_spawn_command};
 use phantom_app::keybinds::{
-    KeybindMatch, KeybindState, format_shortcut_display, normalize_trigger_token, triggers_equal,
+    KeybindMatch, KeybindState, format_ghostty_trigger, format_shortcut_display,
+    normalize_trigger_token, triggers_equal,
 };
 use phantom_app::util::{
     base64_decode, base64_encode, build_render_style_options, decode_input_entry, detect_link_at,
@@ -661,5 +662,62 @@ fn physical_global_keybinds_custom_links_and_cli_diagnostics_action() {
             );
         }
         other => panic!("unexpected -e outcome: {other:?}"),
+    }
+}
+
+#[test]
+fn sanitize_macos_modifiers_strips_stale_synthetic_command_only() {
+    use winit::keyboard::{Key, NamedKey};
+
+    assert_eq!(
+        sanitize_macos_modifiers(ModifiersState::SUPER, false, false, false),
+        ModifiersState::empty()
+    );
+    assert_eq!(
+        sanitize_macos_modifiers(
+            ModifiersState::SUPER | ModifiersState::SHIFT,
+            false,
+            false,
+            false,
+        ),
+        ModifiersState::SHIFT
+    );
+    assert_eq!(
+        sanitize_macos_modifiers(ModifiersState::SUPER, true, false, false),
+        ModifiersState::SUPER
+    );
+    assert_eq!(
+        sanitize_macos_modifiers(ModifiersState::SUPER, false, true, false),
+        ModifiersState::SUPER
+    );
+    assert_eq!(
+        sanitize_macos_modifiers(ModifiersState::SUPER, false, false, true),
+        ModifiersState::SUPER
+    );
+    let non_super = ModifiersState::CONTROL | ModifiersState::ALT | ModifiersState::SHIFT;
+    assert_eq!(
+        sanitize_macos_modifiers(non_super, false, false, false),
+        non_super
+    );
+
+    let cfg = Config::default();
+    let mut kb = KeybindState::default();
+    kb.rebuild_from_config(&cfg);
+
+    let stale_enter = format_ghostty_trigger(
+        sanitize_macos_modifiers(ModifiersState::SUPER, false, false, false),
+        &Key::Named(NamedKey::Enter),
+    );
+    assert_eq!(stale_enter.as_deref(), Some("enter"));
+    assert_eq!(kb.match_trigger("enter"), KeybindMatch::None);
+
+    let real_cmd_enter = format_ghostty_trigger(
+        sanitize_macos_modifiers(ModifiersState::SUPER, true, false, false),
+        &Key::Named(NamedKey::Enter),
+    );
+    assert_eq!(real_cmd_enter.as_deref(), Some("super+enter"));
+    match kb.match_trigger("super+enter") {
+        KeybindMatch::Rule(r) => assert_eq!(r.action, "toggle_fullscreen"),
+        other => panic!("expected toggle_fullscreen for real super+enter, got {other:?}"),
     }
 }

@@ -56,6 +56,33 @@ unsafe extern "C" {
     fn dlsym(handle: *mut c_void, symbol: *const std::ffi::c_char) -> *mut c_void;
 }
 
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGEventSourceKeyState(state_id: i32, key: u16) -> bool;
+    fn CGEventSourceFlagsState(state_id: i32) -> u64;
+}
+
+const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION: i32 = 0;
+const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM: i32 = 1;
+const K_VK_COMMAND: u16 = 0x37;
+const K_VK_RIGHT_COMMAND: u16 = 0x36;
+const NX_DEVICE_CMD_MASK: u64 = 0x0000_0008 | 0x0000_0010;
+
+/// Returns true if a real Command modifier key is active in macOS HID or combined
+/// session state (physical L/R Cmd, remapped modifier keys via device L/R masks,
+/// or automation that actually presses kVK_Command). Returns false for stale
+/// `kCGEventFlagMaskCommand` (`0x100000`) flags left latched by `CGEventPost`.
+pub fn is_command_key_active() -> bool {
+    unsafe {
+        CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM, K_VK_COMMAND)
+            || CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM, K_VK_RIGHT_COMMAND)
+            || CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, K_VK_COMMAND)
+            || CGEventSourceKeyState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, K_VK_RIGHT_COMMAND)
+            || (CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM) & NX_DEVICE_CMD_MASK) != 0
+            || (CGEventSourceFlagsState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION) & NX_DEVICE_CMD_MASK) != 0
+    }
+}
+
 const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
 
 #[repr(C)]

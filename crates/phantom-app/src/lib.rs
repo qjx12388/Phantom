@@ -67,6 +67,8 @@ use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, TouchPhase,
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyLocation, ModifiersState, NamedKey};
 #[cfg(target_os = "macos")]
+use winit::keyboard::ModifiersKeyState;
+#[cfg(target_os = "macos")]
 use winit::platform::macos::{OptionAsAlt, WindowAttributesExtMacOS, WindowExtMacOS};
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
@@ -122,6 +124,21 @@ pub struct LaunchOptions {
     pub attach_session: Option<u64>,
     pub ssh_profile: Option<String>,
     pub shell_override: Option<String>,
+}
+
+/// Strips a stale device-independent macOS Command (`SUPER`) flag left latched by
+/// external `CGEventPost` callers when neither L/R Command device bit nor OS Command
+/// key state is active.
+pub fn sanitize_macos_modifiers(
+    mut state: ModifiersState,
+    lsuper_pressed: bool,
+    rsuper_pressed: bool,
+    os_cmd_active: bool,
+) -> ModifiersState {
+    if state.super_key() && !lsuper_pressed && !rsuper_pressed && !os_cmd_active {
+        state.remove(ModifiersState::SUPER);
+    }
+    state
 }
 
 pub fn select_spawn_command<'a>(
@@ -4052,6 +4069,7 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
                         }
                     }
                     if !f {
+                        ws.modifiers = ModifiersState::empty();
                         ws.left_alt_down = false;
                         ws.right_alt_down = false;
                     }
@@ -4097,8 +4115,19 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
             }
             WindowEvent::ModifiersChanged(m) => {
                 if let Some(ws) = self.windows.get_mut(&window_id) {
-                    ws.modifiers = m.state();
-                    if !m.state().alt_key() {
+                    #[cfg(target_os = "macos")]
+                    let state = {
+                        let raw = m.state();
+                        let lsuper = m.lsuper_state() == ModifiersKeyState::Pressed;
+                        let rsuper = m.rsuper_state() == ModifiersKeyState::Pressed;
+                        let os_cmd =
+                            raw.super_key() && !lsuper && !rsuper && macos_menu::is_command_key_active();
+                        sanitize_macos_modifiers(raw, lsuper, rsuper, os_cmd)
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let state = m.state();
+                    ws.modifiers = state;
+                    if !state.alt_key() {
                         ws.left_alt_down = false;
                         ws.right_alt_down = false;
                     }
