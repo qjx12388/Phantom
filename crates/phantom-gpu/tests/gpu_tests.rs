@@ -12,17 +12,17 @@ use phantom_gpu::custom_shader::{
     current_shader_date, is_glsl_shadertoy, transpile_shadertoy_glsl_to_wgsl,
 };
 use phantom_gpu::image_pipeline::{
-    BackgroundImageFit, BackgroundImagePosition, compute_image_quad, decode_image_to_rgba,
-    decode_png_bytes,
+    BackgroundImageFit, BackgroundImagePosition, compute_image_quad,
+    compute_unicode_placement_quad, decode_image_to_rgba, decode_png_bytes,
 };
 use phantom_gpu::renderer::{
     AlphaBlending, FLAG_BLINK, FLAG_CURSOR_BEAM, FLAG_CURSOR_BLOCK, FLAG_CURSOR_HOLLOW,
     FLAG_CURSOR_UNDERLINE, FLAG_CUSTOM_DECO_RGBA, FLAG_DEFAULT_BG, FLAG_HIDDEN,
-    FLAG_HYPERLINK_HOVER, FLAG_OVERLINE, FLAG_SELECTED, GpuCellInstance, PaneRenderExtras,
-    RenderStyleOptions, SearchHighlightRange, UiGlyphInstance, UiRectInstance, build_pane_cells_ex,
-    enforce_minimum_contrast, hash_kitty_image, wcag_contrast_ratio,
+    FLAG_HYPERLINK_HOVER, FLAG_OVERLINE, FLAG_SELECTED, FLAG_STRIKETHROUGH, GpuCellInstance,
+    PaneRenderExtras, RenderStyleOptions, SearchHighlightRange, UiGlyphInstance, UiRectInstance,
+    build_pane_cells_ex, enforce_minimum_contrast, hash_kitty_image, wcag_contrast_ratio,
 };
-use phantom_vt::{Cell, KittyImageFormat, Terminal};
+use phantom_vt::{Cell, KittyImageFormat, ResolvedUnicodePlacement, Terminal};
 
 #[test]
 fn gpu_instance_structs_are_32_bytes() {
@@ -957,4 +957,125 @@ fn unfocused_split_pane_renders_steady_hollow_cursor() {
         assert_eq!(inactive_cur.flags_deco & FLAG_CURSOR_BEAM, 0);
         assert_eq!(inactive_cur.flags_deco & FLAG_CURSOR_UNDERLINE, 0);
     }
+}
+
+#[test]
+fn kitty_unicode_placeholder_cells_suppress_tofu_and_compute_centered_quads() {
+    let theme = Theme::default();
+    let mut atlas = GlyphAtlas::new("", 13.0, 2.0);
+    atlas.pending_uploads.clear();
+    let opts = RenderStyleOptions::default();
+    let extras = PaneRenderExtras::default();
+
+    let mut term = Terminal::new(10, 2);
+    // Bare U+10EEEE and grapheme U+10EEEE+diacritics with underline, fg ID, bg color, and SGR 58.
+    term.feed(
+        "\x1b[4;38;2;1;2;3;48;2;10;20;30;58;5;7m\u{10EEEE}\u{10EEEE}\u{0305}\u{0305}\x1b[0m"
+            .as_bytes(),
+    );
+
+    let mut cells = Vec::new();
+    build_pane_cells_ex(&mut term, &theme, 0.5, &opts, &extras, 1.0, &mut atlas, &mut cells);
+    let deco_mask = 0x7 | FLAG_STRIKETHROUGH | FLAG_OVERLINE | FLAG_CUSTOM_DECO_RGBA;
+    let expected_bg = RgbColor::new(10, 20, 30).to_rgba_u32(255);
+    for col in [0u16, 1u16] {
+        let inst = cells
+            .iter()
+            .find(|c| c.grid_pos == [col, 0])
+            .unwrap_or_else(|| panic!("missing placeholder cell at col {col}"));
+        assert_eq!(inst.atlas_uv, [0, 0, 0, 0], "tofu glyph emitted at col {col}");
+        assert_eq!(inst.flags_deco & deco_mask, 0, "deco leaked at col {col}");
+        assert_eq!(inst.bg_rgba, expected_bg, "bg lost at col {col}");
+    }
+    assert!(
+        atlas.pending_uploads.is_empty(),
+        "placeholder cells must not rasterize into glyph atlas"
+    );
+
+    let approx = |a: f32, b: f32| (a - b).abs() < 1e-4;
+    let run = |image_row, image_col, width, virtual_cols, virtual_rows, sx, sy, sw, sh| {
+        ResolvedUnicodePlacement {
+            abs_row: 0,
+            col: image_col as u16,
+            image_id: 1,
+            placement_id: 0,
+            image_row,
+            image_col,
+            width,
+            virtual_cols,
+            virtual_rows,
+            source_x: sx,
+            source_y: sy,
+            source_w: sw,
+            source_h: sh,
+        }
+    };
+
+    // Width-fit vertical centering: 200x100 in 2x4 grid of 10x10 cells (20x40px -> fitted 20x10 at y=15).
+    assert_eq!(
+        compute_unicode_placement_quad(&run(0, 0, 2, 2, 4, 0, 0, 0, 0), 200, 100, 10.0, 10.0, 5.0, 100.0, 0),
+        None
+    );
+    let (d, uv) = compute_unicode_placement_quad(
+        &run(1, 0, 2, 2, 4, 0, 0, 0, 0),
+        200,
+        100,
+        10.0,
+        10.0,
+        5.0,
+        100.0,
+        1,
+    )
+    .unwrap();
+    assert!(approx(d[0], 5.0) && approx(d[1], 115.0) && approx(d[2], 20.0) && approx(d[3], 5.0));
+    assert!(approx(uv[0], 0.0) && approx(uv[1], 0.0) && approx(uv[2], 1.0) && approx(uv[3], 0.5));
+
+    // Height-fit horizontal centering: 100x200 in 4x2 grid of 10x10 cells (40x20px -> fitted 10x20 at x=15).
+    assert_eq!(
+        compute_unicode_placement_quad(&run(0, 0, 1, 4, 2, 0, 0, 0, 0), 100, 200, 10.0, 10.0, 0.0, 0.0, 0),
+        None
+    );
+    let (d, uv) = compute_unicode_placement_quad(
+        &run(0, 0, 4, 4, 2, 0, 0, 0, 0),
+        100,
+        200,
+        10.0,
+        10.0,
+        2.0,
+        3.0,
+        0,
+    )
+    .unwrap();
+    assert!(approx(d[0], 17.0) && approx(d[1], 3.0) && approx(d[2], 10.0) && approx(d[3], 10.0));
+    assert!(approx(uv[0], 0.0) && approx(uv[1], 0.0) && approx(uv[2], 1.0) && approx(uv[3], 0.5));
+
+    // Exact-fit multi-row slicing.
+    let (d, uv) = compute_unicode_placement_quad(
+        &run(1, 0, 2, 4, 2, 0, 0, 0, 0),
+        40,
+        20,
+        10.0,
+        10.0,
+        10.0,
+        20.0,
+        1,
+    )
+    .unwrap();
+    assert!(approx(d[0], 10.0) && approx(d[1], 30.0) && approx(d[2], 20.0) && approx(d[3], 10.0));
+    assert!(approx(uv[0], 0.0) && approx(uv[1], 0.5) && approx(uv[2], 0.5) && approx(uv[3], 1.0));
+
+    // source_x/y/w/h sub-rect cropping.
+    let (d, uv) = compute_unicode_placement_quad(
+        &run(0, 0, 4, 4, 2, 20, 30, 40, 20),
+        100,
+        100,
+        10.0,
+        10.0,
+        0.0,
+        0.0,
+        0,
+    )
+    .unwrap();
+    assert!(approx(d[0], 0.0) && approx(d[1], 0.0) && approx(d[2], 40.0) && approx(d[3], 10.0));
+    assert!(approx(uv[0], 0.2) && approx(uv[1], 0.3) && approx(uv[2], 0.6) && approx(uv[3], 0.4));
 }

@@ -701,7 +701,7 @@ impl Parser {
                 38 => {
                     let (color, used) = parse_extended_color(
                         &params[idx + 1..],
-                        (self.subparam_masks & (1 << idx)) != 0,
+                        colon_subparam_count(self.subparam_masks, idx),
                     );
                     if let Some(c) = color {
                         style.fg = c;
@@ -713,7 +713,7 @@ impl Parser {
                 48 => {
                     let (color, used) = parse_extended_color(
                         &params[idx + 1..],
-                        (self.subparam_masks & (1 << idx)) != 0,
+                        colon_subparam_count(self.subparam_masks, idx),
                     );
                     if let Some(c) = color {
                         style.bg = c;
@@ -726,7 +726,7 @@ impl Parser {
                 58 => {
                     let (color, used) = parse_extended_color(
                         &params[idx + 1..],
-                        (self.subparam_masks & (1 << idx)) != 0,
+                        colon_subparam_count(self.subparam_masks, idx),
                     );
                     if let Some(c) = color {
                         style.underline_color = c;
@@ -798,29 +798,46 @@ impl Parser {
     }
 }
 
-fn parse_extended_color(rest: &[u16], colon_subparams: bool) -> (Option<Color>, usize) {
+fn colon_subparam_count(mask: u32, idx: usize) -> usize {
+    let mut count = 0usize;
+    while idx + count < 32 && (mask & (1u32 << (idx + count))) != 0 {
+        count += 1;
+    }
+    count
+}
+
+fn parse_extended_color(rest: &[u16], sub_count: usize) -> (Option<Color>, usize) {
     if rest.is_empty() {
         return (None, 0);
     }
+    let consumed_colon = sub_count.min(rest.len());
     match rest[0] {
-        5 if rest.len() >= 2 => (Some(Color::Indexed(rest[1] as u8)), 2),
+        5 if rest.len() >= 2 => (Some(Color::Indexed(rest[1] as u8)), consumed_colon.max(2)),
         2 => {
-            // Colon syntax `38:2:cs:r:g:b` has optional colorspace id before RGB; semicolon `38;2;r;g;b` has 3 args.
-            if colon_subparams && rest.len() >= 5 {
+            // 5-part colon syntax `38:2:cs:r:g:b` has an explicit colorspace id; 4-part `38:2:r:g:b`
+            // and semicolon `38;2;r;g;b` carry RGB directly.
+            if sub_count >= 5 && rest.len() >= 5 {
                 (
                     Some(Color::Rgb(rest[2] as u8, rest[3] as u8, rest[4] as u8)),
-                    5,
+                    consumed_colon.max(5),
                 )
             } else if rest.len() >= 4 {
                 (
                     Some(Color::Rgb(rest[1] as u8, rest[2] as u8, rest[3] as u8)),
-                    4,
+                    consumed_colon.max(4),
                 )
             } else {
-                (None, rest.len())
+                (
+                    None,
+                    if consumed_colon > 0 {
+                        consumed_colon
+                    } else {
+                        rest.len()
+                    },
+                )
             }
         }
-        _ => (None, 0),
+        _ => (None, consumed_colon),
     }
 }
 

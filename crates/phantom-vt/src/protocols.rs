@@ -822,6 +822,10 @@ pub struct ResolvedUnicodePlacement {
     pub width: u32,
     pub virtual_cols: u16,
     pub virtual_rows: u16,
+    pub source_x: u32,
+    pub source_y: u32,
+    pub source_w: u32,
+    pub source_h: u32,
 }
 
 /// Codepoint for the Kitty graphics protocol Unicode placeholder character.
@@ -887,6 +891,9 @@ struct PendingKittyUpload {
     action: u8,
     format: KittyImageFormat,
     compression: u8,
+    medium: u8,
+    data_size: usize,
+    data_offset: u64,
     quiet: u8,
     width: u32,
     height: u32,
@@ -1143,6 +1150,9 @@ impl KittyGraphicsStore {
         let mut action = b'T';
         let mut format = KittyImageFormat::Rgba32;
         let mut compression = 0u8;
+        let mut medium = b'd';
+        let mut data_size = 0usize;
+        let mut data_offset = 0u64;
         let mut quiet = 0u8;
         let mut id = 0u32;
         let mut explicit_id = false;
@@ -1180,6 +1190,9 @@ impl KittyGraphicsStore {
                         };
                     }
                     "o" => compression = v.as_bytes().first().copied().unwrap_or(0),
+                    "t" => medium = v.as_bytes().first().copied().unwrap_or(b'd'),
+                    "S" => data_size = v.parse().unwrap_or(0),
+                    "O" => data_offset = v.parse().unwrap_or(0),
                     "q" => quiet = v.parse().unwrap_or(0),
                     "i" => {
                         id = v.parse().unwrap_or(0);
@@ -1213,7 +1226,7 @@ impl KittyGraphicsStore {
                     "Y" => offset_y = v.parse().unwrap_or(0),
                     "z" => z_index = v.parse().unwrap_or(0),
                     "C" => cursor_movement = v.parse().unwrap_or(0),
-                    "U" => virtual_placement = v == "1",
+                    "U" => virtual_placement = v.parse::<u32>().unwrap_or(0) != 0,
                     "m" => more = v == "1",
                     "d" => delete_target = v.as_bytes().first().copied(),
                     _ => {}
@@ -1237,7 +1250,11 @@ impl KittyGraphicsStore {
         }
 
         if let Some(pending) = &mut self.pending {
-            pending.b64_buf.extend_from_slice(data_b64);
+            let remaining = (16 * 1024 * 1024usize).saturating_sub(pending.b64_buf.len());
+            if remaining > 0 {
+                let take = data_b64.len().min(remaining);
+                pending.b64_buf.extend_from_slice(&data_b64[..take]);
+            }
             if more {
                 return;
             }
@@ -1258,6 +1275,9 @@ impl KittyGraphicsStore {
             action,
             format,
             compression,
+            medium,
+            data_size,
+            data_offset,
             quiet,
             width,
             height,
@@ -1535,7 +1555,11 @@ impl KittyGraphicsStore {
     }
 
     fn decode_and_decompress(&self, upload: &PendingKittyUpload) -> Result<Vec<u8>, &'static str> {
-        let decoded = decode_base64(&upload.b64_buf).map_err(|()| "EINVAL:invalid base64")?;
+        let decoded = match upload.medium {
+            b'd' | 0 => decode_base64(&upload.b64_buf).map_err(|()| "EINVAL:invalid base64")?,
+            b'f' | b't' => self.read_file_medium(upload)?,
+            _ => return Err("ENOTSUP:unsupported transmission medium"),
+        };
         if upload.compression == b'z' {
             let cap = self.max_storage_bytes.min(64 * 1024 * 1024);
             decompress_zlib(&decoded, cap).map_err(|_| "EINVAL:invalid zlib payload")
@@ -1544,6 +1568,90 @@ impl KittyGraphicsStore {
         } else {
             Ok(decoded)
         }
+    }
+
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn read_file_medium(&self, upload: &PendingKittyUpload) -> Result<Vec<u8>, &'static str> {
+        use std::io::{Read, Seek, SeekFrom};
+
+        let path_bytes = decode_base64(&upload.b64_buf).map_err(|()| "EINVAL:invalid base64")?;
+        let path_str = core::str::from_utf8(&path_bytes).map_err(|_| "EINVAL:invalid file path")?;
+        if path_str.is_empty() {
+            return Err("EINVAL:empty file path");
+        }
+        let pre_meta = std::fs::metadata(path_str).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::NotFound {
+                "ENOENT:failed to open file"
+            } else {
+                "EINVAL:failed to stat file"
+            }
+        })?;
+        if !pre_meta.is_file() {
+            return Err("EINVAL:not a regular file");
+        }
+
+        let delete_path = if upload.medium == b't' {
+            let canon =
+                std::fs::canonicalize(path_str).map_err(|_| "EINVAL:failed to resolve temp file")?;
+            let canon_str = canon.to_string_lossy();
+            let in_tmp = [
+                std::env::temp_dir(),
+                std::path::PathBuf::from("/tmp"),
+                std::path::PathBuf::from("/private/tmp"),
+                std::path::PathBuf::from("/dev/shm"),
+            ]
+            .into_iter()
+            .filter_map(|p| std::fs::canonicalize(p).ok())
+            .any(|dir| canon.starts_with(dir));
+            if !in_tmp || !canon_str.contains("tty-graphics-protocol") {
+                return Err("EINVAL:invalid temporary file path");
+            }
+            Some(canon)
+        } else {
+            None
+        };
+
+        let mut file = std::fs::File::open(path_str).map_err(|_| "ENOENT:failed to open file")?;
+        let meta = file.metadata().map_err(|_| "EINVAL:failed to stat file")?;
+        if !meta.is_file() {
+            return Err("EINVAL:not a regular file");
+        }
+
+        let read_res = (|| -> Result<Vec<u8>, &'static str> {
+            if upload.data_offset > 0 {
+                file.seek(SeekFrom::Start(upload.data_offset))
+                    .map_err(|_| "EINVAL:invalid file offset")?;
+            }
+            if upload.data_size > 0 {
+                if upload.data_size > self.max_storage_bytes {
+                    return Err("ENOSPC:image exceeds storage limit");
+                }
+                let mut buf = vec![0u8; upload.data_size];
+                file.read_exact(&mut buf)
+                    .map_err(|_| "EINVAL:failed to read file")?;
+                Ok(buf)
+            } else {
+                let mut buf = Vec::new();
+                let limit = self.max_storage_bytes as u64;
+                file.take(limit.saturating_add(1))
+                    .read_to_end(&mut buf)
+                    .map_err(|_| "EINVAL:failed to read file")?;
+                if buf.len() > self.max_storage_bytes {
+                    return Err("ENOSPC:image exceeds storage limit");
+                }
+                Ok(buf)
+            }
+        })();
+
+        if let Some(p) = delete_path {
+            let _ = std::fs::remove_file(p);
+        }
+        read_res
+    }
+
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    fn read_file_medium(&self, _upload: &PendingKittyUpload) -> Result<Vec<u8>, &'static str> {
+        Err("ENOTSUP:file medium not supported")
     }
 
     fn ensure_image_rgba(&mut self, id: u32) -> Result<(u32, u32), &'static str> {

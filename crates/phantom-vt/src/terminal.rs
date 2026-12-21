@@ -548,6 +548,10 @@ impl Terminal {
                 width: run.width,
                 virtual_cols: vp.cols,
                 virtual_rows: vp.rows,
+                source_x: vp.source_x,
+                source_y: vp.source_y,
+                source_w: vp.source_w,
+                source_h: vp.source_h,
             });
         }
     }

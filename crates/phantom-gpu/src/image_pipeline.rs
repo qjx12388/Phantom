@@ -1,6 +1,6 @@
 use std::io::Cursor;
 
-use phantom_vt::KittyImageFormat;
+use phantom_vt::{KittyImageFormat, ResolvedUnicodePlacement};
 
 const MAX_IMAGE_DIM: u32 = 16_384;
 const MAX_IMAGE_BYTES: usize = 128 * 1024 * 1024;
@@ -126,6 +126,106 @@ pub fn compute_image_quad(
             [0.0, 0.0, 1.0, 1.0],
         ),
     }
+}
+
+/// Computes `(dest_rect [x, y, w, h], uv_rect [u0, v0, u1, v1])` for one row run of
+/// Kitty Unicode placeholder (`U+10EEEE`) virtual placement cells, preserving aspect ratio
+/// and centering inside the virtual placement grid (matching Ghostty v1.4.0 `graphics_unicode.zig`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_unicode_placement_quad(
+    run: &ResolvedUnicodePlacement,
+    tex_w: u32,
+    tex_h: u32,
+    cell_w: f32,
+    cell_h: f32,
+    pane_x: f32,
+    scrolled_y: f32,
+    vis_row: isize,
+) -> Option<([f32; 4], [f32; 4])> {
+    if tex_w == 0 || tex_h == 0 || run.width == 0 || cell_w <= 0.0 || cell_h <= 0.0 {
+        return None;
+    }
+
+    let tw = tex_w as f64;
+    let th = tex_h as f64;
+    let cw = cell_w as f64;
+    let ch = cell_h as f64;
+
+    let base_sx = (run.source_x as f64).min(tw);
+    let base_sy = (run.source_y as f64).min(th);
+    let img_w = if run.source_w > 0 {
+        (run.source_w as f64).min((tw - base_sx).max(0.0))
+    } else {
+        (tw - base_sx).max(0.0)
+    };
+    let img_h = if run.source_h > 0 {
+        (run.source_h as f64).min((th - base_sy).max(0.0))
+    } else {
+        (th - base_sy).max(0.0)
+    };
+    if img_w <= 0.0 || img_h <= 0.0 {
+        return None;
+    }
+
+    let grid_cols = if run.virtual_cols > 0 {
+        run.virtual_cols as f64
+    } else {
+        (img_w / cw).ceil().max(1.0)
+    };
+    let grid_rows = if run.virtual_rows > 0 {
+        run.virtual_rows as f64
+    } else {
+        (img_h / ch).ceil().max(1.0)
+    };
+    if run.image_col as f64 >= grid_cols || run.image_row as f64 >= grid_rows {
+        return None;
+    }
+
+    let p_cols_px = grid_cols * cw;
+    let p_rows_px = grid_rows * ch;
+    let (scale, x_off_px, y_off_px) = if img_w * p_rows_px > img_h * p_cols_px {
+        let s = p_cols_px / img_w;
+        (s, 0.0, (p_rows_px - img_h * s) * 0.5)
+    } else {
+        let s = p_rows_px / img_h;
+        (s, (p_cols_px - img_w * s) * 0.5, 0.0)
+    };
+    if scale <= 0.0 {
+        return None;
+    }
+
+    let img_rect_x0 = x_off_px;
+    let img_rect_y0 = y_off_px;
+    let img_rect_x1 = x_off_px + img_w * scale;
+    let img_rect_y1 = y_off_px + img_h * scale;
+
+    let run_x0 = run.image_col as f64 * cw;
+    let run_x1 = (run.image_col as f64 + run.width as f64) * cw;
+    let run_y0 = run.image_row as f64 * ch;
+    let run_y1 = (run.image_row as f64 + 1.0) * ch;
+
+    let vis_x0 = run_x0.max(img_rect_x0);
+    let vis_x1 = run_x1.min(img_rect_x1);
+    let vis_y0 = run_y0.max(img_rect_y0);
+    let vis_y1 = run_y1.min(img_rect_y1);
+    if vis_x1 <= vis_x0 || vis_y1 <= vis_y0 {
+        return None;
+    }
+
+    let dest_x = pane_x as f64 + run.col as f64 * cw + (vis_x0 - run_x0);
+    let dest_y = scrolled_y as f64 + vis_row as f64 * ch + (vis_y0 - run_y0);
+    let dest_w = vis_x1 - vis_x0;
+    let dest_h = vis_y1 - vis_y0;
+
+    let u0 = (base_sx + (vis_x0 - img_rect_x0) / scale) / tw;
+    let v0 = (base_sy + (vis_y0 - img_rect_y0) / scale) / th;
+    let u1 = (base_sx + (vis_x1 - img_rect_x0) / scale) / tw;
+    let v1 = (base_sy + (vis_y1 - img_rect_y0) / scale) / th;
+
+    Some((
+        [dest_x as f32, dest_y as f32, dest_w as f32, dest_h as f32],
+        [u0 as f32, v0 as f32, u1 as f32, v1 as f32],
+    ))
 }
 
 /// Decodes a Kitty Graphics image payload (`Rgb24`, `Rgba32`, or `Png`) into tightly packed RGBA8.

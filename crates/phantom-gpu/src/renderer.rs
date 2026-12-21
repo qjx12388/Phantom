@@ -3,7 +3,7 @@ use std::hash::{Hash, Hasher};
 
 use bytemuck::{Pod, Zeroable};
 use phantom_config::themes::{RgbColor, Theme};
-use phantom_vt::{Color, CursorStyle, KittyPlacement, StyleFlags, Terminal};
+use phantom_vt::{Color, CursorStyle, KITTY_UNICODE_PLACEHOLDER, KittyPlacement, StyleFlags, Terminal};
 use thiserror::Error;
 use wgpu::util::DeviceExt;
 
@@ -13,8 +13,8 @@ use crate::custom_shader::{
     CustomShaderUniforms, compile_custom_shader_source, current_shader_date,
 };
 use crate::image_pipeline::{
-    BackgroundImageFit, BackgroundImagePosition, compute_image_quad, decode_image_to_rgba,
-    load_image_file,
+    BackgroundImageFit, BackgroundImagePosition, compute_image_quad,
+    compute_unicode_placement_quad, decode_image_to_rgba, load_image_file,
 };
 pub use crate::style::{
     AlphaBlending, PaneRenderExtras, RenderStyleOptions, SearchHighlightRange,
@@ -1309,6 +1309,50 @@ impl Renderer {
                     front.push(cmd);
                 }
             }
+
+            // Virtual placements referenced by U+10EEEE Unicode placeholder cells draw after
+            // cell_pipeline so transparent images blend cleanly over non-default TUI backgrounds.
+            for run in pane.terminal.resolve_unicode_placements() {
+                let key = (term_ptr, run.image_id);
+                let Some(cached) = self.kitty_textures.get(&key) else {
+                    continue;
+                };
+                let vis_row = run.abs_row as isize - base_abs as isize;
+                let Some((dest_rect, uv_rect)) = compute_unicode_placement_quad(
+                    &run,
+                    cached.width,
+                    cached.height,
+                    cell_w,
+                    cell_h,
+                    pane.x,
+                    scrolled_y,
+                    vis_row,
+                ) else {
+                    continue;
+                };
+                let [dest_x, dest_y, dest_w, dest_h] = dest_rect;
+                if dest_x + dest_w <= pane.x
+                    || dest_x >= pane.x + pane.w
+                    || dest_y + dest_h <= scrolled_y
+                    || dest_y >= scrolled_y + pane.h
+                {
+                    continue;
+                }
+                let uniform_idx = uniforms.len();
+                uniforms.push(ImageUniforms {
+                    viewport_size: [vp_w, vp_h],
+                    opacity: 1.0,
+                    repeat_mode: 0,
+                    dest_rect,
+                    uv_rect,
+                });
+                front.push(KittyDrawCmd {
+                    tex_key: key,
+                    uniform_idx,
+                    scissor,
+                    z_index: 0,
+                });
+            }
         }
 
         // Preserve Kitty z-order ascending inside both behind-text and above-text layers.
@@ -2165,7 +2209,19 @@ pub fn build_pane_cells_ex(
                 flags_deco |= FLAG_HYPERLINK_HOVER;
             }
 
-            let glyph = if cell.is_wide_spacer() || cell.is_empty_space() {
+            let is_kitty_placeholder = if cell.is_grapheme() {
+                graphemes
+                    .get(cell.raw_value())
+                    .is_some_and(|s| s.starts_with(KITTY_UNICODE_PLACEHOLDER))
+            } else {
+                cell.as_char() == Some(KITTY_UNICODE_PLACEHOLDER)
+            };
+
+            let glyph = if is_kitty_placeholder {
+                // SGR 58 underline_color encodes placement_id; never draw decorations or .notdef tofu.
+                flags_deco &= !(0x7 | FLAG_STRIKETHROUGH | FLAG_OVERLINE | FLAG_CUSTOM_DECO_RGBA);
+                None
+            } else if cell.is_wide_spacer() || cell.is_empty_space() {
                 None
             } else if cell.is_grapheme() {
                 let span_cols = if is_wide { 2 } else { 1 };

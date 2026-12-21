@@ -1008,6 +1008,124 @@ fn kitty_animations_and_unicode_placeholders() {
 }
 
 #[test]
+fn kitty_unicode_placeholders_file_medium_and_colon_sgr() {
+    fn b64(input: &[u8]) -> String {
+        const TBL: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in input.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+            let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TBL[((n >> 18) & 63) as usize] as char);
+            out.push(TBL[((n >> 12) & 63) as usize] as char);
+            out.push(if chunk.len() > 1 { TBL[((n >> 6) & 63) as usize] as char } else { '=' });
+            out.push(if chunk.len() > 2 { TBL[(n & 63) as usize] as char } else { '=' });
+        }
+        out
+    }
+
+    let mut term = Terminal::new(40, 10);
+
+    // U=2 creates a virtual placement and forwards source_x/y/w/h.
+    let img_id = 0x010203u32;
+    term.feed(
+        format!("\x1b_Ga=t,f=32,s=2,v=2,i={img_id},q=2;AAAAAAAAAAAAAAAAAAAAAA==\x1b\\").as_bytes(),
+    );
+    term.feed(
+        format!("\x1b_Ga=p,i={img_id},p=9,U=2,c=4,r=2,x=1,y=2,w=3,h=4,q=2;\x1b\\").as_bytes(),
+    );
+
+    // Both 4-part (38:2:R:G:B) and 5-part (38:2::R:G:B) colon SGR preserve trailing ;58:5:9.
+    term.feed("\x1b[1;1H\x1b[38:2:1:2:3;58:5:9m\u{10EEEE}\u{0305}\u{0305}\x1b[0m".as_bytes());
+    term.feed("\x1b[2;1H\x1b[38:2::1:2:3;58:5:9m\u{10EEEE}\u{030D}\u{0305}\x1b[0m".as_bytes());
+    let resolved = term.resolve_unicode_placements();
+    assert_eq!(resolved.len(), 2);
+    for (idx, r) in resolved.iter().enumerate() {
+        assert_eq!(r.image_id, img_id);
+        assert_eq!(r.placement_id, 9);
+        assert_eq!(r.image_row, idx as u32);
+        assert_eq!((r.source_x, r.source_y, r.source_w, r.source_h), (1, 2, 3, 4));
+    }
+
+    // t=f with O=1, S=4 reads exact byte slice; file remains on disk.
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("phantom-kitty-test-{}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let fpath = dir.join("payload.bin");
+    std::fs::write(&fpath, [9u8, 10, 20, 30, 40, 99]).unwrap();
+    let fpath_b64 = b64(fpath.to_string_lossy().as_bytes());
+    term.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=42,t=f,O=1,S=4;{fpath_b64}\x1b\\").as_bytes());
+    assert_eq!(term.pending_replies.pop(), Some(b"\x1b_Gi=42;OK\x1b\\".to_vec()));
+    assert_eq!(term.graphics.images().get(&42).unwrap().data, vec![10, 20, 30, 40]);
+    assert!(fpath.exists());
+
+    // t=t rejects path missing "tty-graphics-protocol" without deleting it.
+    term.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=43,t=t;{fpath_b64}\x1b\\").as_bytes());
+    assert!(
+        term.pending_replies
+            .pop()
+            .is_some_and(|r| String::from_utf8_lossy(&r).contains("EINVAL"))
+    );
+    assert!(fpath.exists());
+
+    // t=t reads and deletes valid temporary file containing "tty-graphics-protocol".
+    let tpath = dir.join("tty-graphics-protocol-sample.bin");
+    std::fs::write(&tpath, [1u8, 2, 3, 4]).unwrap();
+    let tpath_b64 = b64(tpath.to_string_lossy().as_bytes());
+    term.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=44,t=t;{tpath_b64}\x1b\\").as_bytes());
+    assert_eq!(term.pending_replies.pop(), Some(b"\x1b_Gi=44;OK\x1b\\".to_vec()));
+    assert_eq!(term.graphics.images().get(&44).unwrap().data, vec![1, 2, 3, 4]);
+    assert!(!tpath.exists());
+
+    // t=f rejects a directory with EINVAL:not a regular file before File::open.
+    let dir_b64 = b64(dir.to_string_lossy().as_bytes());
+    term.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=45,t=f;{dir_b64}\x1b\\").as_bytes());
+    assert!(
+        term.pending_replies
+            .pop()
+            .is_some_and(|r| String::from_utf8_lossy(&r).contains("EINVAL:not a regular file"))
+    );
+
+    // t=t rejects a regular file outside temp dirs even if named "tty-graphics-protocol".
+    let non_tmp_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../target")
+        .join(format!("phantom-kitty-nontmp-{}-{nonce}", std::process::id()));
+    std::fs::create_dir_all(&non_tmp_dir).unwrap();
+    let non_tmp_file = non_tmp_dir.join("tty-graphics-protocol-outside.bin");
+    std::fs::write(&non_tmp_file, [5u8, 6, 7, 8]).unwrap();
+    let non_tmp_b64 = b64(non_tmp_file.to_string_lossy().as_bytes());
+    term.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=46,t=t;{non_tmp_b64}\x1b\\").as_bytes());
+    assert!(
+        term.pending_replies
+            .pop()
+            .is_some_and(|r| String::from_utf8_lossy(&r).contains("EINVAL:invalid temporary file path"))
+    );
+    assert!(non_tmp_file.exists());
+    let _ = std::fs::remove_dir_all(&non_tmp_dir);
+
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Trailing ITU T.416 colon subparams and unsupported colorspaces must not leak as SGR params.
+    term.feed(b"\x1b[3;1H\x1b[0m\x1b[1;38:2:0:10:20:30:0:0mA\x1b[0m\x1b[1;38:4:0:1:2:3:4mB\x1b[0m");
+    let (_, row2) = term.visible_row(2).unwrap();
+    let (ch_a, sid_a) = (row2[0].as_char(), row2[0].style_id);
+    let (ch_b, sid_b) = (row2[1].as_char(), row2[1].style_id);
+    assert_eq!(ch_a, Some('A'));
+    assert_eq!(ch_b, Some('B'));
+    let style_a = term.styles.get(sid_a);
+    assert!(style_a.flags.contains(StyleFlags::BOLD));
+    assert_eq!(style_a.fg, Color::Rgb(10, 20, 30));
+    let style_b = term.styles.get(sid_b);
+    assert!(style_b.flags.contains(StyleFlags::BOLD));
+    assert_eq!(style_b.underline, UnderlineStyle::None);
+}
+
+#[test]
 fn osc21_osc99_osc5522_osc1337_and_osc66() {
     use phantom_vt::KittyClipboardEvent;
 
