@@ -1555,3 +1555,38 @@ fn two_line_prompt_decsc_right_prompt_and_narrow_collapse() {
         "unexpected extra wrapped blank row"
     );
 }
+
+#[test]
+fn cross_page_selection_copies_across_cold_and_hot_scrollback() {
+    use phantom_vt::{FormatKind, Selection, format_selection};
+
+    let mut term = Terminal::with_scrollback(80, 24, 64, 512);
+    for i in 0..200 {
+        term.feed(format!("ROW-{i:03} cross page payload\r\n").as_bytes());
+    }
+    let stats = term.memory_stats();
+    assert!(
+        stats.cold_rows > 10,
+        "expected early rows in cold LZ4 pages, got {stats:?}"
+    );
+    assert!(stats.hot_rows > 0, "expected recent rows in hot pages");
+
+    let sel = Selection {
+        start_abs_row: 5,
+        start_col: 0,
+        end_abs_row: 190,
+        end_col: 25,
+    };
+    term.selection = Some(sel);
+
+    let expected_lines: Vec<String> = (5..=190)
+        .map(|i| format!("ROW-{i:03} cross page payload"))
+        .collect();
+    let expected = expected_lines.join("\n");
+
+    let selected = term.selected_text().expect("selected_text must return cross-page text");
+    assert_eq!(selected, expected);
+
+    let formatted = format_selection(&term, sel, FormatKind::Plain);
+    assert_eq!(formatted, expected);
+}

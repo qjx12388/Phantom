@@ -3,7 +3,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use phantom_app::cli::{CliOutcome, run_cli_args};
 use phantom_app::{
-    format_window_title, next_smooth_scroll_offset, sanitize_macos_modifiers, select_spawn_command,
+    apply_selection_click, format_window_title, next_smooth_scroll_offset,
+    sanitize_macos_modifiers, select_spawn_command, selection_autoscroll_lines,
 };
 use phantom_app::keybinds::{
     KeybindMatch, KeybindState, format_ghostty_trigger, format_shortcut_display,
@@ -23,7 +24,7 @@ use phantom_gpu::{PaneRenderExtras, RenderStyleOptions, build_pane_cells_ex};
 use phantom_vt::protocols::{
     KeyMods, KittyImageFormat, KittyPlacement, MouseButtonKind, encode_mouse_event,
 };
-use phantom_vt::{MouseTrackingMode, ProgressReport, Terminal};
+use phantom_vt::{MouseTrackingMode, ProgressReport, Selection, Terminal};
 use winit::keyboard::ModifiersState;
 use winit::window::CursorIcon;
 
@@ -750,5 +751,114 @@ fn smooth_scroll_offset_suppresses_boundary_rubber_band_bounce() {
     assert_eq!(
         next_smooth_scroll_offset(40.0, true, 20, 30, 100),
         Some(48.0)
+    );
+}
+
+#[test]
+fn cross_page_selection_autoscroll_and_shift_click_extend() {
+    // Inside pane: middle of top row, mid pane, middle of bottom row do not auto-scroll.
+    assert_eq!(
+        selection_autoscroll_lines(200.0, 4.0, 580.0, 600.0, 20.0, 2.0),
+        0
+    );
+    assert_eq!(
+        selection_autoscroll_lines(570.0, 4.0, 580.0, 600.0, 20.0, 2.0),
+        0
+    );
+    assert_eq!(
+        selection_autoscroll_lines(14.0, 4.0, 580.0, 600.0, 20.0, 2.0),
+        0
+    );
+
+    // Bottom blank strip and overshoot below window scroll down (negative), clamped to -8.
+    assert_eq!(
+        selection_autoscroll_lines(585.0, 4.0, 580.0, 600.0, 20.0, 2.0),
+        -1
+    );
+    let far_down = selection_autoscroll_lines(700.0, 4.0, 580.0, 600.0, 20.0, 2.0);
+    assert!((-8..-1).contains(&far_down), "far_down={far_down}");
+    assert_eq!(
+        selection_autoscroll_lines(2000.0, 4.0, 580.0, 600.0, 20.0, 2.0),
+        -8
+    );
+
+    // Zero-padding maximized window triggers in outermost edge strip only.
+    assert_eq!(
+        selection_autoscroll_lines(598.0, 0.0, 600.0, 600.0, 20.0, 2.0),
+        -1
+    );
+    assert_eq!(
+        selection_autoscroll_lines(1.0, 0.0, 600.0, 600.0, 20.0, 2.0),
+        1
+    );
+    assert_eq!(
+        selection_autoscroll_lines(12.0, 0.0, 600.0, 600.0, 20.0, 2.0),
+        0
+    );
+    assert_eq!(
+        selection_autoscroll_lines(588.0, 0.0, 600.0, 600.0, 20.0, 2.0),
+        0
+    );
+
+    // Above pane_top scrolls up (positive), clamped to +8.
+    let up = selection_autoscroll_lines(-60.0, 4.0, 580.0, 600.0, 20.0, 2.0);
+    assert!((2..=8).contains(&up), "up={up}");
+    assert_eq!(
+        selection_autoscroll_lines(-2000.0, 4.0, 580.0, 600.0, 20.0, 2.0),
+        8
+    );
+
+    // Shift+Click extends existing selection forward and backward across pages.
+    let anchor = Selection {
+        start_abs_row: 20,
+        start_col: 4,
+        end_abs_row: 20,
+        end_col: 10,
+    };
+    let (fwd, keep_fwd) = apply_selection_click(Some(anchor), true, 1, 120, 15, (0, 0), 79);
+    assert!(keep_fwd);
+    assert_eq!(
+        fwd,
+        Selection {
+            start_abs_row: 20,
+            start_col: 4,
+            end_abs_row: 120,
+            end_col: 15,
+        }
+    );
+    let (bwd, keep_bwd) = apply_selection_click(Some(fwd), true, 1, 2, 1, (0, 0), 79);
+    assert!(keep_bwd);
+    assert_eq!(
+        bwd,
+        Selection {
+            start_abs_row: 20,
+            start_col: 4,
+            end_abs_row: 2,
+            end_col: 1,
+        }
+    );
+
+    // Plain click replaces selection; Shift+Click without existing selection starts fresh.
+    let (reset, keep_reset) = apply_selection_click(Some(fwd), false, 1, 50, 7, (0, 0), 79);
+    assert!(keep_reset);
+    assert_eq!(
+        reset,
+        Selection {
+            start_abs_row: 50,
+            start_col: 7,
+            end_abs_row: 50,
+            end_col: 7,
+        }
+    );
+    let (fresh, keep_fresh) = apply_selection_click(None, true, 1, 30, 3, (0, 0), 79);
+    assert!(keep_fresh);
+    assert_eq!(
+        fresh,
+        Selection {
+            start_abs_row: 30,
+            start_col: 3,
+            end_abs_row: 30,
+            end_col: 3,
+        }
     );
 }

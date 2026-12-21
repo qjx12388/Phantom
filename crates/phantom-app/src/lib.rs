@@ -159,6 +159,79 @@ pub fn next_smooth_scroll_offset(
     Some((current_offset + (actual_delta as f32) * 8.0).clamp(-48.0, 48.0))
 }
 
+/// Computes how many scrollback lines to scroll per tick while drag-selecting near or
+/// beyond the top/bottom edges of the active terminal grid. Positive scrolls up into
+/// scrollback; negative scrolls down toward the live bottom.
+pub fn selection_autoscroll_lines(
+    mouse_y: f32,
+    pane_top: f32,
+    grid_bottom: f32,
+    viewport_h: f32,
+    cell_h: f32,
+    scale: f32,
+) -> isize {
+    if cell_h <= 0.0 || grid_bottom <= pane_top || viewport_h <= 0.0 {
+        return 0;
+    }
+    let edge = (4.0 * scale.max(1.0)).min(cell_h.max(1.0) * 0.35);
+    let top_trigger = pane_top.max(edge);
+    let bottom_trigger = grid_bottom.min(viewport_h - edge);
+    if top_trigger >= bottom_trigger {
+        return 0;
+    }
+    if mouse_y < top_trigger {
+        let overshoot = (top_trigger - mouse_y).max(0.0);
+        (1 + (overshoot / (cell_h.max(8.0) * 1.5)) as isize).min(8)
+    } else if mouse_y >= bottom_trigger {
+        let overshoot = (mouse_y - bottom_trigger).max(0.0);
+        -(1 + (overshoot / (cell_h.max(8.0) * 1.5)) as isize).min(8)
+    } else {
+        0
+    }
+}
+
+/// Applies a left mouse click to terminal selection state. Shift+Click extends an
+/// existing selection across scrollback pages; returns `(selection, keep_selecting)`.
+pub fn apply_selection_click(
+    existing: Option<Selection>,
+    shift_held: bool,
+    click_count: u8,
+    abs_row: usize,
+    col: u16,
+    word_bounds: (u16, u16),
+    max_col: u16,
+) -> (Selection, bool) {
+    if shift_held
+        && click_count == 1
+        && let Some(mut sel) = existing
+    {
+        sel.end_abs_row = abs_row;
+        sel.end_col = col;
+        return (sel, true);
+    }
+    let sel = match click_count {
+        2 => Selection {
+            start_abs_row: abs_row,
+            start_col: word_bounds.0,
+            end_abs_row: abs_row,
+            end_col: word_bounds.1,
+        },
+        3 => Selection {
+            start_abs_row: abs_row,
+            start_col: 0,
+            end_abs_row: abs_row,
+            end_col: max_col,
+        },
+        _ => Selection {
+            start_abs_row: abs_row,
+            start_col: col,
+            end_abs_row: abs_row,
+            end_col: col,
+        },
+    };
+    (sel, click_count == 1)
+}
+
 pub fn select_spawn_command<'a>(
     use_initial_cmd: bool,
     exec_command: Option<&'a str>,
@@ -263,6 +336,7 @@ pub(crate) struct WindowState {
     pub(crate) right_alt_down: bool,
     pub(crate) mouse_pos: (f32, f32),
     pub(crate) selecting: bool,
+    pub(crate) next_selection_autoscroll_at: Option<Instant>,
     pub(crate) dragging_sash: Option<usize>,
     pub(crate) dragging_scrollbar: Option<PaneId>,
     pub(crate) dragging_overlay_scrollbar: bool,
@@ -645,6 +719,7 @@ impl PhantomApp {
             right_alt_down: false,
             mouse_pos: (0.0, 0.0),
             selecting: false,
+            next_selection_autoscroll_at: None,
             dragging_sash: None,
             dragging_scrollbar: None,
             dragging_overlay_scrollbar: false,
@@ -3554,7 +3629,7 @@ impl PhantomApp {
         if let Some(ws) = self.windows.get_mut(&win_id)
             && let Some(pane) = ws.panes.get_mut(&pane_id)
         {
-            if self.config.scroll_to_bottom_on_output {
+            if self.config.scroll_to_bottom_on_output && !ws.selecting {
                 pane.terminal.viewport_scroll = 0;
             }
             if let Some((_, bytes)) = pane.terminal.pending_clipboard.take() {
@@ -4095,6 +4170,10 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
                         ws.modifiers = ModifiersState::empty();
                         ws.left_alt_down = false;
                         ws.right_alt_down = false;
+                        ws.selecting = false;
+                        ws.next_selection_autoscroll_at = None;
+                        ws.dragging_scrollbar = None;
+                        ws.dragging_overlay_scrollbar = false;
                     }
                     if !f && ws.quick_terminal && self.config.quick_terminal_autohide {
                         hide_quick = true;
@@ -4198,6 +4277,7 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
         let mut animating = false;
         let mut earliest_deadline: Option<Instant> = None;
         let mut due_resize_wins = Vec::new();
+        let mut due_autoscroll_wins = Vec::new();
         for (&wid, ws) in &mut self.windows {
             if let Some(rdl) = ws.pending_resize_sync_at {
                 if now >= rdl {
@@ -4208,6 +4288,20 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
                         earliest_deadline
                             .map(|d| d.min(rdl))
                             .unwrap_or(rdl),
+                    );
+                }
+            }
+            if ws.selecting
+                && ws.focused
+                && let Some(adl) = ws.next_selection_autoscroll_at
+            {
+                if now >= adl {
+                    due_autoscroll_wins.push(wid);
+                } else {
+                    earliest_deadline = Some(
+                        earliest_deadline
+                            .map(|d| d.min(adl))
+                            .unwrap_or(adl),
                     );
                 }
             }
@@ -4248,6 +4342,15 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
         for wid in due_resize_wins {
             self.sync_pane_grid_sizes(wid);
             self.request_redraw_win(wid);
+        }
+        for wid in due_autoscroll_wins {
+            if let Some(next_dl) = self.step_selection_autoscroll(wid, now) {
+                earliest_deadline = Some(
+                    earliest_deadline
+                        .map(|d| d.min(next_dl))
+                        .unwrap_or(next_dl),
+                );
+            }
         }
         if animating {
             let next_tick = now + Duration::from_millis(16);
@@ -4865,6 +4968,27 @@ impl PhantomApp {
                 sel.end_col = col;
                 self.request_redraw_win(win_id);
             }
+            let arm_at = self.active_pane_autoscroll_lines(win_id).and_then(|(pid, lines)| {
+                let pane = self.windows.get(&win_id)?.panes.get(&pid)?;
+                let can_scroll = (lines > 0
+                    && pane.terminal.viewport_scroll < pane.terminal.max_scroll_offset())
+                    || (lines < 0 && pane.terminal.viewport_scroll > 0);
+                if lines != 0 && can_scroll {
+                    Some(Instant::now())
+                } else {
+                    None
+                }
+            });
+            if let Some(ws) = self.windows.get_mut(&win_id) {
+                match arm_at {
+                    Some(now) => {
+                        if ws.next_selection_autoscroll_at.is_none() {
+                            ws.next_selection_autoscroll_at = Some(now);
+                        }
+                    }
+                    None => ws.next_selection_autoscroll_at = None,
+                }
+            }
             return;
         }
 
@@ -4923,6 +5047,7 @@ impl PhantomApp {
                 was_dragging_sash = ws.dragging_sash.take().is_some();
                 ws.dragging_scrollbar = None;
                 ws.dragging_overlay_scrollbar = false;
+                ws.next_selection_autoscroll_at = None;
                 had_reported_press = ws.active_mouse_button.take().is_some();
                 overlay_open = ws.ui.palette.open || ws.ui.switcher.open;
                 std::mem::replace(&mut ws.selecting, false)
@@ -5264,6 +5389,10 @@ impl PhantomApp {
             return;
         }
 
+        let has_existing_sel = self
+            .active_pane_in(win_id)
+            .is_some_and(|p| p.terminal.selection.is_some());
+        let shift_extend = mods.shift_key() && has_existing_sel;
         let interval_ms = if self.config.click_repeat_interval == 0 {
             500
         } else {
@@ -5276,7 +5405,9 @@ impl PhantomApp {
             let within = ws
                 .last_click_time
                 .is_some_and(|t| now.duration_since(t) <= Duration::from_millis(interval_ms));
-            ws.click_count = if near && within {
+            ws.click_count = if shift_extend {
+                1
+            } else if near && within {
                 (ws.click_count % 3) + 1
             } else {
                 1
@@ -5289,35 +5420,30 @@ impl PhantomApp {
         };
 
         let word_chars = self.config.selection_word_chars.clone();
+        let mut keep_selecting = click_count == 1;
         if let Some(pane) = self.active_pane_mut_in(win_id) {
-            let sel = match click_count {
-                2 => {
-                    let line = visible_row_text(&mut pane.terminal, row);
-                    let (s_col, e_col) = word_bounds_at(&line, col as usize, &word_chars);
-                    Selection {
-                        start_abs_row: abs_row,
-                        start_col: s_col,
-                        end_abs_row: abs_row,
-                        end_col: e_col,
-                    }
-                }
-                3 => Selection {
-                    start_abs_row: abs_row,
-                    start_col: 0,
-                    end_abs_row: abs_row,
-                    end_col: pane.terminal.cols().saturating_sub(1),
-                },
-                _ => Selection {
-                    start_abs_row: abs_row,
-                    start_col: col,
-                    end_abs_row: abs_row,
-                    end_col: col,
-                },
+            let word_bounds = if click_count == 2 {
+                let line = visible_row_text(&mut pane.terminal, row);
+                word_bounds_at(&line, col as usize, &word_chars)
+            } else {
+                (col, col)
             };
+            let max_col = pane.terminal.cols().saturating_sub(1);
+            let (sel, next_selecting) = apply_selection_click(
+                pane.terminal.selection,
+                mods.shift_key(),
+                click_count,
+                abs_row,
+                col,
+                word_bounds,
+                max_col,
+            );
             pane.terminal.selection = Some(sel);
+            keep_selecting = next_selecting;
         }
         if let Some(ws) = self.windows.get_mut(&win_id) {
-            ws.selecting = click_count == 1;
+            ws.selecting = keep_selecting;
+            ws.next_selection_autoscroll_at = None;
         }
         self.request_redraw_win(win_id);
     }
@@ -5463,12 +5589,13 @@ impl PhantomApp {
             }
             return;
         }
-        let (mx, my, mods, active_pid) = match self.windows.get(&win_id) {
+        let (mx, my, mods, active_pid, selecting) = match self.windows.get(&win_id) {
             Some(ws) => (
                 ws.mouse_pos.0,
                 ws.mouse_pos.1,
                 ws.modifiers,
                 ws.ui.layout.active_pane(),
+                ws.selecting,
             ),
             None => return,
         };
@@ -5507,6 +5634,7 @@ impl PhantomApp {
                 return;
             }
         }
+        let mut extend_sel = false;
         if let Some(ws) = self.windows.get_mut(&win_id)
             && let Some(pane) = ws.panes.get_mut(&target_pid)
         {
@@ -5514,28 +5642,49 @@ impl PhantomApp {
             let max_scroll = pane.terminal.max_scroll_offset();
             pane.terminal.scroll_viewport(lines);
             let after = pane.terminal.viewport_scroll;
-            let cur_offset = ws.ui.scroll_offset_for(target_pid);
-            if let Some(next_offset) = next_smooth_scroll_offset(
-                cur_offset,
-                self.config.smooth_scroll,
-                before,
-                after,
-                max_scroll,
-            ) {
-                let sp = ws
-                    .ui
-                    .scroll_springs
-                    .entry(target_pid)
-                    .or_insert_with(|| Spring::new(0.0, 28.0));
-                sp.value = next_offset;
-                sp.set_target(0.0);
-                ws.window.request_redraw();
-            } else {
+            if selecting && target_pid == active_pid {
                 let snapped = ws.ui.snap_scroll_spring(target_pid);
-                if after != before || snapped {
+                if after != before {
+                    extend_sel = true;
+                } else if snapped {
                     ws.window.request_redraw();
                 }
+            } else {
+                let cur_offset = ws.ui.scroll_offset_for(target_pid);
+                if let Some(next_offset) = next_smooth_scroll_offset(
+                    cur_offset,
+                    self.config.smooth_scroll,
+                    before,
+                    after,
+                    max_scroll,
+                ) {
+                    let sp = ws
+                        .ui
+                        .scroll_springs
+                        .entry(target_pid)
+                        .or_insert_with(|| Spring::new(0.0, 28.0));
+                    sp.value = next_offset;
+                    sp.set_target(0.0);
+                    ws.window.request_redraw();
+                } else {
+                    let snapped = ws.ui.snap_scroll_spring(target_pid);
+                    if after != before || snapped {
+                        ws.window.request_redraw();
+                    }
+                }
             }
+        }
+        if extend_sel {
+            if let Some((col, _, abs_row)) =
+                self.hit_test_cell_in_pane(win_id, target_pid, mx, my, true)
+                && let Some(ws) = self.windows.get_mut(&win_id)
+                && let Some(pane) = ws.panes.get_mut(&target_pid)
+                && let Some(sel) = &mut pane.terminal.selection
+            {
+                sel.end_abs_row = abs_row;
+                sel.end_col = col;
+            }
+            self.request_redraw_win(win_id);
         }
     }
 
@@ -5800,6 +5949,98 @@ impl PhantomApp {
             .viewport_base_abs_row()
             .saturating_sub(pane.terminal.viewport_scroll);
         Some((col, row, base + row as usize))
+    }
+
+    fn active_pane_autoscroll_lines(&self, win_id: WindowId) -> Option<(PaneId, isize)> {
+        let ws = self.windows.get(&win_id)?;
+        let r = ws.renderer.as_ref()?;
+        let (vw, vh) = r.viewport_size();
+        let scale = ws.window.scale_factor() as f32;
+        let metrics = r.atlas.metrics();
+        let dl = ws.ui.build_draw_list_ex(
+            vw as f32,
+            vh as f32,
+            scale,
+            &self.config.theme,
+            self.current_padding(),
+            Some((metrics.cell_w, metrics.cell_h)),
+            self.config.window_padding_balance,
+        );
+        let active_pid = ws.ui.layout.active_pane();
+        let vp = dl.pane_viewports.iter().find(|p| p.pane_id == active_pid)?;
+        let pane = ws.panes.get(&active_pid)?;
+        let grid_bottom = (vp.y + pane.terminal.rows() as f32 * metrics.cell_h).min(vp.y + vp.h);
+        let lines = selection_autoscroll_lines(
+            ws.mouse_pos.1,
+            vp.y,
+            grid_bottom,
+            vh as f32,
+            metrics.cell_h,
+            scale,
+        );
+        Some((active_pid, lines))
+    }
+
+    fn step_selection_autoscroll(&mut self, win_id: WindowId, now: Instant) -> Option<Instant> {
+        let (mx, my) = match self.windows.get(&win_id) {
+            Some(ws) if ws.selecting && ws.focused => ws.mouse_pos,
+            Some(_) => {
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    ws.next_selection_autoscroll_at = None;
+                }
+                return None;
+            }
+            None => return None,
+        };
+        let Some((pid, lines)) = self.active_pane_autoscroll_lines(win_id) else {
+            if let Some(ws) = self.windows.get_mut(&win_id) {
+                ws.next_selection_autoscroll_at = None;
+            }
+            return None;
+        };
+        if lines == 0 {
+            if let Some(ws) = self.windows.get_mut(&win_id) {
+                ws.next_selection_autoscroll_at = None;
+            }
+            return None;
+        }
+        let (scrolled, snapped) = if let Some(ws) = self.windows.get_mut(&win_id)
+            && let Some(pane) = ws.panes.get_mut(&pid)
+        {
+            let before = pane.terminal.viewport_scroll;
+            pane.terminal.scroll_viewport(lines);
+            let after = pane.terminal.viewport_scroll;
+            let snapped = ws.ui.snap_scroll_spring(pid);
+            (after != before, snapped)
+        } else {
+            return None;
+        };
+        let mut sel_changed = false;
+        if let Some((col, _, abs_row)) = self.hit_test_cell_in_pane(win_id, pid, mx, my, true)
+            && let Some(ws) = self.windows.get_mut(&win_id)
+            && let Some(pane) = ws.panes.get_mut(&pid)
+            && let Some(sel) = &mut pane.terminal.selection
+        {
+            sel_changed = sel.end_abs_row != abs_row || sel.end_col != col;
+            sel.end_abs_row = abs_row;
+            sel.end_col = col;
+        }
+        if scrolled {
+            let next = now + Duration::from_millis(35);
+            if let Some(ws) = self.windows.get_mut(&win_id) {
+                ws.next_selection_autoscroll_at = Some(next);
+                ws.window.request_redraw();
+            }
+            Some(next)
+        } else {
+            if let Some(ws) = self.windows.get_mut(&win_id) {
+                ws.next_selection_autoscroll_at = None;
+                if snapped || sel_changed {
+                    ws.window.request_redraw();
+                }
+            }
+            None
+        }
     }
 
     fn hit_test_cell(
