@@ -1310,3 +1310,29 @@ fn macos_explicit_sf_mono_still_resolves_with_weights() {
         assert!(g.w > 0 && g.h > 0, "empty glyph for {ch}");
     }
 }
+
+#[test]
+fn available_font_families_and_fractional_reconfigure() {
+    let mut atlas = GlyphAtlas::new("", 13.0, 1.0);
+    let families = atlas.available_font_families();
+    let jb = families
+        .iter()
+        .find(|f| f.name == "JetBrains Mono")
+        .expect("bundled JetBrains Mono must be listed");
+    assert!(jb.monospaced);
+    assert!(
+        families.iter().all(|f| !f.name.starts_with('.')),
+        "dot-prefixed internal fonts should be excluded"
+    );
+    // Monospace entries come before proportional entries.
+    if let Some(first_prop) = families.iter().position(|f| !f.monospaced) {
+        assert!(
+            families[first_prop..].iter().all(|f| !f.monospaced),
+            "monospace fonts must sort before proportional fonts"
+        );
+    }
+
+    assert!(atlas.reconfigure("JetBrains Mono", 13.2, 1.0));
+    assert!(!atlas.reconfigure("JetBrains Mono", 13.2, 1.0));
+    assert!(atlas.reconfigure("Menlo", 13.2, 1.0));
+}

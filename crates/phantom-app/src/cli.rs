@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use phantom_config::Config;
 use phantom_config::ghostty::{
@@ -671,70 +671,10 @@ fn list_system_fonts() -> Vec<String> {
     set.insert(phantom_gpu::atlas::DEFAULT_BUNDLED_FONT_FAMILY.to_owned());
     set.insert("Symbols Nerd Font".to_owned());
     set.insert(phantom_gpu::atlas::BUNDLED_SYMBOLS_FONT_FAMILY.to_owned());
-    #[cfg(target_os = "linux")]
-    if let Ok(output) = std::process::Command::new("fc-list")
-        .args([":", "family"])
-        .output()
-        && output.status.success()
-    {
-        for line in String::from_utf8_lossy(&output.stdout).lines() {
-            for fam in line.split(',') {
-                let name = fam.trim();
-                if !name.is_empty() {
-                    set.insert(name.to_owned());
-                }
-            }
-        }
-    }
-    if set.is_empty() {
-        let mut dirs_to_scan: Vec<PathBuf> = Vec::new();
-        #[cfg(target_os = "macos")]
-        {
-            dirs_to_scan.push(PathBuf::from("/System/Library/Fonts"));
-            dirs_to_scan.push(PathBuf::from("/Library/Fonts"));
-            if let Some(h) = dirs::home_dir() {
-                dirs_to_scan.push(h.join("Library/Fonts"));
-            }
-        }
-        #[cfg(target_os = "linux")]
-        {
-            dirs_to_scan.push(PathBuf::from("/usr/share/fonts"));
-            dirs_to_scan.push(PathBuf::from("/usr/local/share/fonts"));
-            if let Some(h) = dirs::home_dir() {
-                dirs_to_scan.push(h.join(".local/share/fonts"));
-            }
-        }
-        for dir in dirs_to_scan {
-            scan_font_dir(&dir, &mut set, 0);
-        }
+    for info in phantom_gpu::atlas::list_available_font_families() {
+        set.insert(info.name);
     }
     set.into_iter().collect()
-}
-
-fn scan_font_dir(dir: &Path, out: &mut BTreeSet<String>, depth: usize) {
-    if depth > 3 {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            scan_font_dir(&path, out, depth + 1);
-        } else if let Some(ext) = path.extension().and_then(|s| s.to_str())
-            && matches!(
-                ext.to_ascii_lowercase().as_str(),
-                "ttf" | "otf" | "ttc" | "otc"
-            )
-            && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-        {
-            let name = stem.split('-').next().unwrap_or(stem).trim();
-            if !name.is_empty() {
-                out.insert(name.to_owned());
-            }
-        }
-    }
 }
 
 fn join_command_args(args: &[String]) -> String {

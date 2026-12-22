@@ -862,3 +862,19 @@ fn cross_page_selection_autoscroll_and_shift_click_extend() {
         }
     );
 }
+
+#[test]
+fn cli_list_fonts_includes_bundled_and_system_fonts() {
+    match run_cli_args(&args(&["+list-fonts"])) {
+        CliOutcome::Exit { code, stdout, .. } => {
+            assert_eq!(code, 0);
+            let lines: Vec<&str> = stdout.lines().filter(|l| !l.is_empty()).collect();
+            assert!(lines.contains(&"JetBrains Mono"));
+            assert!(
+                lines.len() > 3,
+                "expected bundled + system fonts, got {lines:?}"
+            );
+        }
+        other => panic!("expected Exit outcome, got {other:?}"),
+    }
+}

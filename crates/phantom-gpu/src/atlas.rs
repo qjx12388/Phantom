@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use cosmic_text::{
     Attrs, Buffer, CacheKey, CacheKeyFlags, Family, FeatureTag, FontFeatures, FontSystem, Metrics,
@@ -27,6 +27,60 @@ fn load_embedded_fonts(font_system: &mut FontSystem) {
     db.load_font_data(EMBEDDED_JETBRAINS_MONO.to_vec());
     db.load_font_data(EMBEDDED_JETBRAINS_MONO_ITALIC.to_vec());
     db.load_font_data(EMBEDDED_SYMBOLS_NERD_FONT.to_vec());
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontFamilyInfo {
+    pub name: String,
+    pub monospaced: bool,
+}
+
+fn collect_font_families(font_system: &FontSystem) -> Vec<FontFamilyInfo> {
+    let mut map: BTreeMap<String, bool> = BTreeMap::new();
+    for face in font_system.db().faces() {
+        for (raw_name, _) in &face.families {
+            let name = raw_name.trim();
+            if name.is_empty() {
+                continue;
+            }
+            #[cfg(target_os = "macos")]
+            let (display_name, force_mono) = if name.eq_ignore_ascii_case(".SF NS Mono") {
+                ("SF Mono", true)
+            } else {
+                (name, false)
+            };
+            #[cfg(not(target_os = "macos"))]
+            let (display_name, force_mono) = (name, false);
+            if display_name.starts_with('.') {
+                continue;
+            }
+            let known_mono = force_mono
+                || display_name.eq_ignore_ascii_case(DEFAULT_BUNDLED_FONT_FAMILY)
+                || display_name.eq_ignore_ascii_case(BUNDLED_SYMBOLS_FONT_FAMILY)
+                || display_name.eq_ignore_ascii_case("SF Mono")
+                || display_name.eq_ignore_ascii_case("Menlo")
+                || display_name.eq_ignore_ascii_case("Monaco");
+            let entry = map.entry(display_name.to_owned()).or_insert(false);
+            *entry |= face.monospaced || known_mono;
+        }
+    }
+    let mut list: Vec<FontFamilyInfo> = map
+        .into_iter()
+        .map(|(name, monospaced)| FontFamilyInfo { name, monospaced })
+        .collect();
+    list.sort_by(|a, b| {
+        b.monospaced
+            .cmp(&a.monospaced)
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+    });
+    list
+}
+
+/// Enumerates bundled and installed font families (monospace first, sorted alphabetically).
+pub fn list_available_font_families() -> Vec<FontFamilyInfo> {
+    let mut font_system = FontSystem::new();
+    load_embedded_fonts(&mut font_system);
+    collect_font_families(&font_system)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -232,6 +286,10 @@ impl GlyphAtlas {
         &self.font_family
     }
 
+    pub fn available_font_families(&self) -> Vec<FontFamilyInfo> {
+        collect_font_families(&self.font_system)
+    }
+
     pub fn ligatures_enabled(&self) -> bool {
         self.ligatures
     }
@@ -298,7 +356,7 @@ impl GlyphAtlas {
         let resolved_family = resolve_monospace_family(&self.font_system, font_family);
         let new_px = (font_size_pt * scale_factor).max(8.0);
         if self.font_family == resolved_family
-            && (self.font_size_px - new_px).abs() < 0.25
+            && (self.font_size_px - new_px).abs() < 0.05
             && (self.scale_factor - scale_factor).abs() < 0.01
         {
             return false;
