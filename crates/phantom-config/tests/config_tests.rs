@@ -1119,3 +1119,72 @@ fn quit_after_last_window_closed_defaults_true_and_allows_false_override() {
     let legacy: Config = toml::from_str("font_size = 14.0\n").unwrap();
     assert!(legacy.quit_after_last_window_closed);
 }
+
+#[test]
+fn persist_font_settings_updates_ghostty_and_toml_cleanly() {
+    let dir = std::env::temp_dir().join(format!(
+        "phantom-persist-font-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+
+    // 1. Ghostty-syntax: create, update preserving comments/other keys/fallbacks, reset layering.
+    let base_ghostty = dir.join("ghostty-base");
+    std::fs::write(&base_ghostty, "font-family = Menlo\ntheme = TokyoNight Night\n").unwrap();
+
+    let phantom_cfg = dir.join("config");
+    Config::persist_font_settings(&phantom_cfg, Some("Fira Code"), Some(14.5)).unwrap();
+    let created = std::fs::read_to_string(&phantom_cfg).unwrap();
+    assert_eq!(created, "font-family = Fira Code\nfont-size = 14.5\n");
+
+    std::fs::write(
+        &phantom_cfg,
+        "# user comment\ntheme = nord\nfont-family = \nfont-family = Menlo\nfont-family = Symbols Nerd Font Mono\nfont-size = 12\nfont-size = 13\n",
+    )
+    .unwrap();
+    Config::persist_font_settings(&phantom_cfg, Some("SF Mono"), Some(15.0)).unwrap();
+    let updated = std::fs::read_to_string(&phantom_cfg).unwrap();
+    assert!(updated.contains("# user comment\n"));
+    assert!(updated.contains("theme = nord\n"));
+    assert!(updated.contains("font-family = SF Mono\n"));
+    assert!(updated.contains("font-family = Symbols Nerd Font Mono\n"));
+    assert!(!updated.contains("font-family = Menlo\n"));
+    assert_eq!(updated.matches("font-size = 15\n").count(), 1);
+    assert!(!updated.contains("font-size = 12"));
+
+    // Resetting font-family emits empty override and clears fallbacks, overriding base config.
+    Config::persist_font_settings(&phantom_cfg, Some(""), None).unwrap();
+    let reset_raw = std::fs::read_to_string(&phantom_cfg).unwrap();
+    assert_eq!(reset_raw.matches("font-family =").count(), 1);
+    assert!(!reset_raw.contains("Symbols Nerd Font Mono"));
+    let layered = Config::load_from_layered_paths(&[base_ghostty, phantom_cfg]);
+    assert_eq!(layered.font_family, "");
+    assert!(layered.font_family_fallbacks.is_empty());
+    assert_eq!(layered.font_size, 15.0);
+    assert_eq!(layered.theme.name, "nord");
+
+    // 2. TOML: update top-level keys before [theme], preserving comments and tables.
+    let toml_path = dir.join("config.toml");
+    std::fs::write(
+        &toml_path,
+        "# top comment\nfont_size = 12.0\n\n[theme]\nname = \"catppuccin-mocha\"\n",
+    )
+    .unwrap();
+    Config::persist_font_settings(&toml_path, Some("JetBrains \"Mono\""), Some(14.0)).unwrap();
+    let cfg_int = Config::load_from_path(&toml_path).unwrap();
+    assert_eq!(cfg_int.font_family, "JetBrains \"Mono\"");
+    assert_eq!(cfg_int.font_size, 14.0);
+    assert_eq!(cfg_int.theme.name, "catppuccin-mocha");
+
+    Config::persist_font_settings(&toml_path, Some("Menlo"), Some(13.5)).unwrap();
+    let cfg_frac = Config::load_from_path(&toml_path).unwrap();
+    assert_eq!(cfg_frac.font_family, "Menlo");
+    assert_eq!(cfg_frac.font_size, 13.5);
+    assert!(std::fs::read_to_string(&toml_path).unwrap().contains("# top comment\n"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

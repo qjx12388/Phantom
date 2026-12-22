@@ -627,6 +627,197 @@ impl Config {
         toml_path
     }
 
+    /// Formats a font size cleanly (`13`, `13.5`, `14.25`).
+    pub fn format_font_size(size: f32) -> String {
+        if (size - size.round()).abs() < 0.005 {
+            format!("{}", size.round() as i32)
+        } else {
+            let s = format!("{size:.2}");
+            s.trim_end_matches('0').trim_end_matches('.').to_owned()
+        }
+    }
+
+    /// Resolves the Phantom-owned configuration file to write interactive setting changes to.
+    /// Never targets Ghostty's `com.mitchellh.ghostty/config`, so Ghostty layering stays intact.
+    pub fn resolve_writable_config_path(explicit_path: Option<&Path>) -> PathBuf {
+        if let Some(p) = explicit_path {
+            return p.to_path_buf();
+        }
+        let toml_path = Self::default_config_path();
+        if toml_path.exists() {
+            return toml_path;
+        }
+        for candidate in Self::phantom_ghostty_config_paths().into_iter().rev() {
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+        if let Some(app_cfg) = dirs::config_dir() {
+            return app_cfg.join("phantom").join("config");
+        }
+        let xdg_base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|h| h.join(".config")));
+        if let Some(base) = xdg_base {
+            return base.join("phantom").join("config");
+        }
+        PathBuf::from("phantom").join("config")
+    }
+
+    /// Surgically persists `font-family` and/or `font-size` in either Ghostty `key = value`
+    /// format or TOML format while preserving comments and unrelated settings.
+    pub fn persist_font_settings(
+        path: &Path,
+        font_family: Option<&str>,
+        font_size: Option<f32>,
+    ) -> Result<(), String> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let raw = if path.exists() {
+            std::fs::read_to_string(path).map_err(|e| e.to_string())?
+        } else {
+            String::new()
+        };
+        let is_toml_ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("toml"));
+        let has_toml_section = raw.lines().any(|l| {
+            let t = l.trim();
+            t.starts_with('[') && t.ends_with(']')
+        });
+        let is_toml = is_toml_ext || (has_toml_section && !ghostty::looks_like_ghostty_config(&raw));
+
+        let mut lines: Vec<String> = raw.lines().map(str::to_owned).collect();
+
+        if is_toml {
+            let update_toml_key = |lines: &mut Vec<String>, key: &str, value: &str| {
+                let first_section = lines
+                    .iter()
+                    .position(|l| l.trim().starts_with('['));
+                let search_end = first_section.unwrap_or(lines.len());
+                let new_line = format!("{key} = {value}");
+                if let Some(idx) = lines[..search_end].iter().position(|l| {
+                    let t = l.trim();
+                    if t.is_empty() || t.starts_with('#') {
+                        return false;
+                    }
+                    t.split_once('=').is_some_and(|(k, _)| k.trim() == key)
+                }) {
+                    lines[idx] = new_line;
+                } else if let Some(sec_idx) = first_section {
+                    lines.insert(sec_idx, new_line);
+                } else {
+                    lines.push(new_line);
+                }
+            };
+            if let Some(fam) = font_family {
+                let encoded = toml::Value::String(fam.trim().to_owned()).to_string();
+                update_toml_key(&mut lines, "font_family", &encoded);
+            }
+            if let Some(sz) = font_size {
+                let clamped = sz.clamp(6.0, 96.0);
+                // toml 0.8 + serde rejects bare integers for f32 fields, so always include a decimal.
+                let encoded = if (clamped - clamped.round()).abs() < 0.005 {
+                    format!("{:.1}", clamped.round())
+                } else {
+                    Self::format_font_size(clamped)
+                };
+                update_toml_key(&mut lines, "font_size", &encoded);
+            }
+        } else {
+            fn ghostty_kv(line: &str) -> Option<(&str, &str)> {
+                let t = line.trim();
+                if t.is_empty() || t.starts_with('#') {
+                    return None;
+                }
+                t.split_once('=').map(|(k, v)| (k.trim(), v.trim()))
+            }
+
+            if let Some(fam) = font_family {
+                let trimmed = fam.trim();
+                if trimmed.is_empty() {
+                    let mut kept_first = false;
+                    lines.retain_mut(|line| {
+                        if ghostty_kv(line).is_some_and(|(k, _)| k == "font-family") {
+                            if !kept_first {
+                                *line = "font-family =".to_owned();
+                                kept_first = true;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            true
+                        }
+                    });
+                    if !kept_first {
+                        lines.push("font-family =".to_owned());
+                    }
+                } else {
+                    let replacement = format!("font-family = {trimmed}");
+                    let first_non_empty = lines.iter().position(|line| {
+                        ghostty_kv(line)
+                            .is_some_and(|(k, v)| k == "font-family" && !v.is_empty())
+                    });
+                    if let Some(idx) = first_non_empty {
+                        lines[idx] = replacement;
+                    } else {
+                        let mut replaced_empty = false;
+                        lines.retain_mut(|line| {
+                            if ghostty_kv(line).is_some_and(|(k, _)| k == "font-family") {
+                                if !replaced_empty {
+                                    *line = replacement.clone();
+                                    replaced_empty = true;
+                                    true
+                                } else {
+                                    false
+                                }
+                            } else {
+                                true
+                            }
+                        });
+                        if !replaced_empty {
+                            lines.push(replacement);
+                        }
+                    }
+                }
+            }
+
+            if let Some(sz) = font_size {
+                let clamped = sz.clamp(6.0, 96.0);
+                let replacement = format!("font-size = {}", Self::format_font_size(clamped));
+                let mut kept_first = false;
+                lines.retain_mut(|line| {
+                    if ghostty_kv(line).is_some_and(|(k, _)| k == "font-size") {
+                        if !kept_first {
+                            *line = replacement.clone();
+                            kept_first = true;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        true
+                    }
+                });
+                if !kept_first {
+                    lines.push(replacement);
+                }
+            }
+        }
+
+        let mut out = lines.join("\n");
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        std::fs::write(path, out).map_err(|e| e.to_string())
+    }
+
     /// Loads a sequence of Ghostty-syntax configuration files in lowest-to-highest precedence order,
     /// discarding all lower-precedence files whenever a higher-precedence file sets
     /// `config-default-files = false`.
