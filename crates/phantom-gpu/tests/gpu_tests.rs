@@ -1185,6 +1185,86 @@ fn macos_pingfang_cjk_regular_and_bold_and_coretext_smoothing() {
     );
 }
 
+#[test]
+fn default_fonts_align_with_ghostty_across_scenarios() {
+    let mut atlas = GlyphAtlas::new("", 13.0, 1.0);
+    assert_eq!(atlas.font_family(), "JetBrains Mono");
+
+    let sample_sum =
+        |atlas: &mut GlyphAtlas, bold: bool, italic: bool| -> (phantom_gpu::AtlasGlyph, u64) {
+            atlas.pending_uploads.clear();
+            let g = atlas
+                .get_ascii(b'E', bold, italic)
+                .unwrap_or_else(|| panic!("missing JetBrains Mono 'E' (bold={bold}, italic={italic})"));
+            assert!(g.w > 0 && g.h > 0);
+            let sum: u64 = atlas
+                .pending_uploads
+                .last()
+                .expect("expected upload for uncached glyph")
+                .data
+                .iter()
+                .map(|&v| v as u64)
+                .sum();
+            (g, sum)
+        };
+
+    let (_, reg_sum) = sample_sum(&mut atlas, false, false);
+    let (_, bold_sum) = sample_sum(&mut atlas, true, false);
+    let (_, _ital_sum) = sample_sum(&mut atlas, false, true);
+    let (_, _bi_sum) = sample_sum(&mut atlas, true, true);
+    assert!(
+        bold_sum > reg_sum,
+        "expected JetBrains Mono Bold coverage ({bold_sum}) > Regular ({reg_sum})"
+    );
+
+    // JetBrains Mono ligatures shape cleanly.
+    let arrow = atlas.shape_run("->", 2, false, false);
+    assert_eq!(arrow.len(), 2);
+    assert!(arrow.iter().any(Option::is_some));
+    let eq3 = atlas.shape_run("===", 3, false, false);
+    assert_eq!(eq3.len(), 3);
+    assert!(eq3.iter().all(Option::is_some));
+
+    // Built-in Nerd Font symbols render on both default JetBrains Mono and explicit Menlo.
+    let icons = ['\u{e0a0}', '\u{f07b}', '\u{e7a8}', '\u{f179}'];
+    for ic in icons {
+        let g = atlas
+            .get_char(ic, false, false, None)
+            .unwrap_or_else(|| panic!("missing Nerd Font icon U+{:04X} on default atlas", ic as u32));
+        assert!(!g.is_color && g.w > 0 && g.h > 0);
+    }
+    let mut menlo = GlyphAtlas::new("Menlo", 13.0, 1.0);
+    for ic in icons {
+        let g = menlo
+            .get_char(ic, false, false, None)
+            .unwrap_or_else(|| panic!("missing Nerd Font icon U+{:04X} on Menlo", ic as u32));
+        assert!(!g.is_color && g.w > 0 && g.h > 0);
+    }
+
+    // "Symbols Nerd Font" alias resolves cleanly in fallbacks/codepoint maps.
+    let mut aliased = GlyphAtlas::new("", 13.0, 1.0);
+    let alias_opts = RenderStyleOptions {
+        font_family_fallbacks: vec!["Symbols Nerd Font".into()],
+        font_codepoint_map: vec![(0xE000, 0xF8FF, "Symbols Nerd Font".into())],
+        ..Default::default()
+    };
+    assert!(aliased.apply_style_options(&alias_opts));
+    let g_alias = aliased.get_char('\u{e7a8}', false, false, None).unwrap();
+    assert!(!g_alias.is_color && g_alias.w > 0 && g_alias.h > 0);
+
+    // font-style-bold/italic = false disables bold/italic styling.
+    let mut no_style = GlyphAtlas::new("", 13.0, 1.0);
+    let disable_opts = RenderStyleOptions {
+        disable_bold: true,
+        disable_italic: true,
+        ..Default::default()
+    };
+    assert!(no_style.apply_style_options(&disable_opts));
+    let reg = no_style.get_ascii(b'E', false, false).unwrap();
+    assert_eq!(no_style.get_ascii(b'E', true, false), Some(reg));
+    assert_eq!(no_style.get_ascii(b'E', false, true), Some(reg));
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_explicit_sf_mono_still_resolves_with_weights() {
@@ -1226,7 +1306,7 @@ fn macos_explicit_sf_mono_still_resolves_with_weights() {
     for ch in ['⌘', '⇧', '⌥', '⌃', '↩', '⌫', '↑', '↓'] {
         let g = hi_dpi
             .get_char(ch, false, false, Some(25.0))
-            .unwrap_or_else(|| panic!("missing macOS shortcut symbol glyph: {ch}"));
+            .unwrap_or_else(|| panic!("missing macOS shortcut symbol glyph on JetBrains Mono: {ch}"));
         assert!(g.w > 0 && g.h > 0, "empty glyph for {ch}");
     }
 }

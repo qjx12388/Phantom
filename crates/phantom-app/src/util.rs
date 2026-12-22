@@ -307,6 +307,12 @@ pub fn build_render_style_options(
         font_family_bold: cfg.font_family_bold.clone(),
         font_family_italic: cfg.font_family_italic.clone(),
         font_family_bold_italic: cfg.font_family_bold_italic.clone(),
+        disable_bold: cfg.font_style_bold.trim().eq_ignore_ascii_case("false"),
+        disable_italic: cfg.font_style_italic.trim().eq_ignore_ascii_case("false"),
+        disable_bold_italic: cfg
+            .font_style_bold_italic
+            .trim()
+            .eq_ignore_ascii_case("false"),
         font_codepoint_map: parse_codepoint_map(&cfg.font_codepoint_map),
         background_opacity_cells: cfg.background_opacity_cells,
         alpha_blending_linear: cfg.alpha_blending.trim().to_ascii_lowercase().starts_with("linear"),

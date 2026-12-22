@@ -521,7 +521,7 @@ fn handle_plus_command(
                 }
             }
             let family = if cfg.font_family.is_empty() {
-                "system monospace default".to_owned()
+                phantom_gpu::atlas::DEFAULT_BUNDLED_FONT_FAMILY.to_owned()
             } else {
                 cfg.font_family.clone()
             };
@@ -668,6 +668,9 @@ fn append_docs(raw: &str) -> String {
 
 fn list_system_fonts() -> Vec<String> {
     let mut set = BTreeSet::new();
+    set.insert(phantom_gpu::atlas::DEFAULT_BUNDLED_FONT_FAMILY.to_owned());
+    set.insert("Symbols Nerd Font".to_owned());
+    set.insert(phantom_gpu::atlas::BUNDLED_SYMBOLS_FONT_FAMILY.to_owned());
     #[cfg(target_os = "linux")]
     if let Ok(output) = std::process::Command::new("fc-list")
         .args([":", "family"])

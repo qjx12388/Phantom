@@ -12,6 +12,22 @@ use crate::style::RenderStyleOptions;
 
 pub const INITIAL_ATLAS_SIZE: u32 = 512;
 pub const MAX_ATLAS_SIZE: u32 = 2048;
+pub const DEFAULT_BUNDLED_FONT_FAMILY: &str = "JetBrains Mono";
+pub const BUNDLED_SYMBOLS_FONT_FAMILY: &str = "Symbols Nerd Font Mono";
+
+const EMBEDDED_JETBRAINS_MONO: &[u8] =
+    include_bytes!("../../../assets/fonts/JetBrainsMono[wght].ttf");
+const EMBEDDED_JETBRAINS_MONO_ITALIC: &[u8] =
+    include_bytes!("../../../assets/fonts/JetBrainsMono-Italic[wght].ttf");
+const EMBEDDED_SYMBOLS_NERD_FONT: &[u8] =
+    include_bytes!("../../../assets/fonts/SymbolsNerdFontMono-Regular.ttf");
+
+fn load_embedded_fonts(font_system: &mut FontSystem) {
+    let db = font_system.db_mut();
+    db.load_font_data(EMBEDDED_JETBRAINS_MONO.to_vec());
+    db.load_font_data(EMBEDDED_JETBRAINS_MONO_ITALIC.to_vec());
+    db.load_font_data(EMBEDDED_SYMBOLS_NERD_FONT.to_vec());
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AtlasGlyph {
@@ -125,6 +141,11 @@ pub struct GlyphAtlas {
     font_thicken: bool,
     font_thicken_strength: u8,
     box_thickness_adjust: f32,
+    disable_bold: bool,
+    disable_italic: bool,
+    disable_bold_italic: bool,
+    symbols_family: Option<String>,
+    emoji_family: Option<String>,
     cjk_family: Option<String>,
     primary_has_cjk: bool,
     font_size_px: f32,
@@ -146,7 +167,10 @@ pub struct GlyphAtlas {
 impl GlyphAtlas {
     pub fn new(font_family: &str, font_size_pt: f32, scale_factor: f32) -> Self {
         let mut font_system = FontSystem::new();
+        load_embedded_fonts(&mut font_system);
         let resolved_family = resolve_monospace_family(&font_system, font_family);
+        let symbols_family = resolve_symbols_family(&font_system);
+        let emoji_family = resolve_emoji_family(&font_system);
         let cjk_family = resolve_cjk_family(&font_system);
         let swash_cache = SwashCache::new();
         let font_size_px = (font_size_pt * scale_factor).max(8.0);
@@ -176,6 +200,11 @@ impl GlyphAtlas {
             font_thicken: false,
             font_thicken_strength: 255,
             box_thickness_adjust: 0.0,
+            disable_bold: false,
+            disable_italic: false,
+            disable_bold_italic: false,
+            symbols_family,
+            emoji_family,
             cjk_family,
             primary_has_cjk,
             font_size_px,
@@ -356,7 +385,10 @@ impl GlyphAtlas {
             && self.ligatures == opts.ligatures
             && self.font_thicken == opts.font_thicken
             && self.font_thicken_strength == opts.font_thicken_strength
-            && (self.box_thickness_adjust - opts.adjust_box_thickness).abs() < 0.01;
+            && (self.box_thickness_adjust - opts.adjust_box_thickness).abs() < 0.01
+            && self.disable_bold == opts.disable_bold
+            && self.disable_italic == opts.disable_italic
+            && self.disable_bold_italic == opts.disable_bold_italic;
 
         if unchanged {
             return false;
@@ -373,6 +405,9 @@ impl GlyphAtlas {
         self.font_thicken = opts.font_thicken;
         self.font_thicken_strength = opts.font_thicken_strength;
         self.box_thickness_adjust = opts.adjust_box_thickness;
+        self.disable_bold = opts.disable_bold;
+        self.disable_italic = opts.disable_italic;
+        self.disable_bold_italic = opts.disable_bold_italic;
         self.clear_cache();
         true
     }
@@ -389,9 +424,19 @@ impl GlyphAtlas {
         self.atlas_reset_gen = self.atlas_reset_gen.wrapping_add(1);
     }
 
+    #[inline]
+    fn effective_style(&self, bold: bool, italic: bool) -> (bool, bool) {
+        if bold && italic && self.disable_bold_italic {
+            (false, false)
+        } else {
+            (bold && !self.disable_bold, italic && !self.disable_italic)
+        }
+    }
+
     /// O(1) array lookup for printable ASCII; rasterizes lazily on first miss.
     #[inline]
     pub fn get_ascii(&mut self, byte: u8, bold: bool, italic: bool) -> Option<AtlasGlyph> {
+        let (bold, italic) = self.effective_style(bold, italic);
         if !(0x21..=0x7E).contains(&byte) {
             return None;
         }
@@ -412,6 +457,7 @@ impl GlyphAtlas {
         italic: bool,
         custom_px: Option<f32>,
     ) -> Option<AtlasGlyph> {
+        let (bold, italic) = self.effective_style(bold, italic);
         if custom_px.is_none() && ch.is_ascii() {
             return self.get_ascii(ch as u8, bold, italic);
         }
@@ -447,6 +493,7 @@ impl GlyphAtlas {
         bold: bool,
         italic: bool,
     ) -> Vec<Option<AtlasGlyph>> {
+        let (bold, italic) = self.effective_style(bold, italic);
         if text.is_empty() || cell_count == 0 {
             return Vec::new();
         }
@@ -473,6 +520,7 @@ impl GlyphAtlas {
         bold: bool,
         italic: bool,
     ) -> Option<AtlasGlyph> {
+        let (bold, italic) = self.effective_style(bold, italic);
         let span_cols = span_cols.max(1);
         if cluster.is_empty() {
             return None;
@@ -574,6 +622,21 @@ impl GlyphAtlas {
             if family_supports_char(&mut self.font_system, &fb, ch, px) {
                 return fb;
             }
+        }
+
+        if is_emoji_codepoint(ch)
+            && let Some(emoji) = self.emoji_family.clone()
+            && family_supports_char(&mut self.font_system, &emoji, ch, px)
+        {
+            return emoji;
+        }
+
+        if !is_cjk_char(ch)
+            && !is_emoji_codepoint(ch)
+            && let Some(symbols) = self.symbols_family.clone()
+            && family_supports_char(&mut self.font_system, &symbols, ch, px)
+        {
+            return symbols;
         }
 
         if is_cjk_char(ch)
@@ -1559,6 +1622,14 @@ fn resolve_existing_family(font_system: &FontSystem, requested: &str) -> Option<
     {
         return Some(".SF NS Mono".to_owned());
     }
+    if trimmed.eq_ignore_ascii_case("Symbols Nerd Font") && has_family(BUNDLED_SYMBOLS_FONT_FAMILY)
+    {
+        return Some(BUNDLED_SYMBOLS_FONT_FAMILY.to_owned());
+    }
+    if trimmed.eq_ignore_ascii_case(BUNDLED_SYMBOLS_FONT_FAMILY) && has_family("Symbols Nerd Font")
+    {
+        return Some("Symbols Nerd Font".to_owned());
+    }
     None
 }
 
@@ -1566,21 +1637,52 @@ fn resolve_monospace_family(font_system: &FontSystem, requested: &str) -> String
     if let Some(found) = resolve_existing_family(font_system, requested) {
         return found;
     }
-    for fallback in [
-        "JetBrainsMono Nerd Font",
+    const FALLBACKS: &[&str] = &[
         "JetBrains Mono",
+        "JetBrainsMono Nerd Font",
         "SF Mono",
+        ".SF NS Mono",
         "Menlo",
         "Monaco",
         "DejaVu Sans Mono",
         "Liberation Mono",
         "Consolas",
-    ] {
+    ];
+    for fallback in FALLBACKS {
         if let Some(found) = resolve_existing_family(font_system, fallback) {
             return found;
         }
     }
     String::new()
+}
+
+#[inline]
+fn is_emoji_codepoint(ch: char) -> bool {
+    matches!(ch as u32, 0x1F000..=0x1FAFF)
+}
+
+fn resolve_symbols_family(font_system: &FontSystem) -> Option<String> {
+    for name in [BUNDLED_SYMBOLS_FONT_FAMILY, "Symbols Nerd Font"] {
+        if let Some(found) = resolve_existing_family(font_system, name) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn resolve_emoji_family(font_system: &FontSystem) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    const CANDIDATES: &[&str] = &["Apple Color Emoji"];
+    #[cfg(target_os = "windows")]
+    const CANDIDATES: &[&str] = &["Segoe UI Emoji", "Noto Color Emoji"];
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    const CANDIDATES: &[&str] = &["Noto Color Emoji", "Noto Emoji", "Apple Color Emoji"];
+    for name in CANDIDATES {
+        if let Some(found) = resolve_existing_family(font_system, name) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 pub fn is_cjk_char(ch: char) -> bool {
