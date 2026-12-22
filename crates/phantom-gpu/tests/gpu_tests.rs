@@ -1096,7 +1096,12 @@ fn font_blending_and_ui_text_uv_shader_contracts() {
 
 #[test]
 fn non_ligature_operator_run_reuses_cached_single_cell_glyph() {
-    let mut atlas = GlyphAtlas::new("Menlo", 13.0, 1.0);
+    let mut atlas = GlyphAtlas::new("", 13.0, 1.0);
+    let opts = RenderStyleOptions {
+        ligatures: false,
+        ..Default::default()
+    };
+    atlas.apply_style_options(&opts);
     let dash = atlas
         .get_ascii(b'-', false, false)
         .expect("dash glyph should rasterize");
@@ -1334,5 +1339,5 @@ fn available_font_families_and_fractional_reconfigure() {
 
     assert!(atlas.reconfigure("JetBrains Mono", 13.2, 1.0));
     assert!(!atlas.reconfigure("JetBrains Mono", 13.2, 1.0));
-    assert!(atlas.reconfigure("Menlo", 13.2, 1.0));
+    assert!(atlas.reconfigure("Symbols Nerd Font Mono", 13.2, 1.0));
 }
