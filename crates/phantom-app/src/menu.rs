@@ -72,6 +72,10 @@ pub enum MenuAction {
 
     // Help menu
     Help = 60,
+
+    // Font configuration (View menu)
+    SelectFontFamily = 61,
+    SetFontSize = 62,
 }
 
 impl MenuAction {
@@ -137,6 +141,8 @@ impl MenuAction {
             58 => Some(Self::ResizeSplitLeft),
             59 => Some(Self::ResizeSplitRight),
             60 => Some(Self::Help),
+            61 => Some(Self::SelectFontFamily),
+            62 => Some(Self::SetFontSize),
             _ => None,
         }
     }

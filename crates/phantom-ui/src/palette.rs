@@ -14,6 +14,8 @@ pub enum PaletteAction {
     ZoomIn,
     ZoomOut,
     ResetZoom,
+    SelectFontFamily,
+    SetFontSize,
     JumpPrevPrompt,
     JumpNextPrompt,
 }
@@ -105,6 +107,16 @@ pub const PALETTE_ENTRIES: &[PaletteEntry] = &[
         action: PaletteAction::ResetZoom,
         label: "Reset Font Size",
         shortcut: "Cmd+0",
+    },
+    PaletteEntry {
+        action: PaletteAction::SelectFontFamily,
+        label: "Select Font Family…",
+        shortcut: "",
+    },
+    PaletteEntry {
+        action: PaletteAction::SetFontSize,
+        label: "Set Font Size…",
+        shortcut: "",
     },
 ];
 
@@ -829,11 +841,19 @@ impl CommandPalette {
             }
         }
         for entry in PALETTE_ENTRIES {
-            let action_key = match entry.action {
-                PaletteAction::SessionSwitcher => "session_switcher",
-                PaletteAction::NextTheme => "next_theme",
-                PaletteAction::ToggleCustomShader => "toggle_custom_shader",
-                PaletteAction::ToggleMobileBar => "toggle_mobile_bar",
+            let (action_key, description) = match entry.action {
+                PaletteAction::SessionSwitcher => ("session_switcher", ""),
+                PaletteAction::NextTheme => ("next_theme", ""),
+                PaletteAction::ToggleCustomShader => ("toggle_custom_shader", ""),
+                PaletteAction::ToggleMobileBar => ("toggle_mobile_bar", ""),
+                PaletteAction::SelectFontFamily => (
+                    "prompt_font_family",
+                    "Choose and save the terminal font family.",
+                ),
+                PaletteAction::SetFontSize => (
+                    "prompt_font_size",
+                    "Choose or enter and save the default terminal font size.",
+                ),
                 _ => continue,
             };
             if seen_titles.insert(entry.label.to_ascii_lowercase()) {
@@ -846,7 +866,7 @@ impl CommandPalette {
                 };
                 all.push(PaletteDisplayItem {
                     label: entry.label.to_owned(),
-                    description: String::new(),
+                    description: description.to_owned(),
                     shortcut,
                     command: PaletteCommand::Builtin(entry.action),
                 });

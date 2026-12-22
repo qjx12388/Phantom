@@ -910,13 +910,17 @@ impl UiState {
                 .filtered()
                 .into_iter()
                 .map(|entry| OverlayRow {
-                    label: format!("{} — {}", entry.label, entry.subtitle),
+                    label: if entry.subtitle.is_empty() {
+                        entry.label.clone()
+                    } else {
+                        format!("{} — {}", entry.label, entry.subtitle)
+                    },
                     description: String::new(),
                     shortcut: String::new(),
                 })
                 .collect();
             Some((
-                "Switch Session / SSH: ".to_owned(),
+                self.switcher.header_prefix().to_owned(),
                 self.switcher.query.clone(),
                 self.switcher.query_selected_all,
                 rows,
@@ -992,11 +996,15 @@ impl UiState {
                 rgba: theme.accent.to_rgba_u32(255),
             });
 
-            if total == 0 && is_palette {
+            if total == 0 {
                 text_runs.push(UiTextRun {
                     x: px + 16.0 * scale,
                     y: py + 44.0 * scale + (row_h - 13.0 * scale) * 0.5,
-                    text: "No matching commands".into(),
+                    text: if is_palette {
+                        "No matching commands".into()
+                    } else {
+                        "No matching entries".into()
+                    },
                     px_size: 13.0 * scale,
                     rgba: theme.foreground.to_rgba_u32(145),
                 });

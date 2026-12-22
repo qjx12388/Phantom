@@ -771,6 +771,8 @@ fn menu_action_to_ghostty_action(action: MenuAction) -> Option<&'static str> {
         MenuAction::IncreaseFontSize => Some("increase_font_size:1"),
         MenuAction::DecreaseFontSize => Some("decrease_font_size:1"),
         MenuAction::ResetFontSize => Some("reset_font_size"),
+        MenuAction::SelectFontFamily => Some("prompt_font_family"),
+        MenuAction::SetFontSize => Some("prompt_font_size"),
         MenuAction::ChangeTerminalTitle => Some("prompt_surface_title"),
         MenuAction::ChangeTabTitle => Some("prompt_tab_title"),
         MenuAction::ToggleReadonly => Some("toggle_readonly"),
@@ -1266,6 +1268,22 @@ pub fn install_menu_bar() -> Option<MacMenuState> {
         MenuAction::ResetFontSize,
         "0",
         cmd,
+    ));
+    view_menu.addItem(&make_action_item(
+        mtm,
+        &target,
+        "Select Font Family...",
+        MenuAction::SelectFontFamily,
+        "",
+        empty_mod,
+    ));
+    view_menu.addItem(&make_action_item(
+        mtm,
+        &target,
+        "Set Font Size...",
+        MenuAction::SetFontSize,
+        "",
+        empty_mod,
     ));
     view_menu.addItem(&NSMenuItem::separatorItem(mtm));
     view_menu.addItem(&make_action_item(

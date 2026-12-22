@@ -1575,6 +1575,8 @@ impl PhantomApp {
                 let def = self.default_font_size;
                 self.adjust_window_font_size(win_id, def, true);
             }
+            PaletteAction::SelectFontFamily => self.open_font_family_picker(win_id),
+            PaletteAction::SetFontSize => self.open_font_size_picker(win_id),
             PaletteAction::JumpPrevPrompt => {
                 if let Some(pane) = self.active_pane_mut_in(win_id) {
                     let cur_abs = pane
@@ -1605,6 +1607,214 @@ impl PhantomApp {
             }
         }
         self.request_redraw_win(win_id);
+    }
+
+    pub(crate) fn open_font_family_picker(&mut self, win_id: WindowId) {
+        let families = self
+            .windows
+            .get(&win_id)
+            .and_then(|ws| ws.renderer.as_ref().map(|r| r.atlas.available_font_families()))
+            .unwrap_or_else(phantom_gpu::atlas::list_available_font_families);
+        let current = self.config.font_family.trim().to_owned();
+        let mut entries = Vec::with_capacity(families.len() + 1);
+        entries.push(SwitcherEntry {
+            label: "Default (JetBrains Mono)".into(),
+            subtitle: if current.is_empty() {
+                "Bundled default (current)".into()
+            } else {
+                "Bundled default".into()
+            },
+            target: SwitcherTarget::FontFamily(String::new()),
+        });
+        let mut initial_selected = 0;
+        for fam in families {
+            let is_current = !current.is_empty()
+                && (fam.name.eq_ignore_ascii_case(&current)
+                    || (current.eq_ignore_ascii_case(".SF NS Mono")
+                        && fam.name.eq_ignore_ascii_case("SF Mono")));
+            if is_current {
+                initial_selected = entries.len();
+            }
+            let subtitle = match (fam.monospaced, is_current) {
+                (true, true) => "Monospace (current)",
+                (true, false) => "Monospace",
+                (false, true) => "Current",
+                (false, false) => "",
+            };
+            entries.push(SwitcherEntry {
+                label: fam.name.clone(),
+                subtitle: subtitle.into(),
+                target: SwitcherTarget::FontFamily(fam.name),
+            });
+        }
+        if let Some(ws) = self.windows.get_mut(&win_id) {
+            ws.ui.palette.open = false;
+            ws.ui
+                .switcher
+                .open_with_prompt("Font Family: ", entries, initial_selected, false);
+            ws.overlay_scroll_accum = 0.0;
+            ws.dragging_overlay_scrollbar = false;
+            ws.window.request_redraw();
+        }
+    }
+
+    pub(crate) fn open_font_size_picker(&mut self, win_id: WindowId) {
+        let Some(win_size) = self.windows.get(&win_id).map(|ws| ws.window_font_size) else {
+            return;
+        };
+        let cfg_size = self.config.font_size;
+        let mut sizes: Vec<f32> = vec![
+            8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0, 16.0, 18.0, 20.0, 22.0, 24.0, 28.0, 32.0,
+        ];
+        for extra in [cfg_size, win_size] {
+            if !sizes.iter().any(|&s| (s - extra).abs() < 0.01) {
+                sizes.push(extra);
+            }
+        }
+        sizes.sort_by(|a, b| a.total_cmp(b));
+
+        let mut initial_selected = 0;
+        let mut entries = Vec::with_capacity(sizes.len());
+        for sz in sizes {
+            let is_win = (sz - win_size).abs() < 0.01;
+            let is_cfg = (sz - cfg_size).abs() < 0.01;
+            if is_win {
+                initial_selected = entries.len();
+            }
+            let subtitle = match (is_win, is_cfg) {
+                (true, true) => "Current default",
+                (true, false) => "Current window (Enter to save as default)",
+                (false, true) => "Saved default",
+                (false, false) => "",
+            };
+            entries.push(SwitcherEntry {
+                label: format!("{} pt", Config::format_font_size(sz)),
+                subtitle: subtitle.into(),
+                target: SwitcherTarget::FontSize(sz),
+            });
+        }
+        if let Some(ws) = self.windows.get_mut(&win_id) {
+            ws.ui.palette.open = false;
+            ws.ui
+                .switcher
+                .open_with_prompt("Font Size (pt): ", entries, initial_selected, true);
+            ws.overlay_scroll_accum = 0.0;
+            ws.dragging_overlay_scrollbar = false;
+            ws.window.request_redraw();
+        }
+    }
+
+    fn strip_ghostty_cli_flag(&mut self, key: &str) {
+        let prefix = format!("--{key}=");
+        let exact = format!("--{key}");
+        let mut filtered = Vec::with_capacity(self.ghostty_cli_args.len());
+        let mut skip_next = false;
+        for arg in self.ghostty_cli_args.drain(..) {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
+            if arg.starts_with(&prefix) {
+                continue;
+            }
+            if arg == exact {
+                skip_next = true;
+                continue;
+            }
+            filtered.push(arg);
+        }
+        self.ghostty_cli_args = filtered;
+    }
+
+    fn restart_config_watcher(&mut self) {
+        let cfg_path = Config::resolve_active_config_path(self.opts.config_path.as_deref());
+        let proxy_cfg = self.proxy.clone();
+        self._watcher = ConfigWatcher::start(cfg_path, move |updated| {
+            let _ = proxy_cfg.send_event(AppEvent::ConfigReloaded(Box::new(updated)));
+        })
+        .ok();
+    }
+
+    pub(crate) fn apply_configured_font_family(&mut self, win_id: WindowId, family: String) {
+        let family = family.trim().to_owned();
+        self.config.font_family = family.clone();
+        if family.is_empty() {
+            self.config.font_family_fallbacks.clear();
+        }
+        self.strip_ghostty_cli_flag("font-family");
+        let ids: Vec<WindowId> = self.window_order.clone();
+        for wid in ids {
+            self.apply_font_reconfigure(wid);
+            self.request_redraw_win(wid);
+        }
+
+        let path = Config::resolve_writable_config_path(self.opts.config_path.as_deref());
+        let existed = path.exists();
+        let save_res = Config::persist_font_settings(&path, Some(&family), None);
+        if !existed && save_res.is_ok() {
+            self.restart_config_watcher();
+        }
+
+        let resolved = self
+            .windows
+            .get(&win_id)
+            .and_then(|ws| ws.renderer.as_ref())
+            .map(|r| r.atlas.font_family().to_owned());
+        let msg = match save_res {
+            Ok(()) => {
+                if family.is_empty() {
+                    "Font: Default (JetBrains Mono) (saved)".to_owned()
+                } else if let Some(actual) = resolved
+                    && !actual.eq_ignore_ascii_case(&family)
+                    && !(family.eq_ignore_ascii_case("SF Mono")
+                        && actual.eq_ignore_ascii_case(".SF NS Mono"))
+                {
+                    format!("Font '{family}' unavailable; using {actual} (saved)")
+                } else {
+                    format!("Font: {family} (saved)")
+                }
+            }
+            Err(err) => format!("Font updated; save failed: {err}"),
+        };
+        if let Some(ws) = self.windows.get_mut(&win_id) {
+            ws.ui.show_toast(msg, 2.2);
+            ws.window.request_redraw();
+        }
+    }
+
+    pub(crate) fn apply_configured_font_size(&mut self, win_id: WindowId, size: f32) {
+        if !size.is_finite() {
+            return;
+        }
+        let size = size.clamp(7.0, 72.0);
+        self.config.font_size = size;
+        self.default_font_size = size;
+        self.strip_ghostty_cli_flag("font-size");
+        let ids: Vec<WindowId> = self.window_order.clone();
+        for wid in ids {
+            if let Some(ws) = self.windows.get_mut(&wid) {
+                ws.window_font_size = size;
+            }
+            self.apply_font_reconfigure(wid);
+            self.request_redraw_win(wid);
+        }
+
+        let path = Config::resolve_writable_config_path(self.opts.config_path.as_deref());
+        let existed = path.exists();
+        let save_res = Config::persist_font_settings(&path, None, Some(size));
+        if !existed && save_res.is_ok() {
+            self.restart_config_watcher();
+        }
+
+        let formatted = Config::format_font_size(size);
+        let msg = match save_res {
+            Ok(()) => format!("Font size: {formatted} pt (saved)"),
+            Err(err) => format!("Font size updated; save failed: {err}"),
+        };
+        if let Some(ws) = self.windows.get_mut(&win_id) {
+            ws.ui.show_toast(msg, 2.2);
+            ws.window.request_redraw();
+        }
     }
 
     pub(crate) fn adjust_window_font_size(
@@ -2742,6 +2952,8 @@ impl PhantomApp {
                 let def = self.default_font_size;
                 self.adjust_window_font_size(win_id, def, true);
             }
+            MenuAction::SelectFontFamily => self.open_font_family_picker(win_id),
+            MenuAction::SetFontSize => self.open_font_size_picker(win_id),
             MenuAction::ChangeTerminalTitle => {
                 #[cfg(target_os = "macos")]
                 if let Some(ws) = self.windows.get(&win_id) {
@@ -4015,14 +4227,33 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
                     self.close_pane(win_id, pane_id, false, event_loop);
                 }
             }
-            AppEvent::ConfigReloaded(new_cfg) => {
-                self.apply_reloaded_config(*new_cfg);
-                if let Some(wid) = self.active_window {
-                    self.maybe_toast_app_notification(
-                        wid,
-                        "config-reload",
-                        "Reloaded configuration",
-                    );
+            AppEvent::ConfigReloaded(_new_cfg) => {
+                let mut merged = Config::load_or_default(self.opts.config_path.as_deref());
+                if !self.ghostty_cli_args.is_empty() {
+                    let _ = apply_ghostty_cli_args(&self.ghostty_cli_args, &mut merged);
+                }
+                if let Some(spec) = self.opts.theme_override.as_deref().or_else(|| {
+                    merged
+                        .ghostty_options
+                        .get("theme")
+                        .and_then(|v| v.last().map(String::as_str))
+                }) && (self.opts.theme_override.is_some() || spec.contains("dark:"))
+                    && let Some(t) = resolve_theme(spec, None, self.dark_mode)
+                {
+                    merged.theme = t;
+                    if self.opts.theme_override.is_none() {
+                        reapply_explicit_theme_overrides(&mut merged);
+                    }
+                }
+                if merged != self.config {
+                    self.apply_reloaded_config(merged);
+                    if let Some(wid) = self.active_window {
+                        self.maybe_toast_app_notification(
+                            wid,
+                            "config-reload",
+                            "Reloaded configuration",
+                        );
+                    }
                 }
             }
             AppEvent::SyncConnected { conn } => {
@@ -4799,6 +5030,14 @@ impl PhantomApp {
     fn execute_switcher_target(&mut self, win_id: WindowId, target: SwitcherTarget) {
         let prev_pid = self.windows.get(&win_id).map(|ws| ws.ui.layout.active_pane());
         match target {
+            SwitcherTarget::FontFamily(family) => {
+                self.apply_configured_font_family(win_id, family);
+                return;
+            }
+            SwitcherTarget::FontSize(size) => {
+                self.apply_configured_font_size(win_id, size);
+                return;
+            }
             SwitcherTarget::LocalPane(pid) => {
                 if let Some(ws) = self.windows.get_mut(&win_id) {
                     for (tidx, tab) in ws.ui.layout.tabs.iter_mut().enumerate() {
@@ -5740,7 +5979,8 @@ impl PhantomApp {
             let header_text_len = if ws.ui.palette.open {
                 "> ".len() + ws.ui.palette.query.chars().count()
             } else {
-                "Switch Session / SSH: ".len() + ws.ui.switcher.query.chars().count()
+                ws.ui.switcher.header_prefix().chars().count()
+                    + ws.ui.switcher.query.chars().count()
             };
             let offset_x = (header_text_len as f32 * 8.4 * scale).min((pw - 48.0 * scale).max(0.0));
             return Some((

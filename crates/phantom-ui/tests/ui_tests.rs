@@ -1021,3 +1021,77 @@ fn scrollbar_drag_clamps_outside_track_and_snaps_scroll_spring() {
         None
     );
 }
+
+#[test]
+fn font_palette_entries_and_custom_size_picker_work() {
+    use phantom_ui::switcher::{SwitcherEntry, SwitcherTarget};
+
+    let mut ui = UiState::new(false);
+    let theme = Theme::default();
+    ui.palette.show_all_entries = true;
+    ui.palette.query = "font".into();
+    let labels: Vec<String> = ui
+        .palette
+        .filtered_items()
+        .into_iter()
+        .map(|(_, item)| item.label)
+        .collect();
+    assert!(labels.iter().any(|l| l == "Select Font Family…"));
+    assert!(labels.iter().any(|l| l == "Set Font Size…"));
+
+    let entries = vec![
+        SwitcherEntry {
+            label: "13 pt".into(),
+            subtitle: "".into(),
+            target: SwitcherTarget::FontSize(13.0),
+        },
+        SwitcherEntry {
+            label: "14 pt".into(),
+            subtitle: "Current default".into(),
+            target: SwitcherTarget::FontSize(14.0),
+        },
+    ];
+    ui.switcher
+        .open_with_prompt("Font Size (pt): ", entries, 1, true);
+    assert_eq!(ui.switcher.selected, 1);
+
+    let dl = ui.build_draw_list(900.0, 600.0, 1.0, &theme, 0.0, 0.0);
+    assert!(dl.text_runs.iter().any(|t| t.text.starts_with("Font Size (pt): ")));
+    assert!(dl.text_runs.iter().any(|t| t.text == "13 pt"));
+    assert!(dl.text_runs.iter().any(|t| t.text == "14 pt — Current default"));
+
+    // Custom fractional size & suffix work.
+    ui.switcher.push_query("13.5");
+    let custom = ui.switcher.filtered();
+    assert_eq!(custom[0].label, "13.5 pt");
+    assert!(matches!(custom[0].target, SwitcherTarget::FontSize(x) if (x - 13.5).abs() < 0.01));
+    assert!(matches!(ui.switcher.accept(), Some(SwitcherTarget::FontSize(x)) if (x - 13.5).abs() < 0.01));
+
+    ui.switcher.open = true;
+    ui.switcher.clear_query();
+    ui.switcher.push_query("17 pt");
+    assert!(matches!(ui.switcher.accept(), Some(SwitcherTarget::FontSize(x)) if (x - 17.0).abs() < 0.01));
+
+    // Existing preset "14" does not duplicate a custom row.
+    ui.switcher.open = true;
+    ui.switcher.clear_query();
+    ui.switcher.push_query("14");
+    let hits_14 = ui.switcher.filtered();
+    assert_eq!(hits_14.len(), 1);
+    assert_eq!(hits_14[0].subtitle, "Current default");
+
+    // Out-of-range sizes do not create custom rows.
+    for bad in ["2", "200"] {
+        ui.switcher.clear_query();
+        ui.switcher.push_query(bad);
+        assert!(
+            !ui.switcher
+                .filtered()
+                .iter()
+                .any(|e| e.subtitle == "Custom size"),
+            "unexpected custom size row for {bad}"
+        );
+    }
+    let dl_empty = ui.build_draw_list(900.0, 600.0, 1.0, &theme, 0.0, 0.0);
+    assert!(dl_empty.text_runs.iter().any(|t| t.text == "No matching entries"));
+}

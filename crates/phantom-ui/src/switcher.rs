@@ -1,4 +1,4 @@
-use phantom_config::SshProfile;
+use phantom_config::{Config, SshProfile};
 use phantom_sync::SessionSummary;
 
 use crate::layout::PaneId;
@@ -9,6 +9,8 @@ pub enum SwitcherTarget {
     LocalPane(PaneId),
     RemoteSession(SessionSummary),
     SshHost(SshProfile),
+    FontFamily(String),
+    FontSize(f32),
 }
 
 #[derive(Clone, Debug)]
@@ -21,21 +23,75 @@ pub struct SwitcherEntry {
 #[derive(Clone, Debug, Default)]
 pub struct SessionSwitcher {
     pub open: bool,
+    pub prompt_prefix: String,
+    pub allow_custom_font_size: bool,
     pub query: String,
     pub query_selected_all: bool,
     pub selected: usize,
     pub scroll_offset: usize,
     pub entries: Vec<SwitcherEntry>,
+    custom_entry: Option<SwitcherEntry>,
+}
+
+fn parse_custom_font_size(query: &str) -> Option<f32> {
+    let trimmed = query.trim();
+    let num = trimmed
+        .strip_suffix("pt")
+        .or_else(|| trimmed.strip_suffix("PT"))
+        .unwrap_or(trimmed)
+        .trim();
+    let val = num.parse::<f32>().ok()?;
+    (val.is_finite() && (7.0..=72.0).contains(&val)).then_some(val)
 }
 
 impl SessionSwitcher {
+    pub fn header_prefix(&self) -> &str {
+        if self.prompt_prefix.is_empty() {
+            "Switch Session / SSH: "
+        } else {
+            &self.prompt_prefix
+        }
+    }
+
     pub fn open_with(&mut self, entries: Vec<SwitcherEntry>) {
+        self.open_with_prompt("Switch Session / SSH: ", entries, 0, false);
+    }
+
+    pub fn open_with_prompt(
+        &mut self,
+        prefix: impl Into<String>,
+        entries: Vec<SwitcherEntry>,
+        initial_selected: usize,
+        allow_custom_font_size: bool,
+    ) {
         self.open = true;
+        self.prompt_prefix = prefix.into();
+        self.allow_custom_font_size = allow_custom_font_size;
         self.query.clear();
         self.query_selected_all = false;
-        self.selected = 0;
-        self.scroll_offset = 0;
+        self.custom_entry = None;
         self.entries = entries;
+        self.selected = initial_selected.min(self.entries.len().saturating_sub(1));
+        self.scroll_offset =
+            crate::overlay::clamp_list_scroll(self.entries.len(), self.selected, 0, 8);
+    }
+
+    fn sync_custom_entry(&mut self) {
+        self.custom_entry = if self.allow_custom_font_size
+            && let Some(sz) = parse_custom_font_size(&self.query)
+            && !self
+                .entries
+                .iter()
+                .any(|e| matches!(e.target, SwitcherTarget::FontSize(x) if (x - sz).abs() < 0.01))
+        {
+            Some(SwitcherEntry {
+                label: format!("{} pt", Config::format_font_size(sz)),
+                subtitle: "Custom size".into(),
+                target: SwitcherTarget::FontSize(sz),
+            })
+        } else {
+            None
+        };
     }
 
     pub fn push_query(&mut self, s: &str) {
@@ -44,6 +100,7 @@ impl SessionSwitcher {
             self.query_selected_all = false;
         }
         self.query.push_str(s);
+        self.sync_custom_entry();
         self.selected = 0;
         self.scroll_offset = 0;
     }
@@ -55,6 +112,7 @@ impl SessionSwitcher {
         } else {
             self.query.pop();
         }
+        self.sync_custom_entry();
         self.selected = 0;
         self.scroll_offset = 0;
     }
@@ -66,6 +124,7 @@ impl SessionSwitcher {
         } else {
             delete_last_word(&mut self.query);
         }
+        self.sync_custom_entry();
         self.selected = 0;
         self.scroll_offset = 0;
     }
@@ -73,6 +132,7 @@ impl SessionSwitcher {
     pub fn clear_query(&mut self) {
         self.query.clear();
         self.query_selected_all = false;
+        self.sync_custom_entry();
         self.selected = 0;
         self.scroll_offset = 0;
     }
@@ -82,13 +142,25 @@ impl SessionSwitcher {
     }
 
     pub fn filtered(&self) -> Vec<&SwitcherEntry> {
+        let mut out = Vec::with_capacity(self.entries.len() + usize::from(self.custom_entry.is_some()));
+        if let Some(custom) = self.custom_entry.as_ref() {
+            out.push(custom);
+        }
+        if self.query.trim().is_empty() {
+            out.extend(self.entries.iter());
+            return out;
+        }
         let mut scored: Vec<(i32, &SwitcherEntry)> = self
             .entries
             .iter()
             .filter_map(|e| fuzzy_score(&self.query, &e.label).map(|s| (s, e)))
             .collect();
-        scored.sort_by_key(|b| std::cmp::Reverse(b.0));
-        scored.into_iter().map(|(_, e)| e).collect()
+        scored.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| a.1.label.len().cmp(&b.1.label.len()))
+        });
+        out.extend(scored.into_iter().map(|(_, e)| e));
+        out
     }
 
     pub fn move_selection(&mut self, delta: isize) {

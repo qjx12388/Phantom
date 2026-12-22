@@ -610,6 +610,15 @@ pub(crate) fn execute_ghostty_action(
         "session_switcher" => {
             app.execute_palette_action_in(win_id, PaletteAction::SessionSwitcher, event_loop);
         }
+        "select_font_family" | "prompt_font_family" => {
+            app.open_font_family_picker(win_id);
+        }
+        "set_font_family" => {
+            app.apply_configured_font_family(win_id, arg.to_owned());
+        }
+        "prompt_font_size" => {
+            app.open_font_size_picker(win_id);
+        }
         "toggle_quick_terminal" => {
             app.toggle_quick_terminal_in(win_id);
         }
