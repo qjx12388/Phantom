@@ -17,6 +17,7 @@ struct Uniforms {
     strike_adj: vec2<f32>,        // (pos_px, thickness_delta_px)
     overline_adj: vec2<f32>,      // (pos_px, thickness_delta_px)
     cursor_adj: vec2<f32>,        // (thickness_delta_px, height_delta_px)
+    render_flags: vec4<f32>,      // x: default_bg_opaque (>0.5 when opaque solid default bg)
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -214,7 +215,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let sel_bg_lin = vec4<f32>(srgb_to_linear(u.selection_bg.rgb), u.selection_bg.a);
 
     if is_default_bg {
-        color.a = 0.0;
+        color.a = select(0.0, 1.0, u.render_flags.x > 0.5);
     }
 
     var fg = in.fg;
@@ -261,7 +262,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 color = blend_over_mode(color, sample_rgba.rgb, sample_rgba.a);
             } else {
                 var mask = textureSampleLevel(mask_atlas, atlas_sampler, uv, 0.0).r;
-                if u.alpha_blending_linear > 1.5 {
+                if u.alpha_blending_linear > 1.5 || (u.alpha_blending_linear < 0.5 && color.a < 0.5) {
                     mask = correct_alpha_linear(fg.rgb, color.rgb, mask);
                 }
                 color = blend_over_mode(color, fg.rgb, mask * fg.a);

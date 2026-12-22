@@ -1079,3 +1079,17 @@ fn kitty_unicode_placeholder_cells_suppress_tofu_and_compute_centered_quads() {
     assert!(approx(d[0], 0.0) && approx(d[1], 0.0) && approx(d[2], 40.0) && approx(d[3], 10.0));
     assert!(approx(uv[0], 0.2) && approx(uv[1], 0.3) && approx(uv[2], 0.6) && approx(uv[3], 0.4));
 }
+
+#[test]
+fn font_blending_and_ui_text_uv_shader_contracts() {
+    let cell_wgsl = include_str!("../../../shaders/cell.wgsl");
+    assert!(cell_wgsl.contains("render_flags"));
+    assert!(cell_wgsl.contains("correct_alpha_linear"));
+
+    let ui_wgsl = include_str!("../../../shaders/ui_text.wgsl");
+    assert!(ui_wgsl.contains("correct_alpha_linear"));
+    assert!(ui_wgsl.contains("uv_min"));
+    assert!(ui_wgsl.contains("uv_max"));
+    assert!(ui_wgsl.contains("mix(raw_uv0, raw_uv1, c)"));
+    assert!(ui_wgsl.contains("clamp(in.uv, in.uv_min, in.uv_max)"));
+}

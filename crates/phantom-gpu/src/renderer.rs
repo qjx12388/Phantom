@@ -119,9 +119,10 @@ struct CellUniforms {
     strike_adj: [f32; 2],
     overline_adj: [f32; 2],
     cursor_adj: [f32; 2],
+    render_flags: [f32; 4], // [default_bg_opaque, 0, 0, 0]
 }
 
-const _: () = assert!(core::mem::size_of::<CellUniforms>() == 128);
+const _: () = assert!(core::mem::size_of::<CellUniforms>() == 144);
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -147,7 +148,10 @@ struct UiUniforms {
 struct UiTextUniforms {
     viewport_size: [f32; 2],
     atlas_size: [f32; 2], // [mask_atlas_size, color_atlas_size]
+    bg_hint_lin_and_mode: [f32; 4], // [linear ui_surface rgb, alpha_blending_mode]
 }
+
+const _: () = assert!(core::mem::size_of::<UiTextUniforms>() == 32);
 
 #[derive(Clone, Debug)]
 pub struct UiTextRun {
@@ -352,8 +356,8 @@ impl Renderer {
         );
         let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("atlas-sampler"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
             ..Default::default()
         });
 
@@ -625,6 +629,7 @@ impl Renderer {
             contents: bytemuck::bytes_of(&UiTextUniforms {
                 viewport_size: [config.width as f32, config.height as f32],
                 atlas_size: [INITIAL_ATLAS_SIZE as f32, INITIAL_ATLAS_SIZE as f32],
+                bg_hint_lin_and_mode: [0.0; 4],
             }),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
@@ -1058,7 +1063,7 @@ impl Renderer {
                 },
                 wgpu::BindGroupEntry {
                     binding: 2,
-                    resource: wgpu::BindingResource::Sampler(&self.atlas_sampler),
+                    resource: wgpu::BindingResource::Sampler(&self.image_sampler_clamp),
                 },
             ],
         });
@@ -1518,7 +1523,7 @@ impl Renderer {
                 for ch in run.text.chars() {
                     if let Some(g) = self.atlas.get_char(ch, false, false, Some(run.px_size)) {
                         ui_glyphs.push(UiGlyphInstance {
-                            pos_px: [x + g.left as f32, run.y + g.top as f32],
+                            pos_px: [(x + g.left as f32).round(), (run.y + g.top as f32).round()],
                             size_px: [g.w as f32, g.h as f32],
                             atlas_uv: [g.u, g.v, g.w, g.h],
                             fg_rgba: run.rgba,
@@ -1658,12 +1663,22 @@ impl Renderer {
                 _pad: [0.0; 2],
             }),
         );
+        let ui_bg_lin = theme.ui_surface.to_wgpu_color(1.0);
+        let blend_mode = self.alpha_blending().as_uniform_f32();
+        let default_bg_opaque =
+            opacity >= 0.999 && self.bg_image.is_none() && kitty_behind.is_empty();
         self.queue.write_buffer(
             &self.ui_text_uniform_buf,
             0,
             bytemuck::bytes_of(&UiTextUniforms {
                 viewport_size: vp,
                 atlas_size: atlas_sz,
+                bg_hint_lin_and_mode: [
+                    ui_bg_lin[0] as f32,
+                    ui_bg_lin[1] as f32,
+                    ui_bg_lin[2] as f32,
+                    blend_mode,
+                ],
             }),
         );
 
@@ -1693,11 +1708,11 @@ impl Renderer {
                     viewport_size: vp,
                     cell_size: [metrics.cell_w, metrics.cell_h],
                     atlas_size: atlas_sz,
-                    pane_origin: [px, draw_y],
+                    pane_origin: [px.round(), draw_y.round()],
                     time_secs,
                     cursor_blink: if !pane_focused || cursor_blink_on { 1.0 } else { 0.0 },
                     cursor_opacity: self.style_options.cursor_opacity.clamp(0.0, 1.0),
-                    alpha_blending_linear: self.alpha_blending().as_uniform_f32(),
+                    alpha_blending_linear: blend_mode,
                     cursor_color: cur_rgb,
                     cursor_text_color: cur_text_rgba,
                     selection_bg: sel_bg_rgba,
@@ -1717,6 +1732,7 @@ impl Renderer {
                         self.style_options.adjust_cursor_thickness,
                         self.style_options.adjust_cursor_height,
                     ],
+                    render_flags: [if default_bg_opaque { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0],
                 }),
             );
         }
