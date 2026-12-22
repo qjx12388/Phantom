@@ -119,6 +119,8 @@ pub struct GlyphAtlas {
     synthetic_italic: bool,
     synthetic_bold_italic: bool,
     scale_context: ScaleContext,
+    #[cfg(target_os = "macos")]
+    macos_rasterizer: crate::macos_font::MacFontRasterizer,
     ligatures: bool,
     font_thicken: bool,
     font_thicken_strength: u8,
@@ -168,6 +170,8 @@ impl GlyphAtlas {
             synthetic_italic: true,
             synthetic_bold_italic: true,
             scale_context: ScaleContext::new(),
+            #[cfg(target_os = "macos")]
+            macos_rasterizer: crate::macos_font::MacFontRasterizer::new(),
             ligatures: true,
             font_thicken: false,
             font_thicken_strength: 255,
@@ -193,6 +197,10 @@ impl GlyphAtlas {
 
     pub fn metrics(&self) -> CellMetrics {
         self.metrics
+    }
+
+    pub fn font_family(&self) -> &str {
+        &self.font_family
     }
 
     pub fn ligatures_enabled(&self) -> bool {
@@ -376,6 +384,8 @@ impl GlyphAtlas {
         self.mask_packer.reset(self.mask_packer.size);
         self.color_packer.reset(self.color_packer.size);
         self.pending_uploads.clear();
+        #[cfg(target_os = "macos")]
+        self.macos_rasterizer.clear();
         self.atlas_reset_gen = self.atlas_reset_gen.wrapping_add(1);
     }
 
@@ -602,11 +612,21 @@ impl GlyphAtlas {
     }
 
     fn synthetic_needed(
-        &self,
+        &mut self,
         cache_key: CacheKey,
         bold: bool,
         italic: bool,
     ) -> (bool, bool, bool) {
+        let has_axis_bold = self.font_variations.is_empty()
+            && self
+                .font_system
+                .get_font(cache_key.font_id, cache_key.font_weight)
+                .is_some_and(|font| {
+                    font.as_swash()
+                        .variations()
+                        .find_by_tag(swash::Tag::from_be_bytes(*b"wght"))
+                        .is_some_and(|wght| wght.max_value() >= 600.0)
+                });
         let face = self.font_system.db().face(cache_key.font_id);
         let has_var_bold = self
             .font_variations
@@ -615,7 +635,7 @@ impl GlyphAtlas {
         let has_var_italic = self.font_variations.iter().any(|(t, v)| {
             (t == "ital" && *v >= 0.5) || (t == "slnt" && v.abs() >= 1.0)
         });
-        let face_bold = face.is_some_and(|f| f.weight.0 >= 600) || has_var_bold;
+        let face_bold = face.is_some_and(|f| f.weight.0 >= 600) || has_var_bold || has_axis_bold;
         let face_italic = face
             .is_some_and(|f| matches!(f.style, FontStyle::Italic | FontStyle::Oblique))
             || has_var_italic;
@@ -641,13 +661,50 @@ impl GlyphAtlas {
         &mut self,
         cache_key: CacheKey,
         allow_fake_italic: bool,
-    ) -> Option<SwashImage> {
+        synth_italic: bool,
+        is_cell_glyph: bool,
+    ) -> Option<(SwashImage, bool)> {
+        #[cfg(target_os = "macos")]
+        if self.font_variations.is_empty() {
+            let is_var_font = self
+                .font_system
+                .get_font(cache_key.font_id, cache_key.font_weight)
+                .is_some_and(|font| font.as_swash().variations().next().is_some());
+            let ps_name = self
+                .font_system
+                .db()
+                .face(cache_key.font_id)
+                .map(|f| f.post_script_name.clone());
+            if let Some(ps_name) = ps_name {
+                let do_italic = (cache_key.flags.contains(CacheKeyFlags::FAKE_ITALIC)
+                    && allow_fake_italic)
+                    || synth_italic;
+                let smooth = self.font_thicken && self.font_thicken_strength > 0 && is_cell_glyph;
+                let size_px = f32::from_bits(cache_key.font_size_bits);
+                if let Some(img) = self.macos_rasterizer.rasterize_fontdb_glyph(
+                    self.font_system.db(),
+                    cache_key.font_id,
+                    &ps_name,
+                    cache_key.font_weight.0,
+                    is_var_font,
+                    size_px,
+                    cache_key.glyph_id,
+                    smooth,
+                    do_italic,
+                ) {
+                    return Some((img, true));
+                }
+            }
+        }
+        let _ = (synth_italic, is_cell_glyph);
+
         let suppress_fake_italic =
             cache_key.flags.contains(CacheKeyFlags::FAKE_ITALIC) && !allow_fake_italic;
         if self.font_variations.is_empty() && !suppress_fake_italic {
             return self
                 .swash_cache
-                .get_image_uncached(&mut self.font_system, cache_key);
+                .get_image_uncached(&mut self.font_system, cache_key)
+                .map(|img| (img, false));
         }
 
         let font = self
@@ -713,6 +770,46 @@ impl GlyphAtlas {
         .offset(offset)
         .transform(transform)
         .render(&mut scaler, cache_key.glyph_id)
+        .map(|img| (img, false))
+    }
+
+    #[cfg(target_os = "macos")]
+    fn is_cjk_overridden_by_user(&mut self, ch: char, bold: bool, italic: bool, px: f32) -> bool {
+        let cp = ch as u32;
+        if self
+            .font_codepoint_map
+            .iter()
+            .any(|(start, end, _)| cp >= *start && cp <= *end)
+        {
+            return true;
+        }
+        let style_family = if bold && italic {
+            self.font_family_bold_italic.clone()
+        } else if bold {
+            self.font_family_bold.clone()
+        } else if italic {
+            self.font_family_italic.clone()
+        } else {
+            None
+        };
+        if let Some(ref f) = style_family
+            && family_supports_char(&mut self.font_system, f, ch, px)
+        {
+            return true;
+        }
+        if !self.font_family.is_empty()
+            && self.primary_has_cjk
+            && family_supports_char(&mut self.font_system, &self.font_family, ch, px)
+        {
+            return true;
+        }
+        for i in 0..self.font_family_fallbacks.len() {
+            let fb = self.font_family_fallbacks[i].clone();
+            if family_supports_char(&mut self.font_system, &fb, ch, px) {
+                return true;
+            }
+        }
+        false
     }
 
     fn rasterize_char(
@@ -728,6 +825,68 @@ impl GlyphAtlas {
         } else {
             (px * 1.32).ceil()
         };
+
+        #[cfg(target_os = "macos")]
+        if is_cjk_char(ch)
+            && !('\u{ff61}'..='\u{ffdc}').contains(&ch)
+            && self.font_variations.is_empty()
+            && !self.is_cjk_overridden_by_user(ch, bold, italic, px)
+        {
+            let fake_italic = italic
+                && if bold {
+                    self.synthetic_bold_italic
+                } else {
+                    self.synthetic_italic
+                };
+            let smooth = self.font_thicken && self.font_thicken_strength > 0 && is_cell_glyph;
+            if let Some((img, advance, ascent, descent)) =
+                self.macos_rasterizer
+                    .rasterize_pingfang_cjk(ch, bold, fake_italic, px, smooth)
+            {
+                let w = img.placement.width;
+                let h = img.placement.height;
+                if w > 0 && h > 0 {
+                    let (left, top) = if is_cell_glyph {
+                        let max_left =
+                            (2.0 * self.metrics.cell_w - w as f32).max(0.0).round() as i32;
+                        let advance_pad =
+                            ((2.0 * self.metrics.cell_w - advance) * 0.5).max(0.0);
+                        let l = (img.placement.left + advance_pad.round() as i32)
+                            .clamp(0, max_left);
+                        let max_top = (self.metrics.cell_h - h as f32).max(0.0).round() as i32;
+                        let t = (self.metrics.baseline_y.round() as i32 - img.placement.top)
+                            .clamp(0, max_top);
+                        (l as i16, t as i16)
+                    } else {
+                        let ui_baseline =
+                            ((line_h - (ascent + descent)) * 0.5 + ascent).round() as i32;
+                        (
+                            img.placement.left as i16,
+                            (ui_baseline - img.placement.top) as i16,
+                        )
+                    };
+                    let (u, v) = self.alloc_mask_slot(w, h)?;
+                    self.pending_uploads.push(PendingUpload {
+                        is_color: false,
+                        x: u,
+                        y: v,
+                        w,
+                        h,
+                        data: img.data,
+                    });
+                    return Some(AtlasGlyph {
+                        u: u as u16,
+                        v: v as u16,
+                        w: w as u16,
+                        h: h as u16,
+                        left,
+                        top,
+                        is_color: false,
+                    });
+                }
+            }
+        }
+
         let family = self.resolve_family_for(ch, bold, italic, px);
         let mut buf = Buffer::new(&mut self.font_system, Metrics::new(px, line_h));
         let mut tmp = [0u8; 4];
@@ -741,7 +900,8 @@ impl GlyphAtlas {
         let phys = layout_glyph.physical((0.0, 0.0), 1.0);
         let (synth_bold, synth_italic, allow_fake_italic) =
             self.synthetic_needed(phys.cache_key, bold, italic);
-        let mut img = self.render_swash_image(phys.cache_key, allow_fake_italic)?;
+        let (mut img, used_coretext) =
+            self.render_swash_image(phys.cache_key, allow_fake_italic, synth_italic, is_cell_glyph)?;
 
         let mut w = img.placement.width;
         let h = img.placement.height;
@@ -757,12 +917,12 @@ impl GlyphAtlas {
                 let l =
                     (phys.x + img.placement.left + advance_pad.round() as i32).clamp(0, max_left);
                 let max_top = (self.metrics.cell_h - h as f32).max(0.0).round() as i32;
-                let t = (baseline as i32 - img.placement.top).clamp(0, max_top);
+                let t = (baseline.round() as i32 - img.placement.top).clamp(0, max_top);
                 (l as i16, t as i16)
             } else {
                 (
                     (phys.x + img.placement.left) as i16,
-                    (baseline as i32 - img.placement.top) as i16,
+                    (baseline.round() as i32 - img.placement.top) as i16,
                 )
             };
 
@@ -789,7 +949,7 @@ impl GlyphAtlas {
                 })
             }
             SwashContent::Mask => {
-                if synth_italic {
+                if synth_italic && !used_coretext {
                     let (sheared, sw) =
                         apply_synthetic_italic(&img.data, w, h, SYNTHETIC_ITALIC_SHEAR);
                     img.data = sheared;
@@ -798,7 +958,7 @@ impl GlyphAtlas {
                 if synth_bold {
                     apply_synthetic_bold(&mut img.data, &mut w, h);
                 }
-                if self.font_thicken && is_cell_glyph {
+                if self.font_thicken && is_cell_glyph && !used_coretext {
                     apply_font_thickening(&mut img.data, w, h, self.font_thicken_strength);
                 }
                 let (u, v) = self.alloc_mask_slot(w, h)?;
@@ -888,18 +1048,43 @@ impl GlyphAtlas {
             return vec![None; slice_count];
         };
 
+        // Fast-path: when shaping produced no ligature or contextual offset, reuse per-cell
+        // cached glyphs directly instead of slicing subpixel-shifted bitmaps across cell edges.
+        if slice_count == cell_count && cell_count >= 2 {
+            let chars: Vec<char> = text.chars().collect();
+            if chars.len() == cell_count && run.glyphs.len() == cell_count {
+                let all_unshaped = run.glyphs.iter().zip(&chars).all(|(g, &ch)| {
+                    g.x_offset == 0.0
+                        && g.y_offset == 0.0
+                        && self
+                            .font_system
+                            .get_font(g.font_id, g.font_weight)
+                            .is_some_and(|f| f.as_swash().charmap().map(ch) == g.glyph_id)
+                });
+                if all_unshaped {
+                    return chars
+                        .into_iter()
+                        .map(|ch| self.get_char(ch, bold, italic, None))
+                        .collect();
+                }
+            }
+        }
+
         let baseline = run.line_y;
         let mut rendered = Vec::with_capacity(run.glyphs.len());
         let mut has_color = false;
         let mut max_glyph_x = 0i32;
         let mut any_synth_bold = false;
         let mut any_synth_italic = false;
+        let mut any_used_coretext = false;
 
         for g in run.glyphs {
             let phys = g.physical((0.0, 0.0), 1.0);
             let (synth_bold, synth_italic, allow_fake_italic) =
                 self.synthetic_needed(phys.cache_key, bold, italic);
-            let Some(img) = self.render_swash_image(phys.cache_key, allow_fake_italic) else {
+            let Some((img, used_coretext)) =
+                self.render_swash_image(phys.cache_key, allow_fake_italic, synth_italic, true)
+            else {
                 continue;
             };
             if img.placement.width == 0 || img.placement.height == 0 {
@@ -909,7 +1094,8 @@ impl GlyphAtlas {
                 has_color = true;
             } else {
                 any_synth_bold |= synth_bold;
-                any_synth_italic |= synth_italic;
+                any_synth_italic |= synth_italic && !used_coretext;
+                any_used_coretext |= used_coretext;
             }
             let gx = phys.x + img.placement.left;
             let gy = baseline.round() as i32 - img.placement.top;
@@ -948,7 +1134,7 @@ impl GlyphAtlas {
             if any_synth_bold {
                 apply_synthetic_bold_inplace(&mut canvas, canvas_w, canvas_h);
             }
-            if self.font_thicken {
+            if self.font_thicken && !any_used_coretext {
                 apply_font_thickening(&mut canvas, canvas_w, canvas_h, self.font_thicken_strength);
             }
             self.upload_sliced_canvas(canvas, canvas_w, canvas_h, slice_count, false)
@@ -1357,15 +1543,23 @@ fn resolve_existing_family(font_system: &FontSystem, requested: &str) -> Option<
     if trimmed.is_empty() {
         return None;
     }
-    font_system
-        .db()
-        .faces()
-        .any(|face| {
+    let has_family = |name: &str| {
+        font_system.db().faces().any(|face| {
             face.families
                 .iter()
-                .any(|(fam, _)| fam.eq_ignore_ascii_case(trimmed))
+                .any(|(fam, _)| fam.eq_ignore_ascii_case(name))
         })
-        .then(|| trimmed.to_owned())
+    };
+    if has_family(trimmed) {
+        return Some(trimmed.to_owned());
+    }
+    #[cfg(target_os = "macos")]
+    if (trimmed.eq_ignore_ascii_case("SF Mono") || trimmed.eq_ignore_ascii_case("SFMono"))
+        && has_family(".SF NS Mono")
+    {
+        return Some(".SF NS Mono".to_owned());
+    }
+    None
 }
 
 fn resolve_monospace_family(font_system: &FontSystem, requested: &str) -> String {

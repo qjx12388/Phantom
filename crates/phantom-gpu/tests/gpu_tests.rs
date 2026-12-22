@@ -1093,3 +1093,140 @@ fn font_blending_and_ui_text_uv_shader_contracts() {
     assert!(ui_wgsl.contains("mix(raw_uv0, raw_uv1, c)"));
     assert!(ui_wgsl.contains("clamp(in.uv, in.uv_min, in.uv_max)"));
 }
+
+#[test]
+fn non_ligature_operator_run_reuses_cached_single_cell_glyph() {
+    let mut atlas = GlyphAtlas::new("Menlo", 13.0, 1.0);
+    let dash = atlas
+        .get_ascii(b'-', false, false)
+        .expect("dash glyph should rasterize");
+    let slices = atlas.shape_run("--", 2, false, false);
+    assert_eq!(slices, vec![Some(dash), Some(dash)]);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_pingfang_cjk_regular_and_bold_and_coretext_smoothing() {
+    let mut atlas = GlyphAtlas::new("Menlo", 13.0, 1.0);
+    let metrics = atlas.metrics();
+    let sample_sum = |atlas: &mut GlyphAtlas, ch: char, bold: bool| -> (phantom_gpu::AtlasGlyph, u64) {
+        atlas.pending_uploads.clear();
+        let g = atlas
+            .get_char(ch, bold, false, None)
+            .unwrap_or_else(|| panic!("missing CJK glyph {ch} (bold={bold})"));
+        assert!(!g.is_color);
+        assert!(g.w > 0 && g.h > 0);
+        assert!(
+            (g.left as f32 + g.w as f32) <= 2.0 * metrics.cell_w + 1.0,
+            "glyph {ch} (bold={bold}) exceeded 2*cell_w: {} + {} > {}",
+            g.left,
+            g.w,
+            2.0 * metrics.cell_w
+        );
+        let sum: u64 = atlas
+            .pending_uploads
+            .last()
+            .expect("expected upload for uncached glyph")
+            .data
+            .iter()
+            .map(|&v| v as u64)
+            .sum();
+        (g, sum)
+    };
+
+    for ch in ['中', '设', '计', '（', '）'] {
+        let (_, reg_sum) = sample_sum(&mut atlas, ch, false);
+        let (_, bold_sum) = sample_sum(&mut atlas, ch, true);
+        assert_ne!(
+            reg_sum, bold_sum,
+            "expected PingFang SC bold coverage to differ from regular for {ch}"
+        );
+        assert!(
+            bold_sum > reg_sum,
+            "expected PingFang SC bold ({bold_sum}) > regular ({reg_sum}) for {ch}"
+        );
+    }
+
+    // CoreText font smoothing (`font_thicken = true`) increases ink coverage cleanly.
+    let mut unthick = GlyphAtlas::new("Menlo", 13.0, 1.0);
+    unthick.pending_uploads.clear();
+    let g_unthick = unthick.get_ascii(b'E', false, false).unwrap();
+    let sum_unthick: u64 = unthick
+        .pending_uploads
+        .last()
+        .unwrap()
+        .data
+        .iter()
+        .map(|&v| v as u64)
+        .sum();
+
+    let mut thick = GlyphAtlas::new("Menlo", 13.0, 1.0);
+    let opts = RenderStyleOptions {
+        font_thicken: true,
+        font_thicken_strength: 255,
+        ..Default::default()
+    };
+    assert!(thick.apply_style_options(&opts));
+    thick.pending_uploads.clear();
+    let g_thick = thick.get_ascii(b'E', false, false).unwrap();
+    let sum_thick: u64 = thick
+        .pending_uploads
+        .last()
+        .unwrap()
+        .data
+        .iter()
+        .map(|&v| v as u64)
+        .sum();
+
+    assert!(g_thick.w >= g_unthick.w && g_thick.h > 0);
+    assert!(
+        sum_thick > sum_unthick,
+        "expected CoreText smooth coverage ({sum_thick}) > non-smooth ({sum_unthick})"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_explicit_sf_mono_still_resolves_with_weights() {
+    let mut sf = GlyphAtlas::new("SF Mono", 13.0, 1.0);
+    assert!(
+        matches!(sf.font_family(), "SF Mono" | ".SF NS Mono"),
+        "expected explicit 'SF Mono' to resolve to SF Mono, got {:?}",
+        sf.font_family()
+    );
+
+    let sample_sum =
+        |atlas: &mut GlyphAtlas, bold: bool, italic: bool| -> (phantom_gpu::AtlasGlyph, u64) {
+            atlas.pending_uploads.clear();
+            let g = atlas
+                .get_ascii(b'E', bold, italic)
+                .unwrap_or_else(|| panic!("missing SF Mono 'E' (bold={bold}, italic={italic})"));
+            assert!(g.w > 0 && g.h > 0);
+            let sum: u64 = atlas
+                .pending_uploads
+                .last()
+                .expect("expected upload for uncached glyph")
+                .data
+                .iter()
+                .map(|&v| v as u64)
+                .sum();
+            (g, sum)
+        };
+
+    let (_, reg_sum) = sample_sum(&mut sf, false, false);
+    let (_, bold_sum) = sample_sum(&mut sf, true, false);
+    let (_, _ital_sum) = sample_sum(&mut sf, false, true);
+    let (_, _bi_sum) = sample_sum(&mut sf, true, true);
+    assert!(
+        bold_sum > reg_sum,
+        "expected SF Mono Bold coverage ({bold_sum}) > Regular ({reg_sum})"
+    );
+
+    let mut hi_dpi = GlyphAtlas::new("", 14.0, 2.0);
+    for ch in ['⌘', '⇧', '⌥', '⌃', '↩', '⌫', '↑', '↓'] {
+        let g = hi_dpi
+            .get_char(ch, false, false, Some(25.0))
+            .unwrap_or_else(|| panic!("missing macOS shortcut symbol glyph: {ch}"));
+        assert!(g.w > 0 && g.h > 0, "empty glyph for {ch}");
+    }
+}

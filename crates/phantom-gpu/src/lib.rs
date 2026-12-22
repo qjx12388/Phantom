@@ -2,6 +2,8 @@ pub mod atlas;
 pub mod builtin_glyphs;
 pub mod custom_shader;
 pub mod image_pipeline;
+#[cfg(target_os = "macos")]
+mod macos_font;
 pub mod renderer;
 pub mod style;
 
