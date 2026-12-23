@@ -905,3 +905,400 @@ fn chrome_tab_drag_reorder_detach_and_window_merge_helpers() {
     assert_eq!(find_merge_target_window(920.0, 130.0, &windows), None);
 }
 
+#[test]
+fn workspace_store_round_trip_bundles_and_restore_policy() {
+    use phantom_app::workspace_store::{
+        SavedLayoutNode, SavedPane, SavedPaneKind, SavedSplitAxis, SavedTab, SavedWindow,
+        WorkspaceSnapshot, WorkspaceStoreFile, bundles_sorted_recent, encode_split_tree,
+        find_bundle, load_store, rebuild_layout_from_saved, save_store_atomic,
+        should_prompt_restore_for_mode, upsert_bundle,
+    };
+    use phantom_config::SshProfile;
+    use phantom_ui::layout::{PaneId, SplitAxis, SplitNode};
+
+    // Build a 3-level nested split tree with non-0.5 ratios.
+    let tree = SplitNode::Split {
+        axis: SplitAxis::Horizontal,
+        ratio: 0.35,
+        first: Box::new(SplitNode::Leaf(PaneId(1))),
+        second: Box::new(SplitNode::Split {
+            axis: SplitAxis::Vertical,
+            ratio: 0.62,
+            first: Box::new(SplitNode::Split {
+                axis: SplitAxis::Horizontal,
+                ratio: 0.25,
+                first: Box::new(SplitNode::Leaf(PaneId(2))),
+                second: Box::new(SplitNode::Leaf(PaneId(3))),
+            }),
+            second: Box::new(SplitNode::Leaf(PaneId(4))),
+        }),
+    };
+    let ssh_prof = SshProfile {
+        name: "prod".into(),
+        host: "example.com".into(),
+        port: 2222,
+        user: "deploy".into(),
+        identity_file: Some("/tmp/id_ed25519".into()),
+        startup_cmd: None,
+    };
+    let (nodes, active_idx, zoomed_idx) =
+        encode_split_tree(&tree, PaneId(3), Some(PaneId(4)), &|pid| match pid.0 {
+            1 => SavedPane {
+                kind: SavedPaneKind::Local,
+                title: "editor".into(),
+                cwd: Some("/tmp/project".into()),
+                readonly: true,
+                remote_session_id: None,
+                foreground_command: Some("nvim src/main.rs".into()),
+                content_vt_lz4: phantom_app::workspace_store::encode_vt_blob("hello \x1b[32mworld\x1b[0m"),
+                alt_screen_vt_lz4: phantom_app::workspace_store::encode_vt_blob("VIM VIEW"),
+                ssh_profile: None,
+            },
+            2 => SavedPane {
+                kind: SavedPaneKind::Ssh,
+                title: "prod-ssh".into(),
+                cwd: None,
+                readonly: false,
+                remote_session_id: None,
+                foreground_command: None,
+                content_vt_lz4: None,
+                alt_screen_vt_lz4: None,
+                ssh_profile: Some(ssh_prof.clone()),
+            },
+            3 => SavedPane {
+                kind: SavedPaneKind::Remote,
+                title: "daemon".into(),
+                cwd: None,
+                readonly: false,
+                remote_session_id: Some(77),
+                foreground_command: None,
+                content_vt_lz4: None,
+                alt_screen_vt_lz4: None,
+                ssh_profile: None,
+            },
+            _ => SavedPane {
+                kind: SavedPaneKind::Local,
+                title: "logs".into(),
+                cwd: Some("/var/log".into()),
+                readonly: false,
+                remote_session_id: None,
+                foreground_command: None,
+                content_vt_lz4: None,
+                alt_screen_vt_lz4: None,
+                ssh_profile: None,
+            },
+        });
+    assert_eq!(active_idx, 2);
+    assert_eq!(zoomed_idx, Some(3));
+
+    let snap = WorkspaceSnapshot {
+        saved_at_unix_secs: 1_700_000_123,
+        active_window_index: 1,
+        windows: vec![
+            SavedWindow {
+                width: 1280.0,
+                height: 800.0,
+                x: Some(40),
+                y: Some(60),
+                maximized: false,
+                font_size: 14.5,
+                opacity_override: Some(0.92),
+                decorations_override: Some(true),
+                float_on_top: true,
+                title_override: Some("Main".into()),
+                active_tab: 0,
+                tabs: vec![SavedTab {
+                    title: "Dev".into(),
+                    custom_title: true,
+                    active_pane_index: active_idx,
+                    zoomed_pane_index: zoomed_idx,
+                    nodes,
+                }],
+            },
+            SavedWindow {
+                width: 960.0,
+                height: 640.0,
+                x: Some(1340),
+                y: Some(80),
+                maximized: true,
+                font_size: 13.0,
+                opacity_override: None,
+                decorations_override: None,
+                float_on_top: false,
+                title_override: None,
+                active_tab: 0,
+                tabs: vec![SavedTab {
+                    title: "Monitor".into(),
+                    custom_title: false,
+                    active_pane_index: 0,
+                    zoomed_pane_index: None,
+                    nodes: vec![SavedLayoutNode {
+                        axis: None,
+                        ratio: None,
+                        pane: Some(SavedPane {
+                            kind: SavedPaneKind::Local,
+                            title: "top".into(),
+                            cwd: Some("/tmp".into()),
+                            readonly: false,
+                            remote_session_id: None,
+                            foreground_command: None,
+                            content_vt_lz4: None,
+                            alt_screen_vt_lz4: None,
+                            ssh_profile: None,
+                        }),
+                    }],
+                }],
+            },
+        ],
+    };
+
+    assert_eq!(snap.total_tabs(), 2);
+    assert_eq!(snap.total_panes(), 5);
+    assert_eq!(snap.summary_label(), "2 windows · 2 tabs · 5 panes");
+
+    // Atomic TOML save/load round-trip (verifies scalar-before-table ordering).
+    let mut store = WorkspaceStoreFile {
+        last_session: Some(snap.clone()),
+        ..WorkspaceStoreFile::default()
+    };
+    assert!(upsert_bundle(&mut store, "   ", snap.clone()).is_none());
+    let mut older_snap = snap.clone();
+    older_snap.saved_at_unix_secs = 1_700_000_010;
+    assert_eq!(upsert_bundle(&mut store, "  Alpha ", older_snap), Some("Alpha".into()));
+    let mut newer_snap = snap.clone();
+    newer_snap.saved_at_unix_secs = 1_700_000_500;
+    assert_eq!(upsert_bundle(&mut store, "Beta", newer_snap.clone()), Some("Beta".into()));
+    // Case-insensitive overwrite updates name and timestamp.
+    let mut updated_alpha = snap.clone();
+    updated_alpha.saved_at_unix_secs = 1_700_000_900;
+    assert_eq!(upsert_bundle(&mut store, "alpha", updated_alpha), Some("alpha".into()));
+    assert_eq!(store.bundles.len(), 2);
+    assert_eq!(
+        bundles_sorted_recent(&store)
+            .into_iter()
+            .map(|b| b.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["alpha", "Beta"]
+    );
+    assert!(find_bundle(&store, "BETA").is_some());
+
+    let path = temp_file("workspaces.toml", "");
+    save_store_atomic(&path, &store).expect("atomic save");
+    let loaded = load_store(&path);
+    let _ = std::fs::remove_file(&path);
+    assert_eq!(loaded, store);
+
+    // Rebuild split layout and verify topology, ratios, custom titles, active/zoomed pane, and unique IDs.
+    let mut next_id = 100u64;
+    let (layout, custom_titles, panes) = rebuild_layout_from_saved(
+        &loaded.last_session.as_ref().unwrap().windows[0].tabs,
+        0,
+        &mut || {
+            let id = PaneId(next_id);
+            next_id += 1;
+            id
+        },
+    );
+    assert_eq!(panes.len(), 4);
+    assert_eq!(custom_titles.len(), 1);
+    assert!(custom_titles.contains(&layout.tabs[0].id));
+    assert_eq!(layout.active_pane(), panes[2].0);
+    assert_eq!(layout.tabs[0].zoomed_pane, Some(panes[3].0));
+    assert!(panes[0].1.readonly);
+    assert_eq!(panes[1].1.ssh_profile.as_ref(), Some(&ssh_prof));
+    assert_eq!(panes[2].1.remote_session_id, Some(77));
+    match &layout.tabs[0].root {
+        SplitNode::Split { axis, ratio, second, .. } => {
+            assert_eq!(*axis, SplitAxis::Horizontal);
+            assert!((*ratio - 0.35).abs() < 1e-4);
+            match second.as_ref() {
+                SplitNode::Split { axis: a2, ratio: r2, first: f2, .. } => {
+                    assert_eq!(*a2, SplitAxis::Vertical);
+                    assert!((*r2 - 0.62).abs() < 1e-4);
+                    match f2.as_ref() {
+                        SplitNode::Split { axis: a3, ratio: r3, .. } => {
+                            assert_eq!(*a3, SplitAxis::Horizontal);
+                            assert!((*r3 - 0.25).abs() < 1e-4);
+                        }
+                        _ => panic!("expected level-3 horizontal split"),
+                    }
+                }
+                _ => panic!("expected level-2 vertical split"),
+            }
+        }
+        _ => panic!("expected root horizontal split"),
+    }
+
+    // Content blob encode/decode, decompression-bomb rejection, replay banner, and legacy TOML compat.
+    {
+        use phantom_app::workspace_store::{
+            MAX_DECOMPRESSED_VT_BYTES, build_restore_replay_bytes, decode_vt_blob, encode_vt_blob,
+        };
+        assert!(encode_vt_blob("").is_none());
+        let blob = encode_vt_blob("line1\r\n\x1b[31mred\x1b[0m").expect("blob");
+        assert_eq!(
+            decode_vt_blob(&blob).as_deref(),
+            Some("line1\r\n\x1b[31mred\x1b[0m".as_bytes())
+        );
+
+        let mut bomb = ((MAX_DECOMPRESSED_VT_BYTES as u32) + 1024).to_le_bytes().to_vec();
+        bomb.extend_from_slice(&[0u8; 16]);
+        let bomb_b64 = base64_encode(&bomb);
+        assert!(decode_vt_blob(&bomb_b64).is_none());
+
+        let replay = String::from_utf8(
+            build_restore_replay_bytes(&panes[0].1).expect("replay expected"),
+        )
+        .unwrap();
+        assert!(replay.contains("hello \x1b[32mworld\x1b[0m"));
+        assert!(replay.contains("Saved screen snapshot"));
+        assert!(replay.contains("VIM VIEW"));
+        assert!(replay.contains("was running: nvim src/main.rs"));
+        assert!(build_restore_replay_bytes(&panes[3].1).is_none());
+
+        let legacy_toml = r#"
+version = 1
+[[bundles]]
+name = "Old"
+saved_at_unix_secs = 1
+[bundles.snapshot]
+saved_at_unix_secs = 1
+active_window_index = 0
+[[bundles.snapshot.windows]]
+width = 800.0
+height = 600.0
+font_size = 13.0
+[[bundles.snapshot.windows.tabs]]
+title = "Shell"
+[[bundles.snapshot.windows.tabs.nodes]]
+[bundles.snapshot.windows.tabs.nodes.pane]
+kind = "local"
+title = "~"
+cwd = "/tmp"
+readonly = false
+"#;
+        let legacy_path = temp_file("legacy-workspaces.toml", legacy_toml);
+        let legacy = load_store(&legacy_path);
+        let _ = std::fs::remove_file(&legacy_path);
+        assert_eq!(legacy.bundles.len(), 1);
+        let lp = legacy.bundles[0].snapshot.windows[0].tabs[0].nodes[0]
+            .pane
+            .as_ref()
+            .unwrap();
+        assert!(lp.foreground_command.is_none());
+        assert!(lp.content_vt_lz4.is_none());
+        assert!(lp.alt_screen_vt_lz4.is_none());
+    }
+
+    // Truncated/corrupt node stream falls back cleanly to a single valid leaf pane.
+    let bad_tabs = vec![SavedTab {
+        title: "Broken".into(),
+        custom_title: false,
+        active_pane_index: 5,
+        zoomed_pane_index: Some(9),
+        nodes: vec![SavedLayoutNode {
+            axis: Some(SavedSplitAxis::Horizontal),
+            ratio: Some(0.5),
+            pane: None,
+        }],
+    }];
+    let (fb_layout, _, fb_panes) = rebuild_layout_from_saved(&bad_tabs, 0, &mut || {
+        let id = PaneId(next_id);
+        next_id += 1;
+        id
+    });
+    assert_eq!(fb_panes.len(), 1);
+    assert_eq!(fb_layout.active_pane(), fb_panes[0].0);
+    assert_eq!(fb_layout.tabs[0].zoomed_pane, None);
+
+    // Restore prompt policy across default / never / always.
+    let plain_1x1x1 = WorkspaceSnapshot {
+        saved_at_unix_secs: 0,
+        active_window_index: 0,
+        windows: vec![SavedWindow {
+            width: 800.0,
+            height: 600.0,
+            x: None,
+            y: None,
+            maximized: false,
+            font_size: 13.0,
+            opacity_override: None,
+            decorations_override: None,
+            float_on_top: false,
+            title_override: None,
+            active_tab: 0,
+            tabs: vec![SavedTab {
+                title: "Shell".into(),
+                custom_title: false,
+                active_pane_index: 0,
+                zoomed_pane_index: None,
+                nodes: vec![SavedLayoutNode {
+                    axis: None,
+                    ratio: None,
+                    pane: Some(SavedPane {
+                        kind: SavedPaneKind::Local,
+                        title: String::new(),
+                        cwd: None,
+                        readonly: false,
+                        remote_session_id: None,
+                        foreground_command: None,
+                        content_vt_lz4: None,
+                        alt_screen_vt_lz4: None,
+                        ssh_profile: None,
+                    }),
+                }],
+            }],
+        }],
+    };
+    let mut split_1x1x2 = plain_1x1x1.clone();
+    split_1x1x2.windows[0].tabs[0].nodes = vec![
+        SavedLayoutNode {
+            axis: Some(SavedSplitAxis::Horizontal),
+            ratio: Some(0.5),
+            pane: None,
+        },
+        SavedLayoutNode {
+            axis: None,
+            ratio: None,
+            pane: Some(SavedPane {
+                kind: SavedPaneKind::Local,
+                title: String::new(),
+                cwd: None,
+                readonly: false,
+                remote_session_id: None,
+                foreground_command: None,
+                content_vt_lz4: None,
+                alt_screen_vt_lz4: None,
+                ssh_profile: None,
+            }),
+        },
+        SavedLayoutNode {
+            axis: None,
+            ratio: None,
+            pane: Some(SavedPane {
+                kind: SavedPaneKind::Local,
+                title: String::new(),
+                cwd: None,
+                readonly: false,
+                remote_session_id: None,
+                foreground_command: None,
+                content_vt_lz4: None,
+                alt_screen_vt_lz4: None,
+                ssh_profile: None,
+            }),
+        },
+    ];
+    let mut multi_tab_1x2x2 = plain_1x1x1.clone();
+    multi_tab_1x2x2.windows[0]
+        .tabs
+        .push(plain_1x1x1.windows[0].tabs[0].clone());
+
+    assert!(!should_prompt_restore_for_mode(&plain_1x1x1, "default"));
+    assert!(should_prompt_restore_for_mode(&plain_1x1x1, "always"));
+    assert!(!should_prompt_restore_for_mode(&plain_1x1x1, "never"));
+    assert!(should_prompt_restore_for_mode(&split_1x1x2, "default"));
+    assert!(should_prompt_restore_for_mode(&multi_tab_1x2x2, "default"));
+    assert!(should_prompt_restore_for_mode(&snap, "default"));
+    assert!(!should_prompt_restore_for_mode(&snap, "never"));
+    assert!(!should_prompt_restore_for_mode(&WorkspaceSnapshot::default(), "always"));
+}

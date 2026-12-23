@@ -76,6 +76,10 @@ pub enum MenuAction {
     // Font configuration (View menu)
     SelectFontFamily = 61,
     SetFontSize = 62,
+
+    // Workspace bundle persistence (File menu)
+    SaveWorkspaceBundle = 63,
+    RestoreWorkspaceBundle = 64,
 }
 
 impl MenuAction {
@@ -143,6 +147,8 @@ impl MenuAction {
             60 => Some(Self::Help),
             61 => Some(Self::SelectFontFamily),
             62 => Some(Self::SetFontSize),
+            63 => Some(Self::SaveWorkspaceBundle),
+            64 => Some(Self::RestoreWorkspaceBundle),
             _ => None,
         }
     }

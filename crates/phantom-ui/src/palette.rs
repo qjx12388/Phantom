@@ -16,6 +16,8 @@ pub enum PaletteAction {
     ResetZoom,
     SelectFontFamily,
     SetFontSize,
+    SaveWorkspaceBundle,
+    RestoreWorkspaceBundle,
     JumpPrevPrompt,
     JumpNextPrompt,
 }
@@ -116,6 +118,16 @@ pub const PALETTE_ENTRIES: &[PaletteEntry] = &[
     PaletteEntry {
         action: PaletteAction::SetFontSize,
         label: "Set Font Size…",
+        shortcut: "",
+    },
+    PaletteEntry {
+        action: PaletteAction::SaveWorkspaceBundle,
+        label: "Save Workspace Bundle…",
+        shortcut: "",
+    },
+    PaletteEntry {
+        action: PaletteAction::RestoreWorkspaceBundle,
+        label: "Restore Workspace Bundle…",
         shortcut: "",
     },
 ];
@@ -853,6 +865,14 @@ impl CommandPalette {
                 PaletteAction::SetFontSize => (
                     "prompt_font_size",
                     "Choose or enter and save the default terminal font size.",
+                ),
+                PaletteAction::SaveWorkspaceBundle => (
+                    "save_workspace_bundle",
+                    "Save all open windows, tabs, splits, and sessions as a named bundle.",
+                ),
+                PaletteAction::RestoreWorkspaceBundle => (
+                    "restore_workspace_bundle",
+                    "Reopen a saved workspace bundle of windows, tabs, splits, and sessions.",
                 ),
                 _ => continue,
             };

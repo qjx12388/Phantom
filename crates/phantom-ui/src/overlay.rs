@@ -212,6 +212,7 @@ pub enum ProgressState {
 pub enum ConfirmDialogAction {
     CloseSurface,
     PasteUnsafe,
+    RestoreSession,
     Custom(String),
 }
 
@@ -283,6 +284,21 @@ impl ConfirmDialog {
             "Paste",
             "Cancel",
             ConfirmDialogAction::PasteUnsafe,
+        )
+    }
+
+    pub fn restore_session(window_count: usize, tab_count: usize, pane_count: usize) -> Self {
+        let w = if window_count == 1 { "window" } else { "windows" };
+        let t = if tab_count == 1 { "tab" } else { "tabs" };
+        let p = if pane_count == 1 { "pane" } else { "panes" };
+        Self::new(
+            "Restore Previous Session?",
+            format!(
+                "Previous session has {window_count} {w}, {tab_count} {t}, and {pane_count} {p}. Restore previous windows, tabs, and split layouts?"
+            ),
+            "Restore",
+            "Start Fresh",
+            ConfirmDialogAction::RestoreSession,
         )
     }
 

@@ -2877,6 +2877,7 @@ version = "0.0.4"
 dependencies = [
  "arboard",
  "dirs",
+ "lz4_flex",
  "objc2 0.5.3",
  "objc2-app-kit 0.2.2",
  "objc2-foundation 0.2.2",
@@ -2888,7 +2889,9 @@ dependencies = [
  "phantom-ui",
  "phantom-vt",
  "regex-automata",
+ "serde",
  "tokio",
+ "toml",
  "tracing",
  "winit",
 ]

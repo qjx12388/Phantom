@@ -1198,3 +1198,152 @@ fn chrome_tab_bar_hit_tests_reorder_close_and_context_menu() {
     assert!(p_after.0 > 42);
 }
 
+#[test]
+fn restore_dialog_layout_from_parts_switcher_save_and_palette_entries() {
+    use phantom_ui::layout::{PaneId, SplitNode, Tab, TabId};
+    use phantom_ui::switcher::SwitcherTarget;
+
+    // 1. ConfirmDialog::restore_session singular/plural labels & enter/escape.
+    let mut ui = UiState::new(false);
+    let single = ConfirmDialog::restore_session(1, 1, 1);
+    assert_eq!(single.title, "Restore Previous Session?");
+    assert!(single.message.contains("1 window, 1 tab, and 1 pane."));
+    assert_eq!(single.action, ConfirmDialogAction::RestoreSession);
+    assert_eq!(single.confirm_label, "Restore");
+    assert_eq!(single.cancel_label, "Start Fresh");
+
+    let multi = ConfirmDialog::restore_session(2, 3, 6);
+    assert!(multi.message.contains("2 windows, 3 tabs, and 6 panes."));
+    ui.confirm_dialog = Some(multi);
+    assert_eq!(
+        ui.confirm_dialog_enter(),
+        Some((ConfirmDialogHit::Confirm, ConfirmDialogAction::RestoreSession))
+    );
+    ui.confirm_dialog = Some(ConfirmDialog::restore_session(2, 3, 6));
+    assert_eq!(
+        ui.confirm_dialog_escape(),
+        Some(ConfirmDialogAction::RestoreSession)
+    );
+
+    // 2. WorkspaceLayout::from_parts advances allocators beyond restored IDs.
+    let tabs = vec![
+        Tab {
+            id: TabId(5),
+            title: "Editor".into(),
+            root: SplitNode::Split {
+                axis: SplitAxis::Horizontal,
+                ratio: 0.35,
+                first: Box::new(SplitNode::Leaf(PaneId(10))),
+                second: Box::new(SplitNode::Leaf(PaneId(27))),
+            },
+            active_pane: PaneId(27),
+            zoomed_pane: Some(PaneId(27)),
+        },
+        Tab {
+            id: TabId(9),
+            title: "Logs".into(),
+            root: SplitNode::Leaf(PaneId(14)),
+            active_pane: PaneId(14),
+            zoomed_pane: None,
+        },
+    ];
+    let mut layout = WorkspaceLayout::from_parts(tabs, 5, 1, 1);
+    assert_eq!(layout.active_tab, 1);
+    assert_eq!(layout.active_pane(), PaneId(14));
+    let new_pane = layout.split_active(SplitAxis::Vertical);
+    assert!(new_pane.0 > 27);
+    let new_tab_pane = layout.new_tab("Extra");
+    assert!(new_tab_pane.0 > new_pane.0);
+    assert!(layout.tabs.last().unwrap().id.0 > 9);
+
+    let fallback = WorkspaceLayout::from_parts(Vec::new(), 3, 1, 1);
+    assert_eq!(fallback.tabs.len(), 1);
+    assert_eq!(fallback.active_tab, 0);
+
+    // 3. SessionSwitcher save-prompt default name, spaces, case-insensitive dedupe, and rename prompts.
+    ui.switcher.open_workspace_save_prompt(
+        vec![("Backend".into(), "2 windows · 4 panes".into())],
+        "Workspace 2",
+        "2 windows · 3 tabs · 6 panes",
+    );
+    let initial_hits = ui.switcher.filtered();
+    assert_eq!(initial_hits.len(), 2);
+    assert_eq!(initial_hits[0].label, "Save as \"Workspace 2\"");
+    assert_eq!(initial_hits[1].label, "Backend");
+    assert!(matches!(
+        ui.switcher.accept(),
+        Some(SwitcherTarget::SaveWorkspaceBundle(ref name)) if name == "Workspace 2"
+    ));
+
+    ui.switcher.open_workspace_save_prompt(
+        vec![("Backend".into(), "2 windows · 4 panes".into())],
+        "Workspace 2",
+        "2 windows · 3 tabs · 6 panes",
+    );
+    ui.switcher.push_query("  My Project  ");
+    let hits = ui.switcher.filtered();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].label, "Save as \"My Project\"");
+    assert_eq!(hits[0].subtitle, "2 windows · 3 tabs · 6 panes");
+    assert!(matches!(
+        ui.switcher.accept(),
+        Some(SwitcherTarget::SaveWorkspaceBundle(ref name)) if name == "My Project"
+    ));
+
+    ui.switcher.open_workspace_save_prompt(
+        vec![("Backend".into(), "2 windows · 4 panes".into())],
+        "Workspace 2",
+        "2 windows · 3 tabs · 6 panes",
+    );
+    ui.switcher.push_query("backend");
+    let dup_hits = ui.switcher.filtered();
+    assert_eq!(dup_hits.len(), 1);
+    assert_eq!(dup_hits[0].label, "Backend");
+    assert!(matches!(
+        ui.switcher.accept(),
+        Some(SwitcherTarget::SaveWorkspaceBundle(ref name)) if name == "Backend"
+    ));
+
+    ui.switcher.open_rename_tab_prompt(1, "Old Tab");
+    assert!(ui.switcher.query_selected_all);
+    ui.switcher.push_query("Logs Tab");
+    assert!(matches!(
+        ui.switcher.accept(),
+        Some(SwitcherTarget::RenameTab { tab_idx: 1, ref title }) if title == "Logs Tab"
+    ));
+
+    ui.switcher.open_rename_terminal_prompt(PaneId(7), "zsh");
+    assert!(matches!(
+        ui.switcher.accept(),
+        Some(SwitcherTarget::RenameTerminal { pane_id: PaneId(7), ref title }) if title == "zsh"
+    ));
+
+    ui.switcher.open_rename_window_prompt("Main");
+    ui.switcher.clear_query();
+    assert_eq!(ui.switcher.filtered()[0].label, "Reset Window Title (Default)");
+    assert!(matches!(
+        ui.switcher.accept(),
+        Some(SwitcherTarget::RenameWindow(ref s)) if s.is_empty()
+    ));
+
+    // 4. Palette exposes bundle entries while Ghostty entry count stays 91.
+    assert_eq!(GHOSTTY_PALETTE_ENTRIES.len(), 91);
+    ui.palette.toggle();
+    ui.palette.query = "workspace bundle".into();
+    let p_hits = ui.palette.filtered_items();
+    let labels: Vec<&str> = p_hits.iter().map(|(_, item)| item.label.as_str()).collect();
+    assert!(labels.contains(&"Save Workspace Bundle…"));
+    assert!(labels.contains(&"Restore Workspace Bundle…"));
+    assert!(p_hits.iter().any(|(_, item)| {
+        matches!(
+            item.command,
+            PaletteCommand::Builtin(PaletteAction::SaveWorkspaceBundle)
+        )
+    }));
+    assert!(p_hits.iter().any(|(_, item)| {
+        matches!(
+            item.command,
+            PaletteCommand::Builtin(PaletteAction::RestoreWorkspaceBundle)
+        )
+    }));
+}

@@ -7,7 +7,7 @@ use objc2::{ClassType, DeclaredClass, declare_class, msg_send_id, sel};
 use objc2_app_kit::{
     NSAlert, NSAlternateKeyMask, NSApplication, NSColor, NSCommandKeyMask, NSControlKeyMask,
     NSControlStateValueOff, NSControlStateValueOn, NSEventModifierFlags, NSMenu, NSMenuItem,
-    NSScreen, NSShiftKeyMask, NSTextField, NSTitlebarSeparatorStyle, NSToolbar, NSView,
+    NSScreen, NSShiftKeyMask, NSTitlebarSeparatorStyle, NSToolbar, NSView,
     NSWindowButton, NSWindowCollectionBehavior, NSWindowStyleMask, NSWindowToolbarStyle,
 };
 use objc2_foundation::{MainThreadMarker, NSObject, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString};
@@ -773,6 +773,8 @@ fn menu_action_to_ghostty_action(action: MenuAction) -> Option<&'static str> {
         MenuAction::ResetFontSize => Some("reset_font_size"),
         MenuAction::SelectFontFamily => Some("prompt_font_family"),
         MenuAction::SetFontSize => Some("prompt_font_size"),
+        MenuAction::SaveWorkspaceBundle => Some("save_workspace_bundle"),
+        MenuAction::RestoreWorkspaceBundle => Some("restore_workspace_bundle"),
         MenuAction::ChangeTerminalTitle => Some("prompt_surface_title"),
         MenuAction::ChangeTabTitle => Some("prompt_tab_title"),
         MenuAction::ToggleReadonly => Some("toggle_readonly"),
@@ -1033,6 +1035,23 @@ pub fn install_menu_bar() -> Option<MacMenuState> {
         MenuAction::NewTab,
         "t",
         cmd,
+    ));
+    file_menu.addItem(&NSMenuItem::separatorItem(mtm));
+    file_menu.addItem(&make_action_item(
+        mtm,
+        &target,
+        "Save Workspace Bundle…",
+        MenuAction::SaveWorkspaceBundle,
+        "",
+        empty_mod,
+    ));
+    file_menu.addItem(&make_action_item(
+        mtm,
+        &target,
+        "Restore Workspace Bundle…",
+        MenuAction::RestoreWorkspaceBundle,
+        "",
+        empty_mod,
     ));
     file_menu.addItem(&NSMenuItem::separatorItem(mtm));
     file_menu.addItem(&make_action_item(
@@ -1603,37 +1622,5 @@ pub fn show_info_alert(title: &str, message: &str) {
         alert.setInformativeText(&NSString::from_str(message));
         alert.addButtonWithTitle(&NSString::from_str("OK"));
         let _ = alert.runModal();
-    }
-}
-
-pub fn prompt_text_dialog(title: &str, message: &str, initial: &str) -> Option<String> {
-    let mtm = MainThreadMarker::new()?;
-    unsafe {
-        let alert = NSAlert::new(mtm);
-        alert.setMessageText(&NSString::from_str(title));
-        alert.setInformativeText(&NSString::from_str(message));
-        alert.addButtonWithTitle(&NSString::from_str("OK"));
-        alert.addButtonWithTitle(&NSString::from_str("Cancel"));
-
-        let field = NSTextField::initWithFrame(
-            mtm.alloc(),
-            NSRect::new(
-                objc2_foundation::NSPoint::new(0.0, 0.0),
-                objc2_foundation::NSSize::new(280.0, 24.0),
-            ),
-        );
-        field.setStringValue(&NSString::from_str(initial));
-        alert.setAccessoryView(Some(&field));
-        if let Some(win) = NSApplication::sharedApplication(mtm).keyWindow() {
-            win.makeFirstResponder(Some(&field));
-        }
-
-        // NSAlertFirstButtonReturn == 1000
-        let resp = alert.runModal();
-        if resp == 1000 {
-            Some(field.stringValue().to_string())
-        } else {
-            None
-        }
     }
 }

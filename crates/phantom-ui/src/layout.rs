@@ -392,6 +392,41 @@ impl WorkspaceLayout {
         }
     }
 
+    pub fn from_parts(
+        tabs: Vec<Tab>,
+        active_tab: usize,
+        next_pane_id: u64,
+        next_tab_id: u64,
+    ) -> Self {
+        if tabs.is_empty() {
+            return Self::new();
+        }
+        let mut max_pane_id = 0u64;
+        let mut max_tab_id = 0u64;
+        let mut ids = Vec::new();
+        for tab in &tabs {
+            max_tab_id = max_tab_id.max(tab.id.0);
+            ids.clear();
+            tab.root.collect_panes(&mut ids);
+            for pid in &ids {
+                max_pane_id = max_pane_id.max(pid.0);
+            }
+            max_pane_id = max_pane_id.max(tab.active_pane.0);
+            if let Some(zp) = tab.zoomed_pane {
+                max_pane_id = max_pane_id.max(zp.0);
+            }
+        }
+        let active_tab = active_tab.min(tabs.len() - 1);
+        Self {
+            tabs,
+            active_tab,
+            split_preserve_zoom: false,
+            next_pane_id: next_pane_id.max(max_pane_id.saturating_add(1)),
+            next_tab_id: next_tab_id.max(max_tab_id.saturating_add(1)),
+            last_bounds: std::sync::Mutex::new(None),
+        }
+    }
+
     pub fn active_tab(&self) -> &Tab {
         &self.tabs[self.active_tab]
     }

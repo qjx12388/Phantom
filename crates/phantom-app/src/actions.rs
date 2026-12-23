@@ -339,30 +339,7 @@ pub(crate) fn execute_ghostty_action(
             app.execute_menu_action_in(win_id, MenuAction::ChangeTabTitle, event_loop);
         }
         "prompt_window_title" => {
-            #[cfg(target_os = "macos")]
-            {
-                let cur = app
-                    .windows
-                    .get(&win_id)
-                    .and_then(|w| w.window_title_override.clone())
-                    .or_else(|| app.config.window_title.clone())
-                    .unwrap_or_else(|| "Phantom".to_owned());
-                if let Some(next) = crate::macos_menu::prompt_text_dialog(
-                    "Change Window Title",
-                    "Enter a new title for the current window:",
-                    &cur,
-                ) && let Some(ws) = app.windows.get_mut(&win_id)
-                {
-                    ws.window_title_override = if next.is_empty() {
-                        None
-                    } else {
-                        ws.window.set_title(&next);
-                        Some(next)
-                    };
-                }
-            }
-            #[cfg(not(target_os = "macos"))]
-            let _ = &arg;
+            app.prompt_window_title(win_id);
         }
         "set_surface_title" => {
             if let Some(ws) = app.windows.get_mut(&win_id) {
@@ -618,6 +595,23 @@ pub(crate) fn execute_ghostty_action(
         }
         "prompt_font_size" => {
             app.open_font_size_picker(win_id);
+        }
+        "save_workspace_bundle" => {
+            if !arg.trim().is_empty() {
+                app.save_workspace_bundle_named(win_id, arg);
+            } else {
+                app.prompt_save_workspace_bundle(win_id);
+            }
+        }
+        "restore_workspace_bundle" => {
+            if !arg.trim().is_empty() {
+                app.restore_workspace_bundle_by_name(win_id, arg, event_loop);
+            } else {
+                app.open_workspace_bundle_picker(win_id);
+            }
+        }
+        "restore_last_session" => {
+            app.restore_last_session_from_disk(win_id, event_loop);
         }
         "toggle_quick_terminal" => {
             app.toggle_quick_terminal_in(win_id);

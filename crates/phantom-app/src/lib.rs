@@ -6,6 +6,7 @@ pub mod keybinds;
 mod macos_menu;
 pub mod menu;
 pub mod util;
+pub mod workspace_store;
 
 use std::collections::{HashMap, HashSet};
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
@@ -62,6 +63,12 @@ use util::{
     detect_link_at_with_rules, is_unsafe_paste, map_pointer_shape, open_path_or_url,
     parse_command_line, parse_osc7_cwd, play_bell_audio, send_desktop_notification,
     sync_terminal_theme, visible_row_text, word_bounds_at,
+};
+use workspace_store::{
+    MAX_SAVED_ALT_BYTES, MAX_SAVED_SCROLLBACK_LINES, MAX_SAVED_VT_BYTES, SavedPane, SavedPaneKind,
+    SavedTab, SavedWindow, WorkspaceSnapshot, build_restore_replay_bytes, bundles_sorted_recent,
+    encode_split_tree, encode_vt_blob, find_bundle, load_store, now_unix_secs,
+    rebuild_layout_from_saved, save_store_atomic, should_prompt_restore_for_mode, upsert_bundle,
 };
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
@@ -324,12 +331,10 @@ impl PaneBackend {
 
 #[derive(Clone, Debug)]
 pub(crate) enum UndoEntry {
-    #[cfg(target_os = "macos")]
     TerminalTitle {
         pane_id: PaneId,
         prev: String,
     },
-    #[cfg(target_os = "macos")]
     TabTitle {
         tab_idx: usize,
         prev: String,
@@ -342,6 +347,8 @@ pub(crate) enum UndoEntry {
 pub(crate) struct PaneState {
     pub(crate) terminal: Terminal,
     pub(crate) backend: PaneBackend,
+    pub(crate) initial_cwd: Option<PathBuf>,
+    pub(crate) ssh_profile: Option<SshProfile>,
     pub(crate) last_cols: u16,
     pub(crate) last_rows: u16,
     pub(crate) readonly: bool,
@@ -394,6 +401,7 @@ pub(crate) struct WindowState {
     pub(crate) pending_close_tab_idx: Option<usize>,
     pub(crate) pending_close_window: bool,
     pub(crate) pending_paste_text: Option<String>,
+    pub(crate) pending_restore_snapshot: Option<WorkspaceSnapshot>,
     pub(crate) active_mouse_button: Option<MouseButtonKind>,
     pub(crate) dragging_tab: Option<TabDragState>,
     pub(crate) last_tab_strip_click: Option<(Instant, (f32, f32))>,
@@ -420,6 +428,12 @@ struct PendingMovedTab {
     drop_position: Option<(f64, f64)>,
 }
 
+enum WindowInitMode {
+    Fresh,
+    MovedTab(PendingMovedTab),
+    Restored(SavedWindow),
+}
+
 pub struct PhantomApp {
     opts: LaunchOptions,
     ghostty_cli_args: Vec<String>,
@@ -441,6 +455,8 @@ pub struct PhantomApp {
     remote_to_pane: HashMap<u64, PaneId>,
     remote_sessions: Vec<SessionSummary>,
     sync_conn: Option<SyncClientConn>,
+    pending_remote_attaches: Vec<(WindowId, PaneId, u64)>,
+    workspace_store_path: PathBuf,
     state_store: StateStore,
     identity: DeviceIdentity,
     runtime: tokio::runtime::Runtime,
@@ -546,6 +562,7 @@ impl PhantomApp {
         let data_dir = dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("phantom");
+        let workspace_store_path = data_dir.join("workspaces.toml");
         let identity = DeviceIdentity::load_or_generate(&data_dir.join("identity.key"))
             .unwrap_or_else(|_| DeviceIdentity::generate());
         let state_store =
@@ -590,6 +607,8 @@ impl PhantomApp {
             remote_to_pane: HashMap::new(),
             remote_sessions: Vec::new(),
             sync_conn: None,
+            pending_remote_attaches: Vec::new(),
+            workspace_store_path,
             state_store,
             identity,
             runtime,
@@ -642,10 +661,19 @@ impl PhantomApp {
         &mut self,
         event_loop: &ActiveEventLoop,
         source_win: Option<WindowId>,
-        moved_tab: Option<PendingMovedTab>,
+        mode: WindowInitMode,
         is_initial: bool,
     ) -> Option<WindowId> {
-        let inherited_cwd = if self.config.window_inherit_working_directory {
+        let (moved_tab, restored_win) = match mode {
+            WindowInitMode::Fresh => (None, None),
+            WindowInitMode::MovedTab(m) => (Some(m), None),
+            WindowInitMode::Restored(s) => (None, Some(s)),
+        };
+        let is_restored = restored_win.is_some();
+        let inherited_cwd = if !is_restored
+            && moved_tab.is_none()
+            && self.config.window_inherit_working_directory
+        {
             source_win.and_then(|sw| self.active_cwd_in(sw))
         } else {
             None
@@ -653,6 +681,7 @@ impl PhantomApp {
         let inherited_font = moved_tab
             .as_ref()
             .map(|m| m.inherited_font_size)
+            .or_else(|| restored_win.as_ref().map(|s| s.font_size.clamp(7.0, 72.0)))
             .or_else(|| {
                 if self.config.window_inherit_font_size {
                     source_win.and_then(|sw| self.windows.get(&sw).map(|w| w.window_font_size))
@@ -661,19 +690,34 @@ impl PhantomApp {
                 }
             })
             .unwrap_or(self.config.font_size);
-        let default_window_size = self.compute_default_window_size();
-        let init_title = self.config.window_title.as_deref().unwrap_or("Phantom");
+        let default_window_size = restored_win
+            .as_ref()
+            .map(|s| (s.width.clamp(320.0, 8192.0), s.height.clamp(200.0, 8192.0)))
+            .unwrap_or_else(|| self.compute_default_window_size());
+        let init_title = restored_win
+            .as_ref()
+            .and_then(|s| s.title_override.as_deref())
+            .or(self.config.window_title.as_deref())
+            .unwrap_or("Phantom");
+        let init_decorations = restored_win
+            .as_ref()
+            .and_then(|s| s.decorations_override)
+            .unwrap_or(!matches!(
+                self.config.window_decoration.as_str(),
+                "none" | "false"
+            ));
+        let init_maximized = restored_win
+            .as_ref()
+            .map(|s| s.maximized)
+            .unwrap_or(self.config.maximize);
         let transparent = self.config.opacity < 1.0 || self.config.background_blur;
         #[allow(unused_mut)]
         let mut attrs = Window::default_attributes()
             .with_title(init_title)
             .with_transparent(transparent)
             .with_blur(self.config.background_blur)
-            .with_decorations(!matches!(
-                self.config.window_decoration.as_str(),
-                "none" | "false"
-            ))
-            .with_maximized(self.config.maximize)
+            .with_decorations(init_decorations)
+            .with_maximized(init_maximized)
             .with_inner_size(winit::dpi::LogicalSize::new(
                 default_window_size.0,
                 default_window_size.1,
@@ -713,6 +757,10 @@ impl PhantomApp {
                 (drop_pos.0 - 120.0).max(0.0) as i32,
                 (drop_pos.1 - 20.0).max(0.0) as i32,
             ));
+        } else if let Some(ref s) = restored_win {
+            if let (Some(px), Some(py)) = (s.x, s.y) {
+                win.set_outer_position(winit::dpi::LogicalPosition::new(px, py));
+            }
         } else if self.windows.is_empty()
             && let (Some(px), Some(py)) =
                 (self.config.window_position_x, self.config.window_position_y)
@@ -722,16 +770,26 @@ impl PhantomApp {
         if let Some(wt) = win.theme() {
             self.update_system_dark_mode(matches!(wt, winit::window::Theme::Dark));
         }
-        if self.config.fullscreen {
+        if !is_restored && self.config.fullscreen {
             map_fullscreen_enter(&self.config.macos_non_native_fullscreen, &win);
         }
 
         let win_id = win.id();
         let mut ui = UiState::default();
         ui.palette.show_all_entries = !self.config.command_palette_cleared;
+        let mut restored_custom_titles = HashSet::new();
+        let mut restored_panes: Vec<(PaneId, SavedPane)> = Vec::new();
         if let Some(ref moved) = moved_tab {
             ui.layout.tabs = vec![moved.tab.clone()];
             ui.layout.active_tab = 0;
+        } else if let Some(ref saved) = restored_win {
+            let (layout, custom_ids, panes) =
+                rebuild_layout_from_saved(&saved.tabs, saved.active_tab, &mut || {
+                    self.alloc_pane_id()
+                });
+            ui.layout = layout;
+            restored_custom_titles = custom_ids;
+            restored_panes = panes;
         } else {
             let new_id = self.alloc_pane_id();
             ui.layout.set_initial_pane_id(new_id);
@@ -754,16 +812,20 @@ impl PhantomApp {
             }
         };
 
+        let float_on_top = restored_win.as_ref().is_some_and(|s| s.float_on_top);
+        if float_on_top {
+            win.set_window_level(WindowLevel::AlwaysOnTop);
+        }
         let ws = WindowState {
             window: win,
             renderer,
             ui,
             panes: HashMap::new(),
             window_font_size: inherited_font,
-            window_opacity_override: None,
-            decorations_override: None,
-            window_title_override: None,
-            custom_tab_titles: HashSet::new(),
+            window_opacity_override: restored_win.as_ref().and_then(|s| s.opacity_override),
+            decorations_override: restored_win.as_ref().and_then(|s| s.decorations_override),
+            window_title_override: restored_win.as_ref().and_then(|s| s.title_override.clone()),
+            custom_tab_titles: restored_custom_titles,
             modifiers: ModifiersState::empty(),
             left_alt_down: false,
             right_alt_down: false,
@@ -785,7 +847,7 @@ impl PhantomApp {
             ime_preedit: String::new(),
             ime_cursor: None,
             last_ime_area: None,
-            float_on_top: false,
+            float_on_top,
             quick_terminal: false,
             saved_normal_size: None,
             saved_normal_pos: None,
@@ -796,6 +858,7 @@ impl PhantomApp {
             pending_close_tab_idx: None,
             pending_close_window: false,
             pending_paste_text: None,
+            pending_restore_snapshot: None,
             active_mouse_button: None,
             dragging_tab: None,
             last_tab_strip_click: None,
@@ -845,7 +908,7 @@ impl PhantomApp {
             };
             let pad_x_log = (self.config.padding_left + self.config.padding_right) as f64;
             let pad_y_log = (self.config.padding_top + self.config.padding_bottom) as f64;
-            if self.config.window_width > 0 || self.config.window_height > 0 {
+            if !is_restored && (self.config.window_width > 0 || self.config.window_height > 0) {
                 let target_w = if self.config.window_width > 0 {
                     (self.config.window_width as f64) * cell_w_log + pad_x_log
                 } else {
@@ -878,12 +941,99 @@ impl PhantomApp {
             }
         }
 
-        if !had_moved_tab {
+        let mut pending_replays: Vec<(PaneId, Vec<u8>)> = Vec::new();
+        if is_restored {
+            for (pane_id, saved_pane) in restored_panes {
+                if let Some(replay) = build_restore_replay_bytes(&saved_pane) {
+                    pending_replays.push((pane_id, replay));
+                }
+                let cwd = saved_pane
+                    .cwd
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .filter(|p| p.is_dir());
+                match saved_pane.kind {
+                    SavedPaneKind::Local => {
+                        self.spawn_local_pane(win_id, pane_id, false, cwd, init_grid);
+                    }
+                    SavedPaneKind::Ssh => {
+                        if let Some(profile) = saved_pane.ssh_profile.clone() {
+                            self.spawn_ssh_pane(win_id, pane_id, profile);
+                        } else {
+                            self.spawn_local_pane(win_id, pane_id, false, cwd, init_grid);
+                        }
+                    }
+                    SavedPaneKind::Remote => {
+                        self.spawn_local_pane(win_id, pane_id, false, None, init_grid);
+                        if let Some(sid) = saved_pane.remote_session_id {
+                            if self.sync_conn.is_some() {
+                                self.attach_remote_session(win_id, pane_id, sid);
+                            } else {
+                                self.pending_remote_attaches.push((win_id, pane_id, sid));
+                            }
+                        }
+                    }
+                }
+                if let Some(ws_mut) = self.windows.get_mut(&win_id)
+                    && let Some(p) = ws_mut.panes.get_mut(&pane_id)
+                {
+                    p.readonly = saved_pane.readonly;
+                    if !saved_pane.title.is_empty() {
+                        p.terminal.title = saved_pane.title;
+                    }
+                }
+            }
+        } else if !had_moved_tab {
             let first_pane = self.windows[&win_id].ui.layout.active_pane();
             self.spawn_initial_pane(win_id, first_pane, is_initial, inherited_cwd, init_grid);
         }
 
         self.sync_pane_grid_sizes(win_id);
+        if is_restored {
+            if !pending_replays.is_empty()
+                && let Some(ws_mut) = self.windows.get_mut(&win_id)
+            {
+                for (pane_id, replay) in pending_replays {
+                    if let Some(pane) = ws_mut.panes.get_mut(&pane_id) {
+                        let ssh_banner = matches!(pane.backend, PaneBackend::Ssh(_))
+                            .then(|| pane.ssh_profile.as_ref())
+                            .flatten()
+                            .map(|prof| {
+                                format!(
+                                    "Connecting via SSH to {}@{}:{}...\r\n",
+                                    prof.user, prof.host, prof.port
+                                )
+                            });
+                        if ssh_banner.is_some() {
+                            pane.terminal.feed(b"\x1b[3J\x1b[2J\x1b[H");
+                        }
+                        pane.terminal.feed(&replay);
+                        // Sanitize post-replay terminal state so saved VT cannot leave modes stuck or fire replies.
+                        pane.terminal.using_alt = false;
+                        pane.terminal.modes = phantom_vt::TerminalModes::default();
+                        pane.terminal.viewport_scroll = 0;
+                        pane.terminal.pending_replies.clear();
+                        pane.terminal.pending_notifications.clear();
+                        pane.terminal.pending_clipboard = None;
+                        pane.terminal.pending_clipboard_read = None;
+                        if let Some(banner) = ssh_banner {
+                            pane.terminal.feed(banner.as_bytes());
+                        }
+                    }
+                }
+            }
+            if self.config.window_title.is_none()
+                && let Some(ws) = self.windows.get(&win_id)
+                && ws.window_title_override.is_none()
+                && let Some(active_pane) = ws.panes.get(&ws.ui.layout.active_pane())
+            {
+                ws.window.set_title(&format_window_title(
+                    &active_pane.terminal.title,
+                    ws.bell_title_marker,
+                ));
+            }
+            self.sync_menu_checks(win_id);
+        }
         self.request_redraw_win(win_id);
         Some(win_id)
     }
@@ -894,7 +1044,11 @@ impl PhantomApp {
         moved_tab: Option<PendingMovedTab>,
         event_loop: &ActiveEventLoop,
     ) {
-        let _ = self.create_window_internal(event_loop, source_win, moved_tab, false);
+        let mode = match moved_tab {
+            Some(m) => WindowInitMode::MovedTab(m),
+            None => WindowInitMode::Fresh,
+        };
+        let _ = self.create_window_internal(event_loop, source_win, mode, false);
     }
 
     pub(crate) fn move_active_tab_to_new_window(
@@ -1104,7 +1258,7 @@ impl PhantomApp {
         terminal.cell_pixel_size = (cell_w, cell_h);
 
         #[cfg(not(any(target_os = "ios", target_os = "android")))]
-        let backend = {
+        let (backend, initial_cwd) = {
             let cmd_spec = select_spawn_command(
                 use_initial_cmd,
                 self.exec_command.as_deref(),
@@ -1128,7 +1282,7 @@ impl PhantomApp {
                 pixel_height: rows.saturating_mul(cell_h),
                 shell_integration_features: features_str.as_deref(),
             };
-            match LocalPty::spawn_with_full_options(
+            let backend = match LocalPty::spawn_with_full_options(
                 exe.as_deref(),
                 &args,
                 cols,
@@ -1191,16 +1345,17 @@ impl PhantomApp {
                     terminal.feed(format!("\r\n[PTY unavailable: {e}]\r\n").as_bytes());
                     PaneBackend::Disconnected
                 }
-            }
+            };
+            (backend, wd)
         };
 
         #[cfg(any(target_os = "ios", target_os = "android"))]
-        let backend = {
+        let (backend, initial_cwd): (PaneBackend, Option<PathBuf>) = {
             let _ = (use_initial_cmd, cwd_override);
             terminal.feed(
                 "\r\nPhantom Mobile — Tap Cmd/Switcher to attach to a paired phantomd host or SSH profile.\r\n".as_bytes(),
             );
-            PaneBackend::Disconnected
+            (PaneBackend::Disconnected, None)
         };
 
         self.pane_to_win.insert(pane_id, win_id);
@@ -1210,6 +1365,8 @@ impl PhantomApp {
                 PaneState {
                     terminal,
                     backend,
+                    initial_cwd,
+                    ssh_profile: None,
                     last_cols: cols,
                     last_rows: rows,
                     readonly: false,
@@ -1235,6 +1392,7 @@ impl PhantomApp {
             .as_bytes(),
         );
 
+        let saved_profile = profile.clone();
         let (tx_in, mut rx_in) = tokio_mpsc::unbounded_channel::<SshWriteCmd>();
         let proxy = self.proxy.clone();
         self.runtime.spawn(async move {
@@ -1291,6 +1449,8 @@ impl PhantomApp {
                 PaneState {
                     terminal,
                     backend: PaneBackend::Ssh(tx_in),
+                    initial_cwd: None,
+                    ssh_profile: Some(saved_profile),
                     last_cols: cols,
                     last_rows: rows,
                     readonly: false,
@@ -1716,6 +1876,14 @@ impl PhantomApp {
                         target: SwitcherTarget::SshHost(prof.clone()),
                     });
                 }
+                let store = load_store(&self.workspace_store_path);
+                for bundle in bundles_sorted_recent(&store) {
+                    entries.push(SwitcherEntry {
+                        label: format!("Workspace: {}", bundle.name),
+                        subtitle: bundle.snapshot.summary_label(),
+                        target: SwitcherTarget::RestoreWorkspaceBundle(bundle.name.clone()),
+                    });
+                }
                 if let Some(conn) = &self.sync_conn {
                     let _ = conn.send(SyncMessage::ListSessionsReq);
                 }
@@ -1754,6 +1922,8 @@ impl PhantomApp {
             }
             PaletteAction::SelectFontFamily => self.open_font_family_picker(win_id),
             PaletteAction::SetFontSize => self.open_font_size_picker(win_id),
+            PaletteAction::SaveWorkspaceBundle => self.prompt_save_workspace_bundle(win_id),
+            PaletteAction::RestoreWorkspaceBundle => self.open_workspace_bundle_picker(win_id),
             PaletteAction::JumpPrevPrompt => {
                 if let Some(pane) = self.active_pane_mut_in(win_id) {
                     let cur_abs = pane
@@ -2505,28 +2675,34 @@ impl PhantomApp {
     }
 
     pub(crate) fn rename_tab_at(&mut self, win_id: WindowId, tab_idx: usize) {
-        #[cfg(target_os = "macos")]
-        if let Some(ws) = self.windows.get(&win_id)
+        if let Some(ws) = self.windows.get_mut(&win_id)
             && let Some(tab) = ws.ui.layout.tabs.get(tab_idx)
         {
             let current = tab.title.clone();
-            if let Some(next) = macos_menu::prompt_text_dialog(
-                "Change Tab Title",
-                "Enter a new title for the tab:",
-                &current,
-            ) && let Some(ws) = self.windows.get_mut(&win_id)
-                && let Some(tab) = ws.ui.layout.tabs.get_mut(tab_idx)
-            {
-                let prev = tab.title.clone();
-                let tab_id = tab.id;
-                tab.title = next;
-                ws.custom_tab_titles.insert(tab_id);
-                push_undo(ws, UndoEntry::TabTitle { tab_idx, prev });
-            }
+            ws.ui.palette.open = false;
+            ws.ui.tab_context_menu = None;
+            ws.ui.switcher.open_rename_tab_prompt(tab_idx, current);
+            ws.overlay_scroll_accum = 0.0;
+            ws.dragging_overlay_scrollbar = false;
+            ws.window.request_redraw();
         }
-        #[cfg(not(target_os = "macos"))]
-        let _ = (win_id, tab_idx);
-        self.request_redraw_win(win_id);
+    }
+
+    pub(crate) fn prompt_window_title(&mut self, win_id: WindowId) {
+        let cur = self
+            .windows
+            .get(&win_id)
+            .and_then(|w| w.window_title_override.clone())
+            .or_else(|| self.config.window_title.clone())
+            .unwrap_or_else(|| "Phantom".to_owned());
+        if let Some(ws) = self.windows.get_mut(&win_id) {
+            ws.ui.palette.open = false;
+            ws.ui.tab_context_menu = None;
+            ws.ui.switcher.open_rename_window_prompt(cur);
+            ws.overlay_scroll_accum = 0.0;
+            ws.dragging_overlay_scrollbar = false;
+            ws.window.request_redraw();
+        }
     }
 
     fn execute_tab_context_action(
@@ -2628,6 +2804,9 @@ impl PhantomApp {
     }
 
     fn close_window_now(&mut self, win_id: WindowId, event_loop: &ActiveEventLoop) {
+        if self.windows.len() == 1 && self.windows.contains_key(&win_id) {
+            self.persist_last_session_if_needed();
+        }
         if let Some(mut ws) = self.windows.remove(&win_id) {
             for (pid, pane) in ws.panes.drain() {
                 self.pane_to_win.remove(&pid);
@@ -2659,6 +2838,7 @@ impl PhantomApp {
     }
 
     pub(crate) fn shutdown_and_exit(&mut self, event_loop: &ActiveEventLoop) {
+        self.persist_last_session_if_needed();
         #[cfg(target_os = "macos")]
         if self.secure_input {
             macos_menu::set_secure_input(false);
@@ -2683,6 +2863,359 @@ impl PhantomApp {
             let _ = std::fs::remove_file(path);
         }
         event_loop.exit();
+    }
+
+    pub(crate) fn capture_workspace_snapshot(&self) -> WorkspaceSnapshot {
+        let mut windows = Vec::with_capacity(self.window_order.len());
+        let mut active_window_index = 0usize;
+        for &wid in &self.window_order {
+            let Some(ws) = self.windows.get(&wid) else {
+                continue;
+            };
+            if self.active_window == Some(wid) {
+                active_window_index = windows.len();
+            }
+            let scale = ws.window.scale_factor();
+            let maximized = ws.window.is_maximized();
+            let (width, height) = if maximized {
+                ws.saved_normal_size.unwrap_or_else(|| {
+                    let l = ws.window.inner_size().to_logical::<f64>(scale);
+                    (l.width, l.height)
+                })
+            } else {
+                let l = ws.window.inner_size().to_logical::<f64>(scale);
+                (l.width, l.height)
+            };
+            let pos = ws
+                .window
+                .outer_position()
+                .ok()
+                .map(|p| p.to_logical::<i32>(scale));
+            let pane_capture = |pid: PaneId| -> SavedPane {
+                match ws.panes.get(&pid) {
+                    Some(pane) => {
+                        let (kind, remote_session_id, ssh_profile, live_cwd, foreground_command) =
+                            match &pane.backend {
+                                PaneBackend::Remote { session_id } => {
+                                    (SavedPaneKind::Remote, Some(*session_id), None, None, None)
+                                }
+                                PaneBackend::Ssh(_) => (
+                                    SavedPaneKind::Ssh,
+                                    None,
+                                    pane.ssh_profile.clone(),
+                                    None,
+                                    None,
+                                ),
+                                #[cfg(not(any(target_os = "ios", target_os = "android")))]
+                                PaneBackend::Local(pty) => (
+                                    SavedPaneKind::Local,
+                                    None,
+                                    None,
+                                    pty.foreground_cwd(),
+                                    pty.foreground_command(),
+                                ),
+                                PaneBackend::Disconnected => {
+                                    if pane.ssh_profile.is_some() {
+                                        (
+                                            SavedPaneKind::Ssh,
+                                            None,
+                                            pane.ssh_profile.clone(),
+                                            None,
+                                            None,
+                                        )
+                                    } else {
+                                        (SavedPaneKind::Local, None, None, None, None)
+                                    }
+                                }
+                            };
+                        let cwd = live_cwd
+                            .or_else(|| pane.terminal.cwd.as_deref().and_then(parse_osc7_cwd))
+                            .or_else(|| pane.initial_cwd.clone())
+                            .map(|p| p.to_string_lossy().into_owned());
+                        let scrollback_vt = phantom_vt::formatter::format_scrollback_vt(
+                            &pane.terminal,
+                            MAX_SAVED_SCROLLBACK_LINES,
+                            MAX_SAVED_VT_BYTES,
+                        );
+                        let content_vt_lz4 = encode_vt_blob(&scrollback_vt);
+                        let alt_screen_vt_lz4 = phantom_vt::formatter::format_alt_screen_vt(
+                            &pane.terminal,
+                            MAX_SAVED_ALT_BYTES,
+                        )
+                        .and_then(|s| encode_vt_blob(&s));
+                        SavedPane {
+                            kind,
+                            title: pane.terminal.title.clone(),
+                            cwd,
+                            readonly: pane.readonly,
+                            remote_session_id,
+                            foreground_command,
+                            content_vt_lz4,
+                            alt_screen_vt_lz4,
+                            ssh_profile,
+                        }
+                    }
+                    None => SavedPane {
+                        kind: SavedPaneKind::Local,
+                        title: String::new(),
+                        cwd: None,
+                        readonly: false,
+                        remote_session_id: None,
+                        foreground_command: None,
+                        content_vt_lz4: None,
+                        alt_screen_vt_lz4: None,
+                        ssh_profile: None,
+                    },
+                }
+            };
+            let tabs = ws
+                .ui
+                .layout
+                .tabs
+                .iter()
+                .map(|tab| {
+                    let (nodes, active_pane_index, zoomed_pane_index) = encode_split_tree(
+                        &tab.root,
+                        tab.active_pane,
+                        tab.zoomed_pane,
+                        &pane_capture,
+                    );
+                    SavedTab {
+                        title: tab.title.clone(),
+                        custom_title: ws.custom_tab_titles.contains(&tab.id),
+                        active_pane_index,
+                        zoomed_pane_index,
+                        nodes,
+                    }
+                })
+                .collect();
+            windows.push(SavedWindow {
+                width: width.max(320.0),
+                height: height.max(200.0),
+                x: pos.map(|p| p.x),
+                y: pos.map(|p| p.y),
+                maximized,
+                font_size: ws.window_font_size,
+                opacity_override: ws.window_opacity_override,
+                decorations_override: ws.decorations_override,
+                float_on_top: ws.float_on_top,
+                title_override: ws.window_title_override.clone(),
+                active_tab: ws.ui.layout.active_tab,
+                tabs,
+            });
+        }
+        WorkspaceSnapshot {
+            saved_at_unix_secs: now_unix_secs(),
+            active_window_index,
+            windows,
+        }
+    }
+
+    fn has_pending_restore_prompt(&self) -> bool {
+        self.windows
+            .values()
+            .any(|ws| ws.pending_restore_snapshot.is_some())
+    }
+
+    fn persist_last_session_if_needed(&self) {
+        if self.windows.is_empty()
+            || self.exec_command.is_some()
+            || self.has_pending_restore_prompt()
+            || self.config.window_save_state.eq_ignore_ascii_case("never")
+        {
+            return;
+        }
+        let mut store = load_store(&self.workspace_store_path);
+        let snap = self.capture_workspace_snapshot();
+        store.last_session =
+            should_prompt_restore_for_mode(&snap, &self.config.window_save_state).then_some(snap);
+        if let Err(e) = save_store_atomic(&self.workspace_store_path, &store) {
+            warn!("failed to save last workspace session: {e}");
+        }
+    }
+
+    fn clear_last_session_on_disk(&self) {
+        let mut store = load_store(&self.workspace_store_path);
+        if store.last_session.take().is_some()
+            && let Err(e) = save_store_atomic(&self.workspace_store_path, &store)
+        {
+            warn!("failed to clear last workspace session: {e}");
+        }
+    }
+
+    pub(crate) fn restore_workspace_snapshot(
+        &mut self,
+        snap: WorkspaceSnapshot,
+        replace_win_id: Option<WindowId>,
+        label: &str,
+        event_loop: &ActiveEventLoop,
+    ) {
+        if snap.windows.is_empty() {
+            if let Some(wid) = self.active_window
+                && let Some(ws) = self.windows.get_mut(&wid)
+            {
+                ws.ui.show_toast("Workspace snapshot is empty", 2.0);
+                ws.window.request_redraw();
+            }
+            return;
+        }
+        let summary = snap.summary_label();
+        let active_idx = snap.active_window_index;
+        let mut created = Vec::with_capacity(snap.windows.len());
+        for saved_win in snap.windows {
+            if let Some(wid) = self.create_window_internal(
+                event_loop,
+                None,
+                WindowInitMode::Restored(saved_win),
+                false,
+            ) {
+                created.push(wid);
+            }
+        }
+        if created.is_empty() {
+            return;
+        }
+        let focus_wid = created.get(active_idx).copied().unwrap_or(created[0]);
+        if let Some(old_wid) = replace_win_id
+            && !created.contains(&old_wid)
+        {
+            self.close_window_now(old_wid, event_loop);
+        }
+        self.active_window = Some(focus_wid);
+        if let Some(ws) = self.windows.get_mut(&focus_wid) {
+            ws.window.focus_window();
+            ws.ui
+                .show_toast(format!("Restored {label} ({summary})"), 2.4);
+        }
+        self.sync_menu_checks(focus_wid);
+        self.request_redraw_win(focus_wid);
+    }
+
+    pub(crate) fn prompt_save_workspace_bundle(&mut self, win_id: WindowId) {
+        let snap = self.capture_workspace_snapshot();
+        if snap.windows.is_empty() {
+            return;
+        }
+        let summary = snap.summary_label();
+        let store = load_store(&self.workspace_store_path);
+        let mut n = store.bundles.len() + 1;
+        let default_name = loop {
+            let candidate = format!("Workspace {n}");
+            if find_bundle(&store, &candidate).is_none() {
+                break candidate;
+            }
+            n += 1;
+        };
+        let existing = bundles_sorted_recent(&store)
+            .into_iter()
+            .map(|b| (b.name.clone(), b.snapshot.summary_label()))
+            .collect();
+        if let Some(ws) = self.windows.get_mut(&win_id) {
+            ws.ui.palette.open = false;
+            ws.ui.tab_context_menu = None;
+            ws.ui
+                .switcher
+                .open_workspace_save_prompt(existing, default_name, summary);
+            ws.overlay_scroll_accum = 0.0;
+            ws.dragging_overlay_scrollbar = false;
+            ws.window.request_redraw();
+        }
+    }
+
+    pub(crate) fn save_workspace_bundle_named(&mut self, win_id: WindowId, name: &str) {
+        let snap = self.capture_workspace_snapshot();
+        if snap.windows.is_empty() {
+            return;
+        }
+        let summary = snap.summary_label();
+        let mut store = load_store(&self.workspace_store_path);
+        let Some(saved_name) = upsert_bundle(&mut store, name, snap) else {
+            if let Some(ws) = self.windows.get_mut(&win_id) {
+                ws.ui.show_toast("Workspace name cannot be empty", 2.0);
+                ws.window.request_redraw();
+            }
+            return;
+        };
+        let msg = match save_store_atomic(&self.workspace_store_path, &store) {
+            Ok(()) => format!("Saved workspace \"{saved_name}\" ({summary})"),
+            Err(e) => format!("Failed to save workspace: {e}"),
+        };
+        if let Some(ws) = self.windows.get_mut(&win_id) {
+            ws.ui.show_toast(msg, 2.4);
+            ws.window.request_redraw();
+        }
+    }
+
+    pub(crate) fn open_workspace_bundle_picker(&mut self, win_id: WindowId) {
+        let store = load_store(&self.workspace_store_path);
+        let mut entries: Vec<SwitcherEntry> = bundles_sorted_recent(&store)
+            .into_iter()
+            .map(|b| SwitcherEntry {
+                label: b.name.clone(),
+                subtitle: b.snapshot.summary_label(),
+                target: SwitcherTarget::RestoreWorkspaceBundle(b.name.clone()),
+            })
+            .collect();
+        if let Some(last) = &store.last_session
+            && should_prompt_restore_for_mode(last, &self.config.window_save_state)
+        {
+            entries.push(SwitcherEntry {
+                label: "Previous Session (Auto-Saved)".into(),
+                subtitle: last.summary_label(),
+                target: SwitcherTarget::RestoreLastSession,
+            });
+        }
+        if entries.is_empty() {
+            if let Some(ws) = self.windows.get_mut(&win_id) {
+                ws.ui.show_toast("No saved workspace bundles yet", 2.0);
+                ws.window.request_redraw();
+            }
+            return;
+        }
+        if let Some(ws) = self.windows.get_mut(&win_id) {
+            ws.ui.palette.open = false;
+            ws.ui.switcher.open_with_prompt(
+                "Restore Workspace Bundle: ",
+                entries,
+                0,
+                false,
+            );
+            ws.overlay_scroll_accum = 0.0;
+            ws.dragging_overlay_scrollbar = false;
+            ws.window.request_redraw();
+        }
+    }
+
+    pub(crate) fn restore_workspace_bundle_by_name(
+        &mut self,
+        win_id: WindowId,
+        name: &str,
+        event_loop: &ActiveEventLoop,
+    ) {
+        let store = load_store(&self.workspace_store_path);
+        if let Some(bundle) = find_bundle(&store, name) {
+            let label = format!("workspace \"{}\"", bundle.name);
+            let snap = bundle.snapshot.clone();
+            self.restore_workspace_snapshot(snap, None, &label, event_loop);
+        } else if let Some(ws) = self.windows.get_mut(&win_id) {
+            ws.ui
+                .show_toast(format!("Workspace \"{}\" not found", name.trim()), 2.0);
+            ws.window.request_redraw();
+        }
+    }
+
+    pub(crate) fn restore_last_session_from_disk(
+        &mut self,
+        win_id: WindowId,
+        event_loop: &ActiveEventLoop,
+    ) {
+        let store = load_store(&self.workspace_store_path);
+        if let Some(snap) = store.last_session {
+            self.restore_workspace_snapshot(snap, None, "previous session", event_loop);
+        } else if let Some(ws) = self.windows.get_mut(&win_id) {
+            ws.ui.show_toast("No previous session saved", 2.0);
+            ws.window.request_redraw();
+        }
     }
 
     pub(crate) fn sync_secure_input(&mut self) {
@@ -2944,7 +3477,6 @@ impl PhantomApp {
         };
         let mut font_reconfig = false;
         let inverse = match entry {
-            #[cfg(target_os = "macos")]
             UndoEntry::TerminalTitle { pane_id, prev } => {
                 let mut cur_title = String::new();
                 if let Some(ws) = self.windows.get_mut(&win_id) {
@@ -2962,7 +3494,6 @@ impl PhantomApp {
                     prev: cur_title,
                 }
             }
-            #[cfg(target_os = "macos")]
             UndoEntry::TabTitle { tab_idx, prev } => {
                 let mut cur_title = String::new();
                 if let Some(ws) = self.windows.get_mut(&win_id)
@@ -3242,51 +3773,27 @@ impl PhantomApp {
             }
             MenuAction::SelectFontFamily => self.open_font_family_picker(win_id),
             MenuAction::SetFontSize => self.open_font_size_picker(win_id),
+            MenuAction::SaveWorkspaceBundle => self.prompt_save_workspace_bundle(win_id),
+            MenuAction::RestoreWorkspaceBundle => self.open_workspace_bundle_picker(win_id),
             MenuAction::ChangeTerminalTitle => {
-                #[cfg(target_os = "macos")]
-                if let Some(ws) = self.windows.get(&win_id) {
+                if let Some(ws) = self.windows.get_mut(&win_id) {
                     let pid = ws.ui.layout.active_pane();
                     let current = ws
                         .panes
                         .get(&pid)
                         .map(|p| p.terminal.title.clone())
                         .unwrap_or_default();
-                    if let Some(next) = macos_menu::prompt_text_dialog(
-                        "Change Terminal Title",
-                        "Enter a new title for the active terminal:",
-                        &current,
-                    ) && let Some(ws) = self.windows.get_mut(&win_id)
-                    {
-                        if let Some(p) = ws.panes.get_mut(&pid) {
-                            let prev = p.terminal.title.clone();
-                            p.terminal.title = next.clone();
-                            push_undo(ws, UndoEntry::TerminalTitle { pane_id: pid, prev });
-                        }
-                        if ws.window_title_override.is_none() && self.config.window_title.is_none() {
-                            ws.window
-                                .set_title(&format_window_title(&next, ws.bell_title_marker));
-                        }
-                    }
+                    ws.ui.palette.open = false;
+                    ws.ui.tab_context_menu = None;
+                    ws.ui.switcher.open_rename_terminal_prompt(pid, current);
+                    ws.overlay_scroll_accum = 0.0;
+                    ws.dragging_overlay_scrollbar = false;
+                    ws.window.request_redraw();
                 }
             }
             MenuAction::ChangeTabTitle => {
-                #[cfg(target_os = "macos")]
-                if let Some(ws) = self.windows.get(&win_id) {
-                    let tab_idx = ws.ui.layout.active_tab;
-                    let current = ws.ui.layout.active_tab().title.clone();
-                    if let Some(next) = macos_menu::prompt_text_dialog(
-                        "Change Tab Title",
-                        "Enter a new title for the active tab:",
-                        &current,
-                    ) && let Some(ws) = self.windows.get_mut(&win_id)
-                        && let Some(tab) = ws.ui.layout.tabs.get_mut(tab_idx)
-                    {
-                        let prev = tab.title.clone();
-                        let tab_id = tab.id;
-                        tab.title = next;
-                        ws.custom_tab_titles.insert(tab_id);
-                        push_undo(ws, UndoEntry::TabTitle { tab_idx, prev });
-                    }
+                if let Some(idx) = self.windows.get(&win_id).map(|ws| ws.ui.layout.active_tab) {
+                    self.rename_tab_at(win_id, idx);
                 }
             }
             MenuAction::ToggleReadonly => {
@@ -3503,18 +4010,27 @@ impl PhantomApp {
         hit: ConfirmDialogHit,
         event_loop: &ActiveEventLoop,
     ) {
-        let (pending_pane, pending_tab_idx, pending_win, pending_paste) =
+        let (pending_pane, pending_tab_idx, pending_win, pending_paste, pending_restore) =
             match self.windows.get_mut(&win_id) {
                 Some(ws) => (
                     ws.pending_close_pane.take(),
                     ws.pending_close_tab_idx.take(),
                     std::mem::take(&mut ws.pending_close_window),
                     ws.pending_paste_text.take(),
+                    ws.pending_restore_snapshot.take(),
                 ),
                 None => return,
             };
         if hit != ConfirmDialogHit::Confirm {
+            if pending_restore.is_some() {
+                self.clear_last_session_on_disk();
+            }
             self.request_redraw_win(win_id);
+            return;
+        }
+        if let Some(snap) = pending_restore {
+            self.clear_last_session_on_disk();
+            self.restore_workspace_snapshot(snap, Some(win_id), "previous session", event_loop);
             return;
         }
         if let Some(txt) = pending_paste {
@@ -3862,6 +4378,12 @@ impl PhantomApp {
                                 ws.overlay_scroll_accum = 0.0;
                             }
                         }
+                        Key::Named(NamedKey::Space)
+                            if !mods.super_key() && !mods.control_key() =>
+                        {
+                            ws.ui.palette.push_query(" ");
+                            ws.overlay_scroll_accum = 0.0;
+                        }
                         Key::Character(s)
                             if !mods.super_key()
                                 && !mods.control_key()
@@ -4011,6 +4533,12 @@ impl PhantomApp {
                                 ws.overlay_scroll_accum = 0.0;
                             }
                         }
+                        Key::Named(NamedKey::Space)
+                            if !mods.super_key() && !mods.control_key() =>
+                        {
+                            ws.ui.switcher.push_query(" ");
+                            ws.overlay_scroll_accum = 0.0;
+                        }
                         Key::Character(s)
                             if !mods.super_key()
                                 && !mods.control_key()
@@ -4034,7 +4562,7 @@ impl PhantomApp {
                 ws.overlay_scroll_accum = 0.0;
             }
             if let Some(target) = accepted {
-                self.execute_switcher_target(win_id, target);
+                self.execute_switcher_target(win_id, target, event_loop);
             }
             self.request_redraw_win(win_id);
             return true;
@@ -4114,6 +4642,12 @@ impl PhantomApp {
                                 }
                                 need_refresh = true;
                             }
+                        }
+                        Key::Named(NamedKey::Space)
+                            if !mods.super_key() && !mods.control_key() =>
+                        {
+                            ws.ui.search_bar.push_query(" ");
+                            need_refresh = true;
                         }
                         Key::Character(s)
                             if !mods.super_key()
@@ -4476,11 +5010,28 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
                 Some("new_window" | "new_tab" | "toggle_quick_terminal")
             );
             if self.config.initial_window || force_open {
-                let wid = self.create_window_internal(event_loop, None, None, true);
-                if let (Some(wid), Some(action)) = (wid, self.startup_action.take())
-                    && action == "toggle_quick_terminal"
+                let wid = self.create_window_internal(event_loop, None, WindowInitMode::Fresh, true);
+                if let (Some(wid), Some(action)) = (wid, self.startup_action.take()) {
+                    if action == "toggle_quick_terminal" {
+                        self.toggle_quick_terminal_in(wid);
+                    }
+                } else if let Some(wid) = wid
+                    && self.exec_command.is_none()
+                    && !self.config.window_save_state.eq_ignore_ascii_case("never")
                 {
-                    self.toggle_quick_terminal_in(wid);
+                    let store = load_store(&self.workspace_store_path);
+                    if let Some(snap) = store.last_session
+                        && should_prompt_restore_for_mode(&snap, &self.config.window_save_state)
+                        && let Some(ws) = self.windows.get_mut(&wid)
+                    {
+                        ws.ui.confirm_dialog = Some(ConfirmDialog::restore_session(
+                            snap.windows.len(),
+                            snap.total_tabs(),
+                            snap.total_panes(),
+                        ));
+                        ws.pending_restore_snapshot = Some(snap);
+                        ws.window.request_redraw();
+                    }
                 }
             }
         } else {
@@ -4584,6 +5135,16 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
             AppEvent::SyncConnected { conn } => {
                 info!("Connected to phantomd sync daemon");
                 self.sync_conn = Some(conn);
+                let pending = std::mem::take(&mut self.pending_remote_attaches);
+                for (wid, pid, sid) in pending {
+                    if self
+                        .windows
+                        .get(&wid)
+                        .is_some_and(|ws| ws.panes.contains_key(&pid))
+                    {
+                        self.attach_remote_session(wid, pid, sid);
+                    }
+                }
                 if let (Some(sid), Some(wid)) = (self.opts.attach_session, self.active_window)
                     && let Some(pid) = self.windows.get(&wid).map(|w| w.ui.layout.active_pane())
                 {
@@ -4671,7 +5232,8 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
                 {
                     let _ = execute_ghostty_action(self, wid, &action, event_loop);
                 } else if action == "new_window" || action == "toggle_quick_terminal" {
-                    if let Some(wid) = self.create_window_internal(event_loop, None, None, false)
+                    if let Some(wid) =
+                        self.create_window_internal(event_loop, None, WindowInitMode::Fresh, false)
                         && action == "toggle_quick_terminal"
                     {
                         self.toggle_quick_terminal_in(wid);
@@ -4961,6 +5523,10 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
         } else {
             event_loop.set_control_flow(ControlFlow::Wait);
         }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        self.persist_last_session_if_needed();
     }
 }
 
@@ -5374,7 +5940,12 @@ impl PhantomApp {
         }
     }
 
-    fn execute_switcher_target(&mut self, win_id: WindowId, target: SwitcherTarget) {
+    fn execute_switcher_target(
+        &mut self,
+        win_id: WindowId,
+        target: SwitcherTarget,
+        event_loop: &ActiveEventLoop,
+    ) {
         let prev_pid = self.windows.get(&win_id).map(|ws| ws.ui.layout.active_pane());
         match target {
             SwitcherTarget::FontFamily(family) => {
@@ -5383,6 +5954,66 @@ impl PhantomApp {
             }
             SwitcherTarget::FontSize(size) => {
                 self.apply_configured_font_size(win_id, size);
+                return;
+            }
+            SwitcherTarget::RestoreWorkspaceBundle(name) => {
+                self.restore_workspace_bundle_by_name(win_id, &name, event_loop);
+                return;
+            }
+            SwitcherTarget::RestoreLastSession => {
+                self.restore_last_session_from_disk(win_id, event_loop);
+                return;
+            }
+            SwitcherTarget::SaveWorkspaceBundle(name) => {
+                self.save_workspace_bundle_named(win_id, &name);
+                return;
+            }
+            SwitcherTarget::RenameTerminal { pane_id, title } => {
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    if let Some(p) = ws.panes.get_mut(&pane_id) {
+                        let prev = p.terminal.title.clone();
+                        p.terminal.title = title.clone();
+                        push_undo(ws, UndoEntry::TerminalTitle { pane_id, prev });
+                    }
+                    if ws.window_title_override.is_none() && self.config.window_title.is_none() {
+                        ws.window
+                            .set_title(&format_window_title(&title, ws.bell_title_marker));
+                    }
+                }
+                self.request_redraw_win(win_id);
+                return;
+            }
+            SwitcherTarget::RenameTab { tab_idx, title } => {
+                if let Some(ws) = self.windows.get_mut(&win_id)
+                    && let Some(tab) = ws.ui.layout.tabs.get_mut(tab_idx)
+                {
+                    let prev = tab.title.clone();
+                    let tab_id = tab.id;
+                    tab.title = title;
+                    ws.custom_tab_titles.insert(tab_id);
+                    push_undo(ws, UndoEntry::TabTitle { tab_idx, prev });
+                }
+                self.request_redraw_win(win_id);
+                return;
+            }
+            SwitcherTarget::RenameWindow(next) => {
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    if next.is_empty() {
+                        ws.window_title_override = None;
+                        if self.config.window_title.is_none()
+                            && let Some(p) = ws.panes.get(&ws.ui.layout.active_pane())
+                        {
+                            ws.window.set_title(&format_window_title(
+                                &p.terminal.title,
+                                ws.bell_title_marker,
+                            ));
+                        }
+                    } else {
+                        ws.window.set_title(&next);
+                        ws.window_title_override = Some(next);
+                    }
+                }
+                self.request_redraw_win(win_id);
                 return;
             }
             SwitcherTarget::LocalPane(pid) => {
@@ -5963,7 +6594,7 @@ impl PhantomApp {
                     if let Some(cmd) = accepted_cmd {
                         self.execute_palette_command(win_id, cmd, event_loop);
                     } else if let Some(target) = accepted_target {
-                        self.execute_switcher_target(win_id, target);
+                        self.execute_switcher_target(win_id, target, event_loop);
                     }
                     self.request_redraw_win(win_id);
                 }
