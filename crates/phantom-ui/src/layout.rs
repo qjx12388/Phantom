@@ -459,12 +459,59 @@ impl WorkspaceLayout {
             return self.active_tab;
         }
         let target = (self.active_tab as isize + delta).rem_euclid(len as isize) as usize;
-        if target != self.active_tab {
-            let tab = self.tabs.remove(self.active_tab);
-            self.tabs.insert(target, tab);
-            self.active_tab = target;
+        self.move_tab_to(self.active_tab, target)
+    }
+
+    pub fn move_tab_to(&mut self, from: usize, to: usize) -> usize {
+        let len = self.tabs.len();
+        if from >= len || to >= len || from == to {
+            return self.active_tab;
         }
-        self.active_tab
+        let tab = self.tabs.remove(from);
+        self.tabs.insert(to, tab);
+        if self.active_tab == from {
+            self.active_tab = to;
+        } else if from < self.active_tab && self.active_tab <= to {
+            self.active_tab -= 1;
+        } else if to <= self.active_tab && self.active_tab < from {
+            self.active_tab += 1;
+        }
+        to
+    }
+
+    pub fn insert_tab_at(&mut self, idx: usize, tab: Tab) -> usize {
+        let mut ids = Vec::new();
+        tab.root.collect_panes(&mut ids);
+        for pid in ids {
+            self.next_pane_id = self.next_pane_id.max(pid.0 + 1);
+        }
+        self.next_tab_id = self.next_tab_id.max(tab.id.0 + 1);
+        let insert_idx = idx.min(self.tabs.len());
+        self.tabs.insert(insert_idx, tab);
+        self.active_tab = insert_idx;
+        insert_idx
+    }
+
+    pub fn new_tab_at_index_with_id(
+        &mut self,
+        insert_idx: usize,
+        pane_id: PaneId,
+        title: impl Into<String>,
+    ) -> PaneId {
+        self.next_pane_id = self.next_pane_id.max(pane_id.0 + 1);
+        let tab_id = TabId(self.next_tab_id);
+        self.next_tab_id += 1;
+        let tab = Tab {
+            id: tab_id,
+            title: title.into(),
+            root: SplitNode::Leaf(pane_id),
+            active_pane: pane_id,
+            zoomed_pane: None,
+        };
+        let pos = insert_idx.min(self.tabs.len());
+        self.tabs.insert(pos, tab);
+        self.active_tab = pos;
+        pane_id
     }
 
     pub fn split_active(&mut self, axis: SplitAxis) -> PaneId {
@@ -585,11 +632,17 @@ impl WorkspaceLayout {
     }
 
     pub fn close_active_tab(&mut self) -> Option<Vec<PaneId>> {
-        if self.tabs.len() <= 1 {
+        self.close_tab_at(self.active_tab)
+    }
+
+    pub fn close_tab_at(&mut self, idx: usize) -> Option<Vec<PaneId>> {
+        if self.tabs.len() <= 1 || idx >= self.tabs.len() {
             return None;
         }
-        let tab = self.tabs.remove(self.active_tab);
-        if self.active_tab >= self.tabs.len() {
+        let tab = self.tabs.remove(idx);
+        if idx < self.active_tab {
+            self.active_tab -= 1;
+        } else if self.active_tab >= self.tabs.len() {
             self.active_tab = self.tabs.len() - 1;
         }
         let mut removed = Vec::new();

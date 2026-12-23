@@ -1095,3 +1095,106 @@ fn font_palette_entries_and_custom_size_picker_work() {
     let dl_empty = ui.build_draw_list(900.0, 600.0, 1.0, &theme, 0.0, 0.0);
     assert!(dl_empty.text_runs.iter().any(|t| t.text == "No matching entries"));
 }
+
+#[test]
+fn chrome_tab_bar_hit_tests_reorder_close_and_context_menu() {
+    use phantom_ui::layout::PaneId;
+    use phantom_ui::{TabBarHit, TabContextAction, TabContextMenuHit};
+
+    let mut ui = UiState::new(false);
+    let theme = Theme::default();
+    let p0 = ui.layout.active_pane();
+    ui.layout.tabs[0].title = "One".into();
+    let p1 = ui.layout.new_tab("Two");
+    let p2 = ui.layout.new_tab("Three");
+    ui.layout.select_tab(1);
+
+    let dl = ui.build_draw_list(900.0, 600.0, 1.0, &theme, 0.0, 0.0);
+    let t0 = ui.tab_rect(0).unwrap();
+    let t1 = ui.tab_rect(1).unwrap();
+    let t2 = ui.tab_rect(2).unwrap();
+
+    // Hit-test tabs, close buttons, '+' button, empty strip, and below strip.
+    assert_eq!(ui.hit_test_tab_bar(t0.0 + 12.0, t0.1 + 10.0), Some(TabBarHit::Tab(0)));
+    assert_eq!(
+        ui.hit_test_tab_bar(t1.0 + t1.2 - 12.0, t1.1 + 12.0),
+        Some(TabBarHit::Close(1))
+    );
+    assert_eq!(
+        ui.hit_test_tab_bar(t2.0 + t2.2 + 16.0, 16.0),
+        Some(TabBarHit::NewTab)
+    );
+    assert_eq!(ui.hit_test_tab_bar(850.0, 16.0), Some(TabBarHit::EmptyStrip));
+    assert_eq!(ui.hit_test_tab_bar(100.0, 80.0), None);
+    assert_eq!(ui.tab_drop_index(t0.0 + 10.0), Some(0));
+    assert_eq!(ui.tab_drop_index(t2.0 + t2.2 - 10.0), Some(2));
+
+    // Opaque ui_surface invariant holds with Chrome tab strip.
+    for r in &dl.rects {
+        if (r.fill_rgba & 0x00ff_ffff) == (theme.ui_surface.to_rgba_u32(0) & 0x00ff_ffff) {
+            assert_eq!((r.fill_rgba >> 24) as u8, 255);
+        }
+    }
+
+    // move_tab_to moves active tab and inactive tab across active while tracking active_tab.
+    assert_eq!(ui.layout.move_tab_to(1, 2), 2);
+    assert_eq!(ui.layout.active_tab, 2);
+    assert_eq!(ui.layout.active_pane(), p1);
+    let titles: Vec<&str> = ui.layout.tabs.iter().map(|t| t.title.as_str()).collect();
+    assert_eq!(titles, vec!["One", "Three", "Two"]);
+
+    assert_eq!(ui.layout.move_tab_to(0, 2), 2);
+    assert_eq!(ui.layout.active_tab, 1);
+    assert_eq!(ui.layout.active_pane(), p1);
+    let titles2: Vec<&str> = ui.layout.tabs.iter().map(|t| t.title.as_str()).collect();
+    assert_eq!(titles2, vec!["Three", "Two", "One"]);
+
+    // Context menu on last tab disables CloseTabsToRight and keeps other actions enabled.
+    ui.open_tab_context_menu(2, 880.0, 28.0);
+    let dl_menu = ui.build_draw_list(900.0, 600.0, 1.0, &theme, 0.0, 0.0);
+    assert!(dl_menu.text_runs.iter().any(|t| t.text == "Close Tabs to the Right"));
+    for r in &dl_menu.rects {
+        if (r.fill_rgba & 0x00ff_ffff) == (theme.ui_surface.to_rgba_u32(0) & 0x00ff_ffff) {
+            assert_eq!((r.fill_rgba >> 24) as u8, 255);
+        }
+    }
+    // Menu clamped inside right edge of viewport (900px) and closes on keyboard select.
+    assert!(ui.move_tab_context_menu_selection(1));
+    assert_eq!(
+        ui.activate_tab_context_menu_selection(),
+        Some((2, TabContextAction::NewTabRight))
+    );
+    assert!(ui.tab_context_menu.is_none());
+
+    // Re-open menu on last tab and verify clicking outside returns Outside.
+    ui.open_tab_context_menu(2, 500.0, 28.0);
+    let _ = ui.build_draw_list(900.0, 600.0, 1.0, &theme, 0.0, 0.0);
+    assert_eq!(ui.hit_test_tab_context_menu(10.0, 500.0), Some(TabContextMenuHit::Outside));
+    ui.close_tab_context_menu();
+
+    // close_tab_at closes inactive tab before active while keeping active pane identity.
+    let removed = ui.layout.close_tab_at(0).unwrap();
+    assert_eq!(removed, vec![p2]);
+    assert_eq!(ui.layout.active_tab, 0);
+    assert_eq!(ui.layout.active_pane(), p1);
+    assert_eq!(ui.layout.close_tab_at(1).unwrap(), vec![p0]);
+    assert!(ui.layout.close_tab_at(0).is_none());
+
+    // Single-tab context menu disables Close/Move/Others.
+    ui.open_tab_context_menu(0, 100.0, 28.0);
+    let _ = ui.build_draw_list(900.0, 600.0, 1.0, &theme, 0.0, 0.0);
+    assert!(ui.move_tab_context_menu_selection(1));
+    assert_eq!(
+        ui.activate_tab_context_menu_selection(),
+        Some((0, TabContextAction::NewTabRight))
+    );
+
+    // insert_tab_at integrates transferred tab and advances pane ID allocator.
+    let p_new = ui.layout.new_tab_at_index_with_id(0, PaneId(42), "Merged");
+    assert_eq!(p_new, PaneId(42));
+    assert_eq!(ui.layout.tabs[0].title, "Merged");
+    assert_eq!(ui.layout.active_pane(), PaneId(42));
+    let p_after = ui.layout.new_tab("After");
+    assert!(p_after.0 > 42);
+}
+

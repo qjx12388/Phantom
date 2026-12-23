@@ -47,7 +47,8 @@ use phantom_ui::palette::{CustomPaletteEntry, PaletteAction, PaletteCommand};
 use phantom_ui::switcher::{SwitcherEntry, SwitcherTarget};
 use phantom_ui::{
     ConfirmDialog, ConfirmDialogHit, InspectorHit, OverlayListHit, PaneScrollInfo, ProgressState,
-    ResizeOverlayMode, ResizeOverlayPosition, SearchBarHit, UiState,
+    ResizeOverlayMode, ResizeOverlayPosition, SearchBarHit, TabBarHit, TabContextAction,
+    TabContextMenuHit, TabDragVisual, UiState,
 };
 use phantom_vt::protocols::{
     KeyEventKind, KeyMods, KittyKeyboardFlags, MouseButtonKind, TermKey, encode_key_event_full,
@@ -232,6 +233,36 @@ pub fn apply_selection_click(
     (sel, click_count == 1)
 }
 
+/// Returns the target tab index for a horizontal drag based on tab center X coordinates.
+pub fn tab_drag_target_index(drag_x: f32, tab_centers: &[f32]) -> Option<usize> {
+    if tab_centers.is_empty() {
+        return None;
+    }
+    for (idx, &center) in tab_centers.iter().enumerate() {
+        if drag_x < center {
+            return Some(idx);
+        }
+    }
+    Some(tab_centers.len() - 1)
+}
+
+/// Returns true once a dragged tab leaves the tab strip vertically by Chrome's detach margin.
+pub fn tab_drag_is_detached(mouse_y: f32, strip_top: f32, strip_bottom: f32, scale: f32) -> bool {
+    let thresh = 28.0 * scale.max(1.0);
+    mouse_y < strip_top - thresh || mouse_y > strip_bottom + thresh
+}
+
+/// Finds the first candidate window whose top drop band `(x, y, w, h)` contains `(screen_x, screen_y)`.
+pub fn find_merge_target_window(
+    screen_x: f64,
+    screen_y: f64,
+    candidates: &[(usize, f64, f64, f64, f64)],
+) -> Option<usize> {
+    candidates.iter().find_map(|&(id, x, y, w, h)| {
+        (screen_x >= x && screen_x <= x + w && screen_y >= y && screen_y <= y + h).then_some(id)
+    })
+}
+
 pub fn select_spawn_command<'a>(
     use_initial_cmd: bool,
     exec_command: Option<&'a str>,
@@ -360,19 +391,33 @@ pub(crate) struct WindowState {
     pub(crate) sync_output_deadline: Option<Instant>,
     pub(crate) pending_resize_sync_at: Option<Instant>,
     pub(crate) pending_close_pane: Option<PaneId>,
-    pub(crate) pending_close_tab: bool,
+    pub(crate) pending_close_tab_idx: Option<usize>,
     pub(crate) pending_close_window: bool,
     pub(crate) pending_paste_text: Option<String>,
     pub(crate) active_mouse_button: Option<MouseButtonKind>,
+    pub(crate) dragging_tab: Option<TabDragState>,
+    pub(crate) last_tab_strip_click: Option<(Instant, (f32, f32))>,
+    pub(crate) tab_wheel_accum: f32,
     pub(crate) bell_title_marker: bool,
     pub(crate) undo_stack: Vec<UndoEntry>,
     pub(crate) redo_stack: Vec<UndoEntry>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TabDragState {
+    pub(crate) tab_idx: usize,
+    pub(crate) start_x: f32,
+    pub(crate) start_y: f32,
+    pub(crate) dragging: bool,
+    pub(crate) detaching: bool,
 }
 
 struct PendingMovedTab {
     tab: Tab,
     panes: HashMap<PaneId, PaneState>,
     inherited_font_size: f32,
+    custom_title: bool,
+    drop_position: Option<(f64, f64)>,
 }
 
 pub struct PhantomApp {
@@ -663,7 +708,12 @@ impl PhantomApp {
             }
         };
         win.set_ime_allowed(true);
-        if self.windows.is_empty()
+        if let Some(drop_pos) = moved_tab.as_ref().and_then(|m| m.drop_position) {
+            win.set_outer_position(winit::dpi::PhysicalPosition::new(
+                (drop_pos.0 - 120.0).max(0.0) as i32,
+                (drop_pos.1 - 20.0).max(0.0) as i32,
+            ));
+        } else if self.windows.is_empty()
             && let (Some(px), Some(py)) =
                 (self.config.window_position_x, self.config.window_position_y)
         {
@@ -743,10 +793,13 @@ impl PhantomApp {
             sync_output_deadline: None,
             pending_resize_sync_at: None,
             pending_close_pane: None,
-            pending_close_tab: false,
+            pending_close_tab_idx: None,
             pending_close_window: false,
             pending_paste_text: None,
             active_mouse_button: None,
+            dragging_tab: None,
+            last_tab_strip_click: None,
+            tab_wheel_accum: 0.0,
             bell_title_marker: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
@@ -763,6 +816,9 @@ impl PhantomApp {
             moved.tab.root.collect_panes(&mut moved_ids);
             if let Some(ws_mut) = self.windows.get_mut(&win_id) {
                 ws_mut.panes = moved.panes;
+                if moved.custom_title {
+                    ws_mut.custom_tab_titles.insert(moved.tab.id);
+                }
             }
             for pid in moved_ids {
                 self.pane_to_win.insert(pid, win_id);
@@ -846,36 +902,127 @@ impl PhantomApp {
         win_id: WindowId,
         event_loop: &ActiveEventLoop,
     ) {
-        let Some(ws) = self.windows.get_mut(&win_id) else {
+        let Some(idx) = self.windows.get(&win_id).map(|ws| ws.ui.layout.active_tab) else {
             return;
         };
-        if ws.ui.layout.tabs.len() <= 1 {
-            return;
-        }
-        let tab = ws.ui.layout.tabs.remove(ws.ui.layout.active_tab);
-        if ws.ui.layout.active_tab >= ws.ui.layout.tabs.len() {
-            ws.ui.layout.active_tab = ws.ui.layout.tabs.len() - 1;
-        }
-        let mut ids = Vec::new();
-        tab.root.collect_panes(&mut ids);
-        let mut moved_panes = HashMap::new();
-        for pid in &ids {
-            if let Some(p) = ws.panes.remove(pid) {
-                moved_panes.insert(*pid, p);
+        self.move_tab_at_to_new_window(win_id, idx, None, event_loop);
+    }
+
+    pub(crate) fn move_tab_at_to_new_window(
+        &mut self,
+        win_id: WindowId,
+        tab_idx: usize,
+        drop_position: Option<(f64, f64)>,
+        event_loop: &ActiveEventLoop,
+    ) {
+        let (tab, moved_panes, font, custom_title, next_src_pid) = {
+            let Some(ws) = self.windows.get_mut(&win_id) else {
+                return;
+            };
+            if ws.ui.layout.tabs.len() <= 1 || tab_idx >= ws.ui.layout.tabs.len() {
+                return;
             }
-        }
-        let font = ws.window_font_size;
+            let tab = ws.ui.layout.tabs.remove(tab_idx);
+            if tab_idx < ws.ui.layout.active_tab {
+                ws.ui.layout.active_tab -= 1;
+            } else if ws.ui.layout.active_tab >= ws.ui.layout.tabs.len() {
+                ws.ui.layout.active_tab = ws.ui.layout.tabs.len() - 1;
+            }
+            let custom_title = ws.custom_tab_titles.remove(&tab.id);
+            let mut ids = Vec::new();
+            tab.root.collect_panes(&mut ids);
+            let mut moved_panes = HashMap::new();
+            for pid in &ids {
+                if let Some(p) = ws.panes.remove(pid) {
+                    moved_panes.insert(*pid, p);
+                }
+            }
+            let next_src_pid = ws.ui.layout.active_pane();
+            (tab, moved_panes, ws.window_font_size, custom_title, next_src_pid)
+        };
         self.sync_pane_grid_sizes(win_id);
-        self.request_redraw_win(win_id);
+        self.on_active_pane_changed(win_id, None, next_src_pid);
         self.request_new_window(
             Some(win_id),
             Some(PendingMovedTab {
                 tab,
                 panes: moved_panes,
                 inherited_font_size: font,
+                custom_title,
+                drop_position,
             }),
             event_loop,
         );
+    }
+
+    pub(crate) fn move_tab_to_existing_window(
+        &mut self,
+        src_win: WindowId,
+        tab_idx: usize,
+        dst_win: WindowId,
+        insert_idx: usize,
+        event_loop: &ActiveEventLoop,
+    ) {
+        if src_win == dst_win {
+            return;
+        }
+        let (tab, moved_panes, moved_ids, custom_title, src_empty, src_next_pid) = {
+            let Some(ws) = self.windows.get_mut(&src_win) else {
+                return;
+            };
+            if tab_idx >= ws.ui.layout.tabs.len() {
+                return;
+            }
+            let tab = ws.ui.layout.tabs.remove(tab_idx);
+            let custom_title = ws.custom_tab_titles.remove(&tab.id);
+            let mut ids = Vec::new();
+            tab.root.collect_panes(&mut ids);
+            let mut moved_panes = HashMap::new();
+            for pid in &ids {
+                if let Some(p) = ws.panes.remove(pid) {
+                    moved_panes.insert(*pid, p);
+                }
+            }
+            let src_empty = ws.ui.layout.tabs.is_empty();
+            let src_next_pid = if src_empty {
+                None
+            } else {
+                if tab_idx < ws.ui.layout.active_tab {
+                    ws.ui.layout.active_tab -= 1;
+                } else if ws.ui.layout.active_tab >= ws.ui.layout.tabs.len() {
+                    ws.ui.layout.active_tab = ws.ui.layout.tabs.len() - 1;
+                }
+                Some(ws.ui.layout.active_pane())
+            };
+            (tab, moved_panes, ids, custom_title, src_empty, src_next_pid)
+        };
+        let (dst_prev_pid, dst_new_pid) = {
+            let Some(dst_ws) = self.windows.get_mut(&dst_win) else {
+                return;
+            };
+            let prev = dst_ws.ui.layout.active_pane();
+            let tab_id = tab.id;
+            dst_ws.ui.layout.insert_tab_at(insert_idx, tab);
+            if custom_title {
+                dst_ws.custom_tab_titles.insert(tab_id);
+            }
+            dst_ws.panes.extend(moved_panes);
+            let next = dst_ws.ui.layout.active_pane();
+            dst_ws.window.focus_window();
+            (prev, next)
+        };
+        for pid in moved_ids {
+            self.pane_to_win.insert(pid, dst_win);
+        }
+        if src_empty {
+            self.close_window_now(src_win, event_loop);
+        } else if let Some(src_next) = src_next_pid {
+            self.sync_pane_grid_sizes(src_win);
+            self.on_active_pane_changed(src_win, None, src_next);
+        }
+        self.active_window = Some(dst_win);
+        self.sync_pane_grid_sizes(dst_win);
+        self.on_active_pane_changed(dst_win, Some(dst_prev_pid), dst_new_pid);
     }
 
     fn spawn_initial_pane(
@@ -1404,16 +1551,46 @@ impl PhantomApp {
     }
 
     pub(crate) fn new_tab_in(&mut self, win_id: WindowId) {
+        self.new_tab_at_in(win_id, None, None);
+    }
+
+    pub(crate) fn new_tab_at_in(
+        &mut self,
+        win_id: WindowId,
+        insert_idx: Option<usize>,
+        inherit_from_tab: Option<usize>,
+    ) {
         let cwd = if self.config.tab_inherit_working_directory {
-            self.active_cwd_in(win_id)
+            if let Some(src_idx) = inherit_from_tab {
+                self.windows
+                    .get(&win_id)
+                    .and_then(|ws| ws.ui.layout.tabs.get(src_idx))
+                    .and_then(|t| {
+                        self.windows
+                            .get(&win_id)
+                            .and_then(|ws| ws.panes.get(&t.active_pane))
+                    })
+                    .and_then(|p| p.terminal.cwd.as_deref())
+                    .and_then(parse_osc7_cwd)
+            } else {
+                self.active_cwd_in(win_id)
+            }
         } else {
             None
         };
-        let at_current = self.config.window_new_tab_position.trim().eq_ignore_ascii_case("current");
+        let at_current = self
+            .config
+            .window_new_tab_position
+            .trim()
+            .eq_ignore_ascii_case("current");
         let new_id = self.alloc_pane_id();
         let prev_pid = if let Some(ws) = self.windows.get_mut(&win_id) {
             let prev = ws.ui.layout.active_pane();
-            ws.ui.layout.new_tab_with_id(new_id, "Shell", at_current);
+            if let Some(idx) = insert_idx {
+                ws.ui.layout.new_tab_at_index_with_id(idx, new_id, "Shell");
+            } else {
+                ws.ui.layout.new_tab_with_id(new_id, "Shell", at_current);
+            }
             Some(prev)
         } else {
             return;
@@ -2160,7 +2337,7 @@ impl PhantomApp {
         if self.should_confirm_close(is_live) {
             if let Some(ws) = self.windows.get_mut(&win_id) {
                 ws.pending_close_pane = Some(target);
-                ws.pending_close_tab = false;
+                ws.pending_close_tab_idx = None;
                 ws.pending_close_window = false;
                 ws.ui.show_confirm_dialog(ConfirmDialog::close_surface());
                 ws.window.request_redraw();
@@ -2175,23 +2352,38 @@ impl PhantomApp {
         win_id: WindowId,
         event_loop: &ActiveEventLoop,
     ) {
+        let Some(idx) = self.windows.get(&win_id).map(|ws| ws.ui.layout.active_tab) else {
+            return;
+        };
+        self.request_close_tab_at(win_id, idx, event_loop);
+    }
+
+    pub(crate) fn request_close_tab_at(
+        &mut self,
+        win_id: WindowId,
+        tab_idx: usize,
+        event_loop: &ActiveEventLoop,
+    ) {
         let is_live = self.windows.get(&win_id).is_some_and(|ws| {
+            let Some(tab) = ws.ui.layout.tabs.get(tab_idx) else {
+                return false;
+            };
             let mut ids = Vec::new();
-            ws.ui.layout.active_tab().root.collect_panes(&mut ids);
+            tab.root.collect_panes(&mut ids);
             ids.iter()
                 .any(|pid| ws.panes.get(pid).is_some_and(|p| p.backend.is_live()))
         });
         if self.should_confirm_close(is_live) {
             if let Some(ws) = self.windows.get_mut(&win_id) {
                 ws.pending_close_pane = None;
-                ws.pending_close_tab = true;
+                ws.pending_close_tab_idx = Some(tab_idx);
                 ws.pending_close_window = false;
                 ws.ui.show_confirm_dialog(ConfirmDialog::close_surface());
                 ws.window.request_redraw();
             }
             return;
         }
-        self.close_active_tab_now(win_id, event_loop);
+        self.close_tab_at_now(win_id, tab_idx, event_loop);
     }
 
     pub(crate) fn request_close_window(&mut self, win_id: WindowId, event_loop: &ActiveEventLoop) {
@@ -2202,7 +2394,7 @@ impl PhantomApp {
         if self.should_confirm_close(is_live) {
             if let Some(ws) = self.windows.get_mut(&win_id) {
                 ws.pending_close_pane = None;
-                ws.pending_close_tab = false;
+                ws.pending_close_tab_idx = None;
                 ws.pending_close_window = true;
                 ws.ui.show_confirm_dialog(ConfirmDialog::close_surface());
                 ws.window.request_redraw();
@@ -2212,16 +2404,37 @@ impl PhantomApp {
         self.close_window_now(win_id, event_loop);
     }
 
-    fn close_active_tab_now(&mut self, win_id: WindowId, event_loop: &ActiveEventLoop) {
-        let removed = self
-            .windows
-            .get_mut(&win_id)
-            .and_then(|ws| ws.ui.layout.close_active_tab());
+    fn close_tab_at_now(
+        &mut self,
+        win_id: WindowId,
+        tab_idx: usize,
+        event_loop: &ActiveEventLoop,
+    ) {
+        let (removed, removed_tab_id, closed_was_active) = {
+            let Some(ws) = self.windows.get_mut(&win_id) else {
+                return;
+            };
+            let tab_id = ws.ui.layout.tabs.get(tab_idx).map(|t| t.id);
+            let was_active = ws.ui.layout.active_tab == tab_idx;
+            let removed = ws.ui.layout.close_tab_at(tab_idx);
+            if removed.is_some()
+                && let Some(tid) = tab_id
+            {
+                ws.custom_tab_titles.remove(&tid);
+            }
+            (removed, tab_id, was_active)
+        };
+        let _ = removed_tab_id;
         if let Some(pids) = removed {
             self.dispose_panes(win_id, &pids);
             self.sync_pane_grid_sizes(win_id);
-            if let Some(next) = self.windows.get(&win_id).map(|ws| ws.ui.layout.active_pane()) {
+            if closed_was_active
+                && let Some(next) = self.windows.get(&win_id).map(|ws| ws.ui.layout.active_pane())
+            {
                 self.on_active_pane_changed(win_id, None, next);
+            } else {
+                self.sync_menu_checks(win_id);
+                self.request_redraw_win(win_id);
             }
         } else {
             self.close_window_now(win_id, event_loop);
@@ -2229,37 +2442,112 @@ impl PhantomApp {
     }
 
     pub(crate) fn close_other_tabs_in(&mut self, win_id: WindowId) {
+        if let Some(idx) = self.windows.get(&win_id).map(|ws| ws.ui.layout.active_tab) {
+            self.close_other_tabs_except(win_id, idx);
+        }
+    }
+
+    pub(crate) fn close_other_tabs_except(&mut self, win_id: WindowId, keep_idx: usize) {
         let mut to_dispose = Vec::new();
+        let mut next_active = None;
         if let Some(ws) = self.windows.get_mut(&win_id) {
-            if ws.ui.layout.tabs.len() <= 1 {
+            if ws.ui.layout.tabs.len() <= 1 || keep_idx >= ws.ui.layout.tabs.len() {
                 return;
             }
-            let keep = ws.ui.layout.tabs.remove(ws.ui.layout.active_tab);
+            let keep = ws.ui.layout.tabs.remove(keep_idx);
             for tab in ws.ui.layout.tabs.drain(..) {
+                ws.custom_tab_titles.remove(&tab.id);
                 tab.root.collect_panes(&mut to_dispose);
             }
+            next_active = Some(keep.active_pane);
             ws.ui.layout.tabs.push(keep);
             ws.ui.layout.active_tab = 0;
         }
         self.dispose_panes(win_id, &to_dispose);
         self.sync_pane_grid_sizes(win_id);
-        self.request_redraw_win(win_id);
+        if let Some(next) = next_active {
+            self.on_active_pane_changed(win_id, None, next);
+        } else {
+            self.request_redraw_win(win_id);
+        }
     }
 
     pub(crate) fn close_tabs_right_in(&mut self, win_id: WindowId) {
+        if let Some(idx) = self.windows.get(&win_id).map(|ws| ws.ui.layout.active_tab) {
+            self.close_tabs_right_of(win_id, idx);
+        }
+    }
+
+    pub(crate) fn close_tabs_right_of(&mut self, win_id: WindowId, anchor_idx: usize) {
         let mut to_dispose = Vec::new();
+        let mut shifted_active = None;
         if let Some(ws) = self.windows.get_mut(&win_id) {
-            let split_at = ws.ui.layout.active_tab + 1;
+            let split_at = anchor_idx + 1;
             if split_at >= ws.ui.layout.tabs.len() {
                 return;
             }
             for tab in ws.ui.layout.tabs.drain(split_at..) {
+                ws.custom_tab_titles.remove(&tab.id);
                 tab.root.collect_panes(&mut to_dispose);
+            }
+            if ws.ui.layout.active_tab >= ws.ui.layout.tabs.len() {
+                ws.ui.layout.active_tab = ws.ui.layout.tabs.len() - 1;
+                shifted_active = Some(ws.ui.layout.active_pane());
             }
         }
         self.dispose_panes(win_id, &to_dispose);
         self.sync_pane_grid_sizes(win_id);
+        if let Some(next) = shifted_active {
+            self.on_active_pane_changed(win_id, None, next);
+        } else {
+            self.request_redraw_win(win_id);
+        }
+    }
+
+    pub(crate) fn rename_tab_at(&mut self, win_id: WindowId, tab_idx: usize) {
+        #[cfg(target_os = "macos")]
+        if let Some(ws) = self.windows.get(&win_id)
+            && let Some(tab) = ws.ui.layout.tabs.get(tab_idx)
+        {
+            let current = tab.title.clone();
+            if let Some(next) = macos_menu::prompt_text_dialog(
+                "Change Tab Title",
+                "Enter a new title for the tab:",
+                &current,
+            ) && let Some(ws) = self.windows.get_mut(&win_id)
+                && let Some(tab) = ws.ui.layout.tabs.get_mut(tab_idx)
+            {
+                let prev = tab.title.clone();
+                let tab_id = tab.id;
+                tab.title = next;
+                ws.custom_tab_titles.insert(tab_id);
+                push_undo(ws, UndoEntry::TabTitle { tab_idx, prev });
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = (win_id, tab_idx);
         self.request_redraw_win(win_id);
+    }
+
+    fn execute_tab_context_action(
+        &mut self,
+        win_id: WindowId,
+        tab_idx: usize,
+        action: TabContextAction,
+        event_loop: &ActiveEventLoop,
+    ) {
+        match action {
+            TabContextAction::NewTabRight => {
+                self.new_tab_at_in(win_id, Some(tab_idx + 1), Some(tab_idx));
+            }
+            TabContextAction::RenameTab => self.rename_tab_at(win_id, tab_idx),
+            TabContextAction::MoveToNewWindow => {
+                self.move_tab_at_to_new_window(win_id, tab_idx, None, event_loop);
+            }
+            TabContextAction::CloseTab => self.request_close_tab_at(win_id, tab_idx, event_loop),
+            TabContextAction::CloseOtherTabs => self.close_other_tabs_except(win_id, tab_idx),
+            TabContextAction::CloseTabsToRight => self.close_tabs_right_of(win_id, tab_idx),
+        }
     }
 
     fn dispose_panes(&mut self, win_id: WindowId, pids: &[PaneId]) {
@@ -3215,11 +3503,11 @@ impl PhantomApp {
         hit: ConfirmDialogHit,
         event_loop: &ActiveEventLoop,
     ) {
-        let (pending_pane, pending_tab, pending_win, pending_paste) =
+        let (pending_pane, pending_tab_idx, pending_win, pending_paste) =
             match self.windows.get_mut(&win_id) {
                 Some(ws) => (
                     ws.pending_close_pane.take(),
-                    std::mem::take(&mut ws.pending_close_tab),
+                    ws.pending_close_tab_idx.take(),
                     std::mem::take(&mut ws.pending_close_window),
                     ws.pending_paste_text.take(),
                 ),
@@ -3236,8 +3524,8 @@ impl PhantomApp {
             self.write_paste_raw(win_id, &txt, bracketed);
         } else if pending_win {
             self.close_window_now(win_id, event_loop);
-        } else if pending_tab {
-            self.close_active_tab_now(win_id, event_loop);
+        } else if let Some(tab_idx) = pending_tab_idx {
+            self.close_tab_at_now(win_id, tab_idx, event_loop);
         } else if let Some(pid) = pending_pane {
             self.close_pane(win_id, pid, true, event_loop);
         }
@@ -3250,10 +3538,11 @@ impl PhantomApp {
         event: &winit::event::KeyEvent,
         event_loop: &ActiveEventLoop,
     ) -> bool {
-        let (has_confirm, has_overview, has_palette, has_switcher, has_search) =
+        let (has_confirm, has_tab_menu, has_overview, has_palette, has_switcher, has_search) =
             match self.windows.get(&win_id) {
                 Some(ws) => (
                     ws.ui.confirm_dialog.is_some(),
+                    ws.ui.tab_context_menu.is_some(),
                     ws.ui.tab_overview.open,
                     ws.ui.palette.open,
                     ws.ui.switcher.open,
@@ -3304,6 +3593,42 @@ impl PhantomApp {
                         d.toggle_selection();
                     }
                     self.request_redraw_win(win_id);
+                }
+                _ => {}
+            }
+            return true;
+        }
+
+        if has_tab_menu {
+            match &event.logical_key {
+                Key::Named(NamedKey::Escape) => {
+                    if let Some(ws) = self.windows.get_mut(&win_id) {
+                        ws.ui.close_tab_context_menu();
+                    }
+                    self.request_redraw_win(win_id);
+                }
+                Key::Named(NamedKey::ArrowUp) => {
+                    if let Some(ws) = self.windows.get_mut(&win_id)
+                        && ws.ui.move_tab_context_menu_selection(-1)
+                    {
+                        ws.window.request_redraw();
+                    }
+                }
+                Key::Named(NamedKey::ArrowDown) => {
+                    if let Some(ws) = self.windows.get_mut(&win_id)
+                        && ws.ui.move_tab_context_menu_selection(1)
+                    {
+                        ws.window.request_redraw();
+                    }
+                }
+                Key::Named(NamedKey::Enter) => {
+                    let chosen = self
+                        .windows
+                        .get_mut(&win_id)
+                        .and_then(|ws| ws.ui.activate_tab_context_menu_selection());
+                    if let Some((tab_idx, action)) = chosen {
+                        self.execute_tab_context_action(win_id, tab_idx, action, event_loop);
+                    }
                 }
                 _ => {}
             }
@@ -4405,6 +4730,12 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
                         ws.next_selection_autoscroll_at = None;
                         ws.dragging_scrollbar = None;
                         ws.dragging_overlay_scrollbar = false;
+                        ws.dragging_tab = None;
+                        ws.ui.tab_drag = None;
+                        ws.ui.close_tab_context_menu();
+                        ws.ui.hovered_tab = None;
+                        ws.ui.hovered_tab_close = None;
+                        ws.ui.hovered_new_tab = false;
                     }
                     if !f && ws.quick_terminal && self.config.quick_terminal_autohide {
                         hide_quick = true;
@@ -4472,6 +4803,21 @@ impl ApplicationHandler<AppEvent> for PhantomApp {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.handle_cursor_moved(window_id, position.x as f32, position.y as f32);
+            }
+            WindowEvent::CursorLeft { .. } => {
+                if let Some(ws) = self.windows.get_mut(&window_id)
+                    && ws.dragging_tab.is_none()
+                {
+                    let changed = ws.ui.hovered_tab.is_some()
+                        || ws.ui.hovered_tab_close.is_some()
+                        || ws.ui.hovered_new_tab;
+                    if changed {
+                        ws.ui.hovered_tab = None;
+                        ws.ui.hovered_tab_close = None;
+                        ws.ui.hovered_new_tab = false;
+                        ws.window.request_redraw();
+                    }
+                }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 self.handle_mouse_input(window_id, state, button, event_loop);
@@ -4693,6 +5039,7 @@ impl PhantomApp {
                 ws.modifiers,
                 !ws.ime_preedit.is_empty(),
                 ws.ui.confirm_dialog.is_some()
+                    || ws.ui.tab_context_menu.is_some()
                     || ws.ui.tab_overview.open
                     || ws.ui.palette.open
                     || ws.ui.switcher.open
@@ -5117,6 +5464,15 @@ impl PhantomApp {
             return;
         }
 
+        if let Some(ws) = self.windows.get_mut(&win_id)
+            && ws.ui.tab_context_menu.is_some()
+        {
+            if ws.ui.hover_tab_context_menu(mx, my) {
+                ws.window.request_redraw();
+            }
+            return;
+        }
+
         if overlay_open {
             if let Some(ws) = self.windows.get_mut(&win_id)
                 && let Some(OverlayListHit::Item(idx)) = ws.ui.hit_test_overlay_list(mx, my)
@@ -5162,6 +5518,76 @@ impl PhantomApp {
                 }
             }
             return;
+        }
+
+        // Active Chrome-style tab drag (horizontal reorder + vertical tear-off detection).
+        if let Some(ws) = self.windows.get_mut(&win_id)
+            && let Some(mut drag) = ws.dragging_tab
+        {
+            let scale = ws.window.scale_factor() as f32;
+            if !drag.dragging && (mx - drag.start_x).hypot(my - drag.start_y) >= 6.0 * scale {
+                drag.dragging = true;
+            }
+            if drag.dragging {
+                let detaching = ws
+                    .ui
+                    .tab_strip_rect()
+                    .is_some_and(|(_, sy, _, sh)| tab_drag_is_detached(my, sy, sy + sh, scale));
+                if !detaching
+                    && let Some(target) = ws.ui.tab_drop_index(mx)
+                    && target != drag.tab_idx
+                    && target < ws.ui.layout.tabs.len()
+                {
+                    let old_idx = drag.tab_idx;
+                    let old_x = ws.ui.tab_rect(old_idx).map(|r| r.0);
+                    let new_x = ws.ui.tab_rect(target).map(|r| r.0);
+                    let moved_to = ws.ui.layout.move_tab_to(old_idx, target);
+                    drag.tab_idx = moved_to;
+                    if let (Some(ox), Some(nx)) = (old_x, new_x) {
+                        drag.start_x += nx - ox;
+                    }
+                }
+                drag.detaching = detaching;
+                ws.ui.tab_drag = Some(TabDragVisual {
+                    tab_idx: drag.tab_idx,
+                    offset_x: if detaching { 0.0 } else { mx - drag.start_x },
+                    detaching,
+                });
+                ws.window.set_cursor(CursorIcon::Grabbing);
+                ws.window.request_redraw();
+            }
+            ws.dragging_tab = Some(drag);
+            return;
+        }
+
+        // Tab bar hover state (× button, tab pill, '+' button).
+        if !selecting
+            && prev_sash.is_none()
+            && prev_sb.is_none()
+            && let Some(ws) = self.windows.get_mut(&win_id)
+        {
+            let (next_tab, next_close, next_new) = match ws.ui.hit_test_tab_bar(mx, my) {
+                Some(TabBarHit::Close(i)) => (Some(i), Some(i), false),
+                Some(TabBarHit::Tab(i)) => (Some(i), None, false),
+                Some(TabBarHit::NewTab) => (None, None, true),
+                Some(TabBarHit::EmptyStrip) | None => (None, None, false),
+            };
+            let hover_changed = ws.ui.hovered_tab != next_tab
+                || ws.ui.hovered_tab_close != next_close
+                || ws.ui.hovered_new_tab != next_new;
+            if hover_changed {
+                ws.ui.hovered_tab = next_tab;
+                ws.ui.hovered_tab_close = next_close;
+                ws.ui.hovered_new_tab = next_new;
+                ws.window.request_redraw();
+            }
+            if next_tab.is_some() || next_new {
+                ws.window.set_cursor(CursorIcon::Pointer);
+                return;
+            }
+            if hover_changed && ws.hovered_url.is_none() {
+                ws.window.set_cursor(CursorIcon::Text);
+            }
         }
 
         if !selecting
@@ -5282,15 +5708,106 @@ impl PhantomApp {
             let mut was_dragging_sash = false;
             let mut overlay_open = false;
             let mut had_reported_press = false;
+            let mut finished_tab_drag = None;
             let was_selecting = self.windows.get_mut(&win_id).is_some_and(|ws| {
                 was_dragging_sash = ws.dragging_sash.take().is_some();
                 ws.dragging_scrollbar = None;
                 ws.dragging_overlay_scrollbar = false;
+                finished_tab_drag = ws.dragging_tab.take();
+                if finished_tab_drag.is_some() {
+                    ws.ui.tab_drag = None;
+                    ws.window.set_cursor(CursorIcon::Text);
+                    ws.window.request_redraw();
+                }
                 ws.next_selection_autoscroll_at = None;
                 had_reported_press = ws.active_mouse_button.take().is_some();
                 overlay_open = ws.ui.palette.open || ws.ui.switcher.open;
                 std::mem::replace(&mut ws.selecting, false)
             });
+            if let Some(drag) = finished_tab_drag {
+                if drag.dragging && drag.detaching {
+                    let src_origin = self.windows.get(&win_id).and_then(|ws| {
+                        ws.window
+                            .inner_position()
+                            .or_else(|_| ws.window.outer_position())
+                            .ok()
+                    });
+                    let src_tabs_len = self
+                        .windows
+                        .get(&win_id)
+                        .map(|ws| ws.ui.layout.tabs.len())
+                        .unwrap_or(0);
+                    if let Some(origin) = src_origin {
+                        let screen_x = origin.x as f64 + mx as f64;
+                        let screen_y = origin.y as f64 + my as f64;
+                        let mut candidates = Vec::new();
+                        let mut cand_wids = Vec::new();
+                        for &other_wid in self.window_order.iter().rev() {
+                            if other_wid == win_id {
+                                continue;
+                            }
+                            if let Some(ow) = self.windows.get(&other_wid)
+                                && let Ok(op) = ow
+                                    .window
+                                    .inner_position()
+                                    .or_else(|_| ow.window.outer_position())
+                            {
+                                let osz = ow.window.inner_size();
+                                let oscale = ow.window.scale_factor();
+                                let idx = cand_wids.len();
+                                cand_wids.push(other_wid);
+                                candidates.push((
+                                    idx,
+                                    op.x as f64,
+                                    op.y as f64,
+                                    osz.width as f64,
+                                    72.0 * oscale,
+                                ));
+                            }
+                        }
+                        if let Some(ci) =
+                            find_merge_target_window(screen_x, screen_y, &candidates)
+                        {
+                            let dst_win = cand_wids[ci];
+                            let insert_idx = self
+                                .windows
+                                .get(&dst_win)
+                                .map(|dst_ws| {
+                                    let dx = candidates[ci].1;
+                                    let local_x = (screen_x - dx) as f32;
+                                    dst_ws
+                                        .ui
+                                        .tab_drop_index(local_x)
+                                        .map(|i| {
+                                            let mid = dst_ws
+                                                .ui
+                                                .tab_rect(i)
+                                                .map(|r| r.0 + r.2 * 0.5)
+                                                .unwrap_or(0.0);
+                                            if local_x >= mid { i + 1 } else { i }
+                                        })
+                                        .unwrap_or(dst_ws.ui.layout.tabs.len())
+                                })
+                                .unwrap_or(0);
+                            self.move_tab_to_existing_window(
+                                win_id,
+                                drag.tab_idx,
+                                dst_win,
+                                insert_idx,
+                                event_loop,
+                            );
+                        } else if src_tabs_len > 1 {
+                            self.move_tab_at_to_new_window(
+                                win_id,
+                                drag.tab_idx,
+                                Some((screen_x, screen_y)),
+                                event_loop,
+                            );
+                        }
+                    }
+                }
+                return;
+            }
             if was_dragging_sash {
                 self.sync_pane_grid_sizes(win_id);
                 self.request_redraw_win(win_id);
@@ -5318,6 +5835,53 @@ impl PhantomApp {
             }
             if was_selecting && matches!(self.config.copy_on_select.as_str(), "true" | "clipboard") {
                 let _ = self.copy_selection_in(win_id);
+            }
+            return;
+        }
+
+        // Right-click tab context menu clicks (consume all clicks while open).
+        if let Some(hit) = self
+            .windows
+            .get(&win_id)
+            .and_then(|ws| ws.ui.hit_test_tab_context_menu(mx, my))
+        {
+            match hit {
+                TabContextMenuHit::Action { tab_idx, action } => {
+                    if let Some(ws) = self.windows.get_mut(&win_id) {
+                        ws.ui.close_tab_context_menu();
+                    }
+                    self.execute_tab_context_action(win_id, tab_idx, action, event_loop);
+                }
+                TabContextMenuHit::Ignored => {}
+                TabContextMenuHit::Outside => {
+                    if let Some(ws) = self.windows.get_mut(&win_id) {
+                        ws.ui.close_tab_context_menu();
+                        ws.window.request_redraw();
+                    }
+                }
+            }
+            return;
+        }
+
+        // Chrome-style tab bar middle-click close and right-click context menu.
+        if button == MouseButton::Middle
+            && let Some(TabBarHit::Tab(tab_idx) | TabBarHit::Close(tab_idx)) = self
+                .windows
+                .get(&win_id)
+                .and_then(|ws| ws.ui.hit_test_tab_bar(mx, my))
+        {
+            self.request_close_tab_at(win_id, tab_idx, event_loop);
+            return;
+        }
+        if button == MouseButton::Right
+            && let Some(TabBarHit::Tab(tab_idx) | TabBarHit::Close(tab_idx)) = self
+                .windows
+                .get(&win_id)
+                .and_then(|ws| ws.ui.hit_test_tab_bar(mx, my))
+        {
+            if let Some(ws) = self.windows.get_mut(&win_id) {
+                ws.ui.open_tab_context_menu(tab_idx, mx, my);
+                ws.window.request_redraw();
             }
             return;
         }
@@ -5496,26 +6060,66 @@ impl PhantomApp {
                 }
                 return;
             }
-            // Tab bar click.
-            if let Some(tab_idx) = self
+            // Chrome-style tab bar click (× close, tab select + drag start, '+' new tab, double-click empty strip).
+            if let Some(tb_hit) = self
                 .windows
                 .get(&win_id)
-                .and_then(|ws| ws.ui.hit_test_tab(mx, my))
+                .and_then(|ws| ws.ui.hit_test_tab_bar(mx, my))
             {
-                let mut changed = None;
-                if let Some(ws) = self.windows.get_mut(&win_id) {
-                    let prev = ws.ui.layout.active_pane();
-                    ws.ui.layout.select_tab(tab_idx);
-                    let next = ws.ui.layout.active_pane();
-                    if next != prev {
-                        changed = Some((prev, next));
+                match tb_hit {
+                    TabBarHit::Close(tab_idx) => {
+                        self.request_close_tab_at(win_id, tab_idx, event_loop);
+                    }
+                    TabBarHit::NewTab => {
+                        self.new_tab_in(win_id);
+                    }
+                    TabBarHit::Tab(tab_idx) => {
+                        let mut changed = None;
+                        if let Some(ws) = self.windows.get_mut(&win_id) {
+                            let prev = ws.ui.layout.active_pane();
+                            ws.ui.layout.select_tab(tab_idx);
+                            let next = ws.ui.layout.active_pane();
+                            if next != prev {
+                                changed = Some((prev, next));
+                            }
+                            ws.dragging_tab = Some(TabDragState {
+                                tab_idx,
+                                start_x: mx,
+                                start_y: my,
+                                dragging: false,
+                                detaching: false,
+                            });
+                            ws.last_tab_strip_click = None;
+                        }
+                        if let Some((prev, next)) = changed {
+                            self.on_active_pane_changed(win_id, Some(prev), next);
+                        }
+                        self.sync_pane_grid_sizes(win_id);
+                        self.request_redraw_win(win_id);
+                    }
+                    TabBarHit::EmptyStrip => {
+                        let now = Instant::now();
+                        let interval_ms = if self.config.click_repeat_interval == 0 {
+                            500
+                        } else {
+                            self.config.click_repeat_interval as u64
+                        };
+                        let is_double = if let Some(ws) = self.windows.get_mut(&win_id) {
+                            let dbl = ws.last_tab_strip_click.is_some_and(|(t, (px, py))| {
+                                now.duration_since(t) <= Duration::from_millis(interval_ms)
+                                    && (px - mx).abs() < 6.0
+                                    && (py - my).abs() < 6.0
+                            });
+                            ws.last_tab_strip_click = if dbl { None } else { Some((now, (mx, my))) };
+                            dbl
+                        } else {
+                            false
+                        };
+                        if is_double {
+                            self.new_tab_in(win_id);
+                        }
                     }
                 }
-                if let Some((prev, next)) = changed {
-                    self.on_active_pane_changed(win_id, Some(prev), next);
-                }
-                self.sync_pane_grid_sizes(win_id);
-                self.request_redraw_win(win_id);
                 return;
             }
             // Draggable split sash.
@@ -5825,6 +6429,59 @@ impl PhantomApp {
                     ws.overlay_scroll_accum = 0.0;
                 }
                 ws.window.request_redraw();
+            }
+            return;
+        }
+        // Mouse wheel over the tab bar switches tabs (Chrome-style).
+        let tab_wheel_step = if let Some(ws) = self.windows.get_mut(&win_id)
+            && ws.ui.tab_context_menu.is_none()
+            && !ws.ui.palette.open
+            && !ws.ui.switcher.open
+            && ws.ui.layout.tabs.len() > 1
+            && ws.ui.hit_test_tab_bar(ws.mouse_pos.0, ws.mouse_pos.1).is_some()
+        {
+            let scale = ws.window.scale_factor() as f32;
+            let step = match delta {
+                MouseScrollDelta::LineDelta(_, y) => {
+                    if y > 0.0 {
+                        -1isize
+                    } else if y < 0.0 {
+                        1isize
+                    } else {
+                        0
+                    }
+                }
+                MouseScrollDelta::PixelDelta(pos) => {
+                    let thresh = (24.0 * scale).max(16.0);
+                    ws.tab_wheel_accum += pos.y as f32;
+                    let s = (ws.tab_wheel_accum / thresh).trunc() as isize;
+                    ws.tab_wheel_accum -= (s as f32) * thresh;
+                    -s
+                }
+            };
+            Some(step)
+        } else {
+            None
+        };
+        if let Some(step) = tab_wheel_step {
+            if step != 0 {
+                let mut changed = None;
+                if let Some(ws) = self.windows.get_mut(&win_id) {
+                    let prev = ws.ui.layout.active_pane();
+                    if step < 0 {
+                        ws.ui.layout.prev_tab();
+                    } else {
+                        ws.ui.layout.next_tab();
+                    }
+                    let next = ws.ui.layout.active_pane();
+                    if next != prev {
+                        changed = Some((prev, next));
+                    }
+                }
+                self.sync_pane_grid_sizes(win_id);
+                if let Some((prev, next)) = changed {
+                    self.on_active_pane_changed(win_id, Some(prev), next);
+                }
             }
             return;
         }

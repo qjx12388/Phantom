@@ -488,9 +488,85 @@ pub(crate) struct CachedInspectorRects {
     pub visible_lines: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabBarHit {
+    Tab(usize),
+    Close(usize),
+    NewTab,
+    EmptyStrip,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabContextAction {
+    NewTabRight,
+    RenameTab,
+    MoveToNewWindow,
+    CloseTab,
+    CloseOtherTabs,
+    CloseTabsToRight,
+}
+
+impl TabContextAction {
+    pub const ALL: [TabContextAction; 6] = [
+        TabContextAction::NewTabRight,
+        TabContextAction::RenameTab,
+        TabContextAction::MoveToNewWindow,
+        TabContextAction::CloseTab,
+        TabContextAction::CloseOtherTabs,
+        TabContextAction::CloseTabsToRight,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            TabContextAction::NewTabRight => "New Tab to Right",
+            TabContextAction::RenameTab => "Rename Tab…",
+            TabContextAction::MoveToNewWindow => "Move Tab to New Window",
+            TabContextAction::CloseTab => "Close Tab",
+            TabContextAction::CloseOtherTabs => "Close Other Tabs",
+            TabContextAction::CloseTabsToRight => "Close Tabs to the Right",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TabContextMenu {
+    pub tab_idx: usize,
+    pub x: f32,
+    pub y: f32,
+    pub hovered: Option<usize>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TabContextMenuHit {
+    Action {
+        tab_idx: usize,
+        action: TabContextAction,
+    },
+    Ignored,
+    Outside,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TabDragVisual {
+    pub tab_idx: usize,
+    pub offset_x: f32,
+    pub detaching: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CachedTabContextMenu {
+    pub card: CachedRect,
+    pub tab_idx: usize,
+    pub items: Vec<(TabContextAction, bool, CachedRect)>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CachedGeometry {
+    pub tab_strip_rect: Option<CachedRect>,
     pub tab_rects: Vec<CachedRect>,
+    pub tab_close_rects: Vec<Option<CachedRect>>,
+    pub tab_new_btn_rect: Option<CachedRect>,
+    pub tab_context_menu: Option<CachedTabContextMenu>,
     pub sash_hit_rects: Vec<CachedRect>,
     pub scrollbars: Vec<ScrollbarRect>,
     pub confirm_rects: Option<CachedConfirmRects>,

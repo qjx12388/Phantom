@@ -3,8 +3,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use phantom_app::cli::{CliOutcome, run_cli_args};
 use phantom_app::{
-    apply_selection_click, format_window_title, next_smooth_scroll_offset,
-    sanitize_macos_modifiers, select_spawn_command, selection_autoscroll_lines,
+    apply_selection_click, find_merge_target_window, format_window_title,
+    next_smooth_scroll_offset, sanitize_macos_modifiers, select_spawn_command,
+    selection_autoscroll_lines, tab_drag_is_detached, tab_drag_target_index,
 };
 use phantom_app::keybinds::{
     KeybindMatch, KeybindState, format_ghostty_trigger, format_shortcut_display,
@@ -878,3 +879,29 @@ fn cli_list_fonts_includes_bundled_and_system_fonts() {
         other => panic!("expected Exit outcome, got {other:?}"),
     }
 }
+
+#[test]
+fn chrome_tab_drag_reorder_detach_and_window_merge_helpers() {
+    let centers = [100.0, 260.0, 420.0];
+    assert_eq!(tab_drag_target_index(40.0, &centers), Some(0));
+    assert_eq!(tab_drag_target_index(200.0, &centers), Some(1));
+    assert_eq!(tab_drag_target_index(350.0, &centers), Some(2));
+    assert_eq!(tab_drag_target_index(900.0, &centers), Some(2));
+    assert_eq!(tab_drag_target_index(100.0, &[]), None);
+
+    // Strip [0.0, 64.0] at scale 2.0 => detach margin = 56px.
+    assert!(!tab_drag_is_detached(30.0, 0.0, 64.0, 2.0));
+    assert!(!tab_drag_is_detached(100.0, 0.0, 64.0, 2.0));
+    assert!(tab_drag_is_detached(121.0, 0.0, 64.0, 2.0));
+    assert!(tab_drag_is_detached(-57.0, 0.0, 64.0, 2.0));
+
+    let windows = [
+        (0usize, 100.0, 100.0, 800.0, 72.0),
+        (1usize, 950.0, 120.0, 600.0, 72.0),
+    ];
+    assert_eq!(find_merge_target_window(250.0, 130.0, &windows), Some(0));
+    assert_eq!(find_merge_target_window(1100.0, 150.0, &windows), Some(1));
+    assert_eq!(find_merge_target_window(250.0, 250.0, &windows), None);
+    assert_eq!(find_merge_target_window(920.0, 130.0, &windows), None);
+}
+

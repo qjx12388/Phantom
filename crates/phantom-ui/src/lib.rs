@@ -17,12 +17,13 @@ use mobile_bar::MobileBar;
 pub use overlay::{
     ConfirmDialog, ConfirmDialogAction, ConfirmDialogHit, OverlayListHit, PaddingResult,
     PaneScrollInfo, ProgressState, ResizeOverlayMode, ResizeOverlayPosition, ResizeOverlayState,
-    ScrollbarHit, ScrollbarRect, SearchBarHit, TabOverview, clamp_list_scroll,
-    compute_balanced_padding, compute_scrollbar_rect,
+    ScrollbarHit, ScrollbarRect, SearchBarHit, TabBarHit, TabContextAction, TabContextMenu,
+    TabContextMenuHit, TabDragVisual, TabOverview, clamp_list_scroll, compute_balanced_padding,
+    compute_scrollbar_rect,
 };
 use overlay::{
     CachedConfirmRects, CachedGeometry, CachedInspectorRects, CachedOverlayList,
-    CachedOverlayScrollbar, CachedRect, CachedSearchRects,
+    CachedOverlayScrollbar, CachedRect, CachedSearchRects, CachedTabContextMenu,
 };
 use palette::CommandPalette;
 pub use palette::split_shortcut_symbols;
@@ -78,6 +79,11 @@ pub struct UiState {
     pub hovered_url: Option<String>,
     pub confirm_dialog: Option<ConfirmDialog>,
     pub tab_overview: TabOverview,
+    pub hovered_tab: Option<usize>,
+    pub hovered_tab_close: Option<usize>,
+    pub hovered_new_tab: bool,
+    pub tab_drag: Option<TabDragVisual>,
+    pub tab_context_menu: Option<TabContextMenu>,
     pub padding_balance: bool,
     pub cell_size: Option<(f32, f32)>,
     pub asymmetric_padding: Option<(f32, f32, f32, f32)>,
@@ -128,6 +134,11 @@ impl UiState {
             hovered_url: None,
             confirm_dialog: None,
             tab_overview: TabOverview::default(),
+            hovered_tab: None,
+            hovered_tab_close: None,
+            hovered_new_tab: false,
+            tab_drag: None,
+            tab_context_menu: None,
             padding_balance: false,
             cell_size: None,
             asymmetric_padding: None,
@@ -274,6 +285,165 @@ impl UiState {
             .tab_rects
             .iter()
             .position(|rect| rect.contains(x, y))
+    }
+
+    pub fn hit_test_tab_bar(&self, x: f32, y: f32) -> Option<TabBarHit> {
+        let cache = self.cached_geometry.lock().unwrap_or_else(|e| e.into_inner());
+        for (idx, rect_opt) in cache.tab_close_rects.iter().enumerate() {
+            if let Some(rect) = rect_opt
+                && rect.contains(x, y)
+            {
+                return Some(TabBarHit::Close(idx));
+            }
+        }
+        if let Some(idx) = cache.tab_rects.iter().position(|r| r.contains(x, y)) {
+            return Some(TabBarHit::Tab(idx));
+        }
+        if let Some(new_btn) = cache.tab_new_btn_rect
+            && new_btn.contains(x, y)
+        {
+            return Some(TabBarHit::NewTab);
+        }
+        if let Some(strip) = cache.tab_strip_rect
+            && strip.contains(x, y)
+        {
+            return Some(TabBarHit::EmptyStrip);
+        }
+        None
+    }
+
+    pub fn tab_rect(&self, idx: usize) -> Option<(f32, f32, f32, f32)> {
+        let cache = self.cached_geometry.lock().unwrap_or_else(|e| e.into_inner());
+        cache.tab_rects.get(idx).map(|r| (r.x, r.y, r.w, r.h))
+    }
+
+    pub fn tab_strip_rect(&self) -> Option<(f32, f32, f32, f32)> {
+        let cache = self.cached_geometry.lock().unwrap_or_else(|e| e.into_inner());
+        cache.tab_strip_rect.map(|r| (r.x, r.y, r.w, r.h))
+    }
+
+    pub fn tab_drop_index(&self, x: f32) -> Option<usize> {
+        let cache = self.cached_geometry.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.tab_rects.is_empty() {
+            return None;
+        }
+        for (idx, r) in cache.tab_rects.iter().enumerate() {
+            if x < r.x + r.w * 0.5 {
+                return Some(idx);
+            }
+        }
+        Some(cache.tab_rects.len() - 1)
+    }
+
+    pub fn open_tab_context_menu(&mut self, tab_idx: usize, x: f32, y: f32) {
+        if tab_idx < self.layout.tabs.len() {
+            self.tab_context_menu = Some(TabContextMenu {
+                tab_idx,
+                x,
+                y,
+                hovered: None,
+            });
+        }
+    }
+
+    pub fn close_tab_context_menu(&mut self) {
+        self.tab_context_menu = None;
+    }
+
+    pub fn hit_test_tab_context_menu(&self, x: f32, y: f32) -> Option<TabContextMenuHit> {
+        self.tab_context_menu.as_ref()?;
+        let cache = self.cached_geometry.lock().unwrap_or_else(|e| e.into_inner());
+        let menu = cache.tab_context_menu.as_ref()?;
+        if !menu.card.contains(x, y) {
+            return Some(TabContextMenuHit::Outside);
+        }
+        for &(action, enabled, rect) in &menu.items {
+            if rect.contains(x, y) {
+                return Some(if enabled {
+                    TabContextMenuHit::Action {
+                        tab_idx: menu.tab_idx,
+                        action,
+                    }
+                } else {
+                    TabContextMenuHit::Ignored
+                });
+            }
+        }
+        Some(TabContextMenuHit::Ignored)
+    }
+
+    pub fn hover_tab_context_menu(&mut self, x: f32, y: f32) -> bool {
+        let next = {
+            let cache = self.cached_geometry.lock().unwrap_or_else(|e| e.into_inner());
+            cache.tab_context_menu.as_ref().and_then(|menu| {
+                menu.items
+                    .iter()
+                    .position(|&(_, enabled, rect)| enabled && rect.contains(x, y))
+            })
+        };
+        if let Some(menu) = &mut self.tab_context_menu
+            && menu.hovered != next
+        {
+            menu.hovered = next;
+            return true;
+        }
+        false
+    }
+
+    pub fn move_tab_context_menu_selection(&mut self, delta: isize) -> bool {
+        let enabled_indices: Vec<usize> = {
+            let cache = self.cached_geometry.lock().unwrap_or_else(|e| e.into_inner());
+            cache
+                .tab_context_menu
+                .as_ref()
+                .map(|m| {
+                    m.items
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, &(_, en, _))| en.then_some(i))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        if enabled_indices.is_empty() {
+            return false;
+        }
+        let Some(menu) = &mut self.tab_context_menu else {
+            return false;
+        };
+        let next = match menu
+            .hovered
+            .and_then(|h| enabled_indices.iter().position(|&idx| idx == h))
+        {
+            Some(pos) => {
+                let n = (pos as isize + delta).rem_euclid(enabled_indices.len() as isize) as usize;
+                enabled_indices[n]
+            }
+            None if delta < 0 => *enabled_indices.last().unwrap(),
+            None => enabled_indices[0],
+        };
+        if menu.hovered != Some(next) {
+            menu.hovered = Some(next);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn activate_tab_context_menu_selection(&mut self) -> Option<(usize, TabContextAction)> {
+        let menu = self.tab_context_menu?;
+        let hovered = menu.hovered?;
+        let cache = self.cached_geometry.lock().unwrap_or_else(|e| e.into_inner());
+        let cached = cache.tab_context_menu.as_ref()?;
+        let &(action, enabled, _) = cached.items.get(hovered)?;
+        if enabled {
+            let tab_idx = cached.tab_idx;
+            drop(cache);
+            self.tab_context_menu = None;
+            Some((tab_idx, action))
+        } else {
+            None
+        }
     }
 
     pub fn hit_test_sash(&self, x: f32, y: f32) -> Option<usize> {
@@ -602,66 +772,251 @@ impl UiState {
             }
         }
 
-        // Smooth top tab strip
+        // Chrome-style top tab strip (attached active tab, dividers, hover pills, × and + buttons)
         if tab_h > 0.0 {
+            let strip_x = left_inset;
+            let strip_w = viewport_w - left_inset - right_inset;
             rects.push(UiRectInstance {
-                rect: [
-                    left_inset,
-                    top_inset,
-                    viewport_w - left_inset - right_inset,
-                    tab_h,
-                ],
+                rect: [strip_x, top_inset, strip_w, tab_h],
                 fill_rgba: theme.ui_surface.to_rgba_u32(255),
-                border_rgba: theme.ui_border.to_rgba_u32(255),
+                border_rgba: 0,
                 radius_px: 0.0,
-                border_width: 1.0,
+                border_width: 0.0,
             });
-            let count = self.layout.tabs.len().max(1) as f32;
-            let gap = 4.0 * scale;
-            let usable = (viewport_w - left_inset - right_inset - 12.0 * scale - gap * (count - 1.0))
+            // Bottom hairline separating strip from content (active tab skirt draws over it).
+            rects.push(UiRectInstance {
+                rect: [strip_x, top_inset + tab_h - 1.0, strip_w, 1.0],
+                fill_rgba: theme.ui_border.to_rgba_u32(180),
+                border_rgba: 0,
+                radius_px: 0.0,
+                border_width: 0.0,
+            });
+            cache.tab_strip_rect = Some(CachedRect {
+                x: strip_x,
+                y: top_inset,
+                w: strip_w,
+                h: tab_h,
+            });
+
+            let tab_count = self.layout.tabs.len();
+            let count = tab_count.max(1) as f32;
+            let gap = 2.0 * scale;
+            let new_btn_sz = 24.0 * scale;
+            let usable = (strip_w - 12.0 * scale - new_btn_sz - 8.0 * scale - gap * (count - 1.0))
                 .max(24.0 * scale);
-            let tw = (usable / count).min(200.0 * scale).max(36.0 * scale);
-            let tab_max_chars = ((tw - 18.0 * scale) / (7.5 * scale.max(0.5)))
-                .floor()
-                .max(3.0) as usize;
-            for (idx, tab) in self.layout.tabs.iter().enumerate() {
+            let tw = (usable / count).min(200.0 * scale).max(48.0 * scale);
+            let dragged_idx = self.tab_drag.map(|d| d.tab_idx).filter(|&i| i < tab_count);
+            let mut order: Vec<usize> = (0..tab_count).filter(|&i| Some(i) != dragged_idx).collect();
+            if let Some(di) = dragged_idx {
+                order.push(di);
+            }
+
+            cache.tab_rects = vec![
+                CachedRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 0.0,
+                    h: 0.0,
+                };
+                tab_count
+            ];
+            cache.tab_close_rects = vec![None; tab_count];
+
+            for idx in 0..tab_count {
+                let tx = strip_x + 6.0 * scale + (idx as f32) * (tw + gap);
                 let active = idx == self.layout.active_tab;
-                let tx = left_inset + 6.0 * scale + (idx as f32) * (tw + gap);
                 let ty = top_inset + 4.0 * scale;
-                let th = tab_h - 8.0 * scale;
-                rects.push(UiRectInstance {
-                    rect: [tx, ty, tw, th],
-                    fill_rgba: if active {
-                        theme.background.to_rgba_u32(255)
-                    } else {
-                        theme.ui_surface.to_rgba_u32(255)
-                    },
-                    border_rgba: if active {
-                        theme.accent.to_rgba_u32(220)
-                    } else {
-                        theme.ui_border.to_rgba_u32(140)
-                    },
-                    radius_px: 6.0 * scale,
-                    border_width: 1.0,
-                });
-                cache.tab_rects.push(CachedRect {
+                let th = if active {
+                    tab_h - 4.0 * scale
+                } else {
+                    tab_h - 8.0 * scale
+                };
+                cache.tab_rects[idx] = CachedRect {
                     x: tx,
                     y: ty,
                     w: tw,
                     h: th,
-                });
+                };
+                let hovered = self.hovered_tab == Some(idx);
+                let show_close = active || hovered || tw >= 90.0 * scale;
+                if show_close && tw >= 44.0 * scale {
+                    let close_sz = 16.0 * scale;
+                    let cx = tx + tw - close_sz - 6.0 * scale;
+                    let cy = top_inset + 4.0 * scale + (tab_h - 8.0 * scale - close_sz) * 0.5;
+                    cache.tab_close_rects[idx] = Some(CachedRect {
+                        x: cx,
+                        y: cy,
+                        w: close_sz,
+                        h: close_sz,
+                    });
+                }
+            }
+
+            for idx in order {
+                let tab = &self.layout.tabs[idx];
+                let active = idx == self.layout.active_tab;
+                let hovered = self.hovered_tab == Some(idx);
+                let drag = self.tab_drag.filter(|d| d.tab_idx == idx);
+                let base_rect = cache.tab_rects[idx];
+                let draw_x = if let Some(d) = drag {
+                    (base_rect.x + d.offset_x)
+                        .clamp(strip_x, (strip_x + strip_w - tw).max(strip_x))
+                } else {
+                    base_rect.x
+                };
+                let ty = base_rect.y;
+                let th = base_rect.h;
+                let detaching = drag.is_some_and(|d| d.detaching);
+
+                if active {
+                    rects.push(UiRectInstance {
+                        rect: [draw_x, ty, tw, th],
+                        fill_rgba: theme.background.to_rgba_u32(255),
+                        border_rgba: if detaching {
+                            theme.accent.to_rgba_u32(240)
+                        } else {
+                            theme.ui_border.to_rgba_u32(180)
+                        },
+                        radius_px: 7.0 * scale,
+                        border_width: if detaching { 1.5 } else { 1.0 },
+                    });
+                    if !detaching {
+                        // Flat bottom skirt merges the active tab cleanly into the viewport.
+                        let skirt_h = (7.0 * scale).min(th);
+                        rects.push(UiRectInstance {
+                            rect: [draw_x, top_inset + tab_h - skirt_h, tw, skirt_h],
+                            fill_rgba: theme.background.to_rgba_u32(255),
+                            border_rgba: 0,
+                            radius_px: 0.0,
+                            border_width: 0.0,
+                        });
+                    }
+                    // Subtle top accent bar matching the active theme.
+                    rects.push(UiRectInstance {
+                        rect: [
+                            draw_x + 8.0 * scale,
+                            ty,
+                            (tw - 16.0 * scale).max(4.0),
+                            (2.0 * scale).max(1.5),
+                        ],
+                        fill_rgba: theme.accent.to_rgba_u32(235),
+                        border_rgba: 0,
+                        radius_px: 1.0 * scale,
+                        border_width: 0.0,
+                    });
+                } else {
+                    if hovered || drag.is_some() {
+                        rects.push(UiRectInstance {
+                            rect: [draw_x, ty, tw, th],
+                            fill_rgba: theme.foreground.to_rgba_u32(if drag.is_some() {
+                                36
+                            } else {
+                                22
+                            }),
+                            border_rgba: if detaching {
+                                theme.accent.to_rgba_u32(220)
+                            } else {
+                                0
+                            },
+                            radius_px: 7.0 * scale,
+                            border_width: if detaching { 1.5 } else { 0.0 },
+                        });
+                    }
+                    let next_active_or_hovered = idx + 1 < tab_count
+                        && (idx + 1 == self.layout.active_tab
+                            || self.hovered_tab == Some(idx + 1)
+                            || dragged_idx == Some(idx + 1));
+                    if idx + 1 < tab_count && !hovered && drag.is_none() && !next_active_or_hovered {
+                        let sep_h = (tab_h - 14.0 * scale).max(8.0);
+                        rects.push(UiRectInstance {
+                            rect: [
+                                draw_x + tw + gap * 0.5,
+                                top_inset + (tab_h - sep_h) * 0.5,
+                                1.0,
+                                sep_h,
+                            ],
+                            fill_rgba: theme.ui_border.to_rgba_u32(120),
+                            border_rgba: 0,
+                            radius_px: 0.0,
+                            border_width: 0.0,
+                        });
+                    }
+                }
+
+                let mut close_reserve = 0.0;
+                if let Some(cr) = cache.tab_close_rects[idx] {
+                    let close_x = cr.x + (draw_x - base_rect.x);
+                    close_reserve = cr.w + 6.0 * scale;
+                    if self.hovered_tab_close == Some(idx) {
+                        rects.push(UiRectInstance {
+                            rect: [close_x, cr.y, cr.w, cr.h],
+                            fill_rgba: theme.foreground.to_rgba_u32(38),
+                            border_rgba: 0,
+                            radius_px: cr.w * 0.5,
+                            border_width: 0.0,
+                        });
+                    }
+                    text_runs.push(UiTextRun {
+                        x: close_x + 4.0 * scale,
+                        y: cr.y + 1.0 * scale,
+                        text: "×".into(),
+                        px_size: 12.0 * scale,
+                        rgba: if self.hovered_tab_close == Some(idx) || active {
+                            theme.foreground.to_rgba_u32(235)
+                        } else {
+                            RgbColor::new(150, 155, 175).to_rgba_u32(210)
+                        },
+                    });
+                }
+
+                let tab_max_chars = ((tw - 14.0 * scale - close_reserve) / (7.5 * scale.max(0.5)))
+                    .floor()
+                    .max(3.0) as usize;
                 text_runs.push(UiTextRun {
-                    x: tx + 10.0 * scale,
-                    y: ty + 5.0 * scale,
+                    x: draw_x + 10.0 * scale,
+                    y: top_inset + 9.0 * scale,
                     text: truncate_chars(&format!("{}: {}", idx + 1, tab.title), tab_max_chars),
                     px_size: 12.0 * scale,
                     rgba: if active {
                         theme.foreground.to_rgba_u32(255)
+                    } else if hovered {
+                        theme.foreground.to_rgba_u32(220)
                     } else {
                         RgbColor::new(150, 155, 175).to_rgba_u32(230)
                     },
                 });
             }
+
+            // '+' new-tab button immediately after the last tab.
+            let new_x = (strip_x + 6.0 * scale + count * (tw + gap) + 4.0 * scale)
+                .min(strip_x + strip_w - new_btn_sz - 4.0 * scale);
+            let new_y = top_inset + (tab_h - new_btn_sz) * 0.5;
+            if self.hovered_new_tab {
+                rects.push(UiRectInstance {
+                    rect: [new_x, new_y, new_btn_sz, new_btn_sz],
+                    fill_rgba: theme.foreground.to_rgba_u32(28),
+                    border_rgba: 0,
+                    radius_px: new_btn_sz * 0.5,
+                    border_width: 0.0,
+                });
+            }
+            text_runs.push(UiTextRun {
+                x: new_x + 7.5 * scale,
+                y: new_y + 4.0 * scale,
+                text: "+".into(),
+                px_size: 14.5 * scale,
+                rgba: if self.hovered_new_tab {
+                    theme.foreground.to_rgba_u32(250)
+                } else {
+                    RgbColor::new(160, 168, 188).to_rgba_u32(230)
+                },
+            });
+            cache.tab_new_btn_rect = Some(CachedRect {
+                x: new_x,
+                y: new_y,
+                w: new_btn_sz,
+                h: new_btn_sz,
+            });
         }
 
         // Thin top progress bar (Ghostty progress-style / OSC 9;4)
@@ -1644,6 +1999,91 @@ impl UiState {
                     rgba: RgbColor::new(160, 168, 188).to_rgba_u32(235),
                 });
             }
+        }
+
+        // Right-click Tab Context Menu
+        if let Some(menu) = self.tab_context_menu
+            && menu.tab_idx < self.layout.tabs.len()
+        {
+            let tab_count = self.layout.tabs.len();
+            let row_h = 26.0 * scale;
+            let sep_h = 9.0 * scale;
+            let pad_v = 6.0 * scale;
+            let mw = (206.0 * scale).min((viewport_w - 16.0 * scale).max(120.0));
+            let mh = pad_v * 2.0 + (TabContextAction::ALL.len() as f32) * row_h + sep_h;
+            let mx = menu
+                .x
+                .clamp(left_inset + 4.0 * scale, (viewport_w - right_inset - mw - 4.0 * scale).max(left_inset + 4.0 * scale));
+            let my = menu
+                .y
+                .clamp(top_inset + 4.0 * scale, (viewport_h - bottom_inset - mh - 4.0 * scale).max(top_inset + 4.0 * scale));
+            rects.push(UiRectInstance {
+                rect: [mx, my, mw, mh],
+                fill_rgba: theme.ui_surface.to_rgba_u32(255),
+                border_rgba: theme.ui_border.to_rgba_u32(220),
+                radius_px: 8.0 * scale,
+                border_width: 1.0,
+            });
+
+            let mut cur_y = my + pad_v;
+            let mut items = Vec::with_capacity(TabContextAction::ALL.len());
+            for (i, action) in TabContextAction::ALL.into_iter().enumerate() {
+                if action == TabContextAction::CloseTab {
+                    rects.push(UiRectInstance {
+                        rect: [mx + 10.0 * scale, cur_y + 4.0 * scale, mw - 20.0 * scale, 1.0],
+                        fill_rgba: theme.ui_border.to_rgba_u32(140),
+                        border_rgba: 0,
+                        radius_px: 0.0,
+                        border_width: 0.0,
+                    });
+                    cur_y += sep_h;
+                }
+                let enabled = match action {
+                    TabContextAction::NewTabRight | TabContextAction::RenameTab => true,
+                    TabContextAction::MoveToNewWindow
+                    | TabContextAction::CloseTab
+                    | TabContextAction::CloseOtherTabs => tab_count > 1,
+                    TabContextAction::CloseTabsToRight => menu.tab_idx + 1 < tab_count,
+                };
+                let item_rect = CachedRect {
+                    x: mx + 4.0 * scale,
+                    y: cur_y,
+                    w: mw - 8.0 * scale,
+                    h: row_h,
+                };
+                if enabled && menu.hovered == Some(i) {
+                    rects.push(UiRectInstance {
+                        rect: [item_rect.x, item_rect.y, item_rect.w, item_rect.h],
+                        fill_rgba: theme.accent.to_rgba_u32(45),
+                        border_rgba: 0,
+                        radius_px: 5.0 * scale,
+                        border_width: 0.0,
+                    });
+                }
+                text_runs.push(UiTextRun {
+                    x: item_rect.x + 10.0 * scale,
+                    y: item_rect.y + 6.0 * scale,
+                    text: action.label().into(),
+                    px_size: 12.0 * scale,
+                    rgba: if enabled {
+                        theme.foreground.to_rgba_u32(245)
+                    } else {
+                        RgbColor::new(120, 126, 145).to_rgba_u32(170)
+                    },
+                });
+                items.push((action, enabled, item_rect));
+                cur_y += row_h;
+            }
+            cache.tab_context_menu = Some(CachedTabContextMenu {
+                card: CachedRect {
+                    x: mx,
+                    y: my,
+                    w: mw,
+                    h: mh,
+                },
+                tab_idx: menu.tab_idx,
+                items,
+            });
         }
 
         // Confirmation / Paste Protection Modal (topmost)
