@@ -12,7 +12,7 @@ elif [[ "$TARGET" == "x86_64-apple-darwin" ]]; then
 else
   ARCH="$(uname -m)"
 fi
-VERSION="${VERSION:-0.0.4}"
+VERSION="${VERSION:-0.0.5}"
 APP_NAME="Phantom"
 DIST_DIR="$ROOT/dist"
 APP_DIR="$DIST_DIR/${APP_NAME}.app"
