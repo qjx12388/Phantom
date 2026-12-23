@@ -1590,3 +1590,59 @@ fn cross_page_selection_copies_across_cold_and_hot_scrollback() {
     let formatted = format_selection(&term, sel, FormatKind::Plain);
     assert_eq!(formatted, expected);
 }
+
+#[test]
+fn scrollback_and_alt_screen_vt_formatters_preserve_styles_links_cjk_wraps_and_bounds() {
+    use phantom_vt::formatter::{format_alt_screen_vt, format_scrollback_vt};
+
+    let mut term = Terminal::new(20, 6);
+    term.feed(b"\r\n\r\n");
+    term.feed(
+        "\x1b[38;2;255;120;0mERR\x1b[0m \x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ 你好\r\n"
+            .as_bytes(),
+    );
+    // Soft-wrapped line longer than 20 columns.
+    term.feed(b"0123456789abcdefghijKLMNO\r\n");
+    assert!(format_alt_screen_vt(&term, 4096).is_none());
+
+    let dumped = format_scrollback_vt(&term, 50, 4096);
+    assert!(
+        dumped.starts_with("\x1b[0;38;2;255;120;0mERR"),
+        "leading blanks not trimmed: {dumped:?}"
+    );
+    assert!(dumped.contains("https://example.com"));
+    assert!(dumped.contains("你好"));
+    assert!(dumped.contains("0123456789abcdefghijKLMNO"), "soft wrap lost: {dumped:?}");
+
+    // Replaying into a wider terminal keeps the soft-wrapped line intact on one row.
+    let mut replayed = Terminal::new(40, 6);
+    replayed.feed(dumped.as_bytes());
+    let plain = phantom_vt::formatter::format_screen(&replayed, phantom_vt::formatter::FormatKind::Plain);
+    let lines: Vec<&str> = plain.lines().collect();
+    assert_eq!(lines, vec!["ERR link 你好", "0123456789abcdefghijKLMNO"]);
+
+    // Truncating by max_lines and max_bytes drops oldest logical lines cleanly.
+    let mut many = Terminal::new(40, 6);
+    for i in 0..30 {
+        many.feed(format!("LINE-{i:02}-你好-payload\r\n").as_bytes());
+    }
+    let last_two = format_scrollback_vt(&many, 3, 4096);
+    assert!(!last_two.contains("LINE-00"));
+    assert!(last_two.contains("LINE-29"));
+    let bounded = format_scrollback_vt(&many, 50, 64);
+    assert!(bounded.len() <= 64, "len={}", bounded.len());
+    assert!(bounded.contains("LINE-29"), "bounded={bounded:?}");
+    assert!(!bounded.contains("LINE-00"), "bounded={bounded:?}");
+
+    // Alternate screen capture returns viewport only while using_alt is true.
+    term.feed(b"\x1b[?1049h\x1b[2J\x1b[H\x1b[32mVIM BUFFER\x1b[0m\r\nline 2");
+    assert!(term.using_alt);
+    let alt = format_alt_screen_vt(&term, 4096).expect("alt screen expected");
+    assert!(alt.contains("VIM BUFFER"));
+    assert!(alt.contains("line 2"));
+    assert!(alt.contains("32m"), "alt={alt:?}");
+    // Primary scrollback remains intact while in alt screen.
+    let prim = format_scrollback_vt(&term, 50, 4096);
+    assert!(prim.contains("ERR"));
+    assert!(!prim.contains("VIM BUFFER"));
+}

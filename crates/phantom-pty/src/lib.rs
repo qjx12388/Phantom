@@ -57,6 +57,7 @@ mod native {
         writer: Mutex<Box<dyn Write + Send>>,
         killer: Mutex<Box<dyn ChildKiller + Send + Sync>>,
         child: Mutex<Option<Box<dyn Child + Send + Sync>>>,
+        shell_pid: Option<u32>,
         exit_code: AtomicI32,
     }
 
@@ -217,6 +218,7 @@ mod native {
                 .slave
                 .spawn_command(cmd)
                 .map_err(|e| PtyError::Spawn(e.to_string()))?;
+            let shell_pid = child.process_id();
             drop(pair.slave);
             let killer = child.clone_killer();
 
@@ -235,6 +237,7 @@ mod native {
                     writer: Mutex::new(writer),
                     killer: Mutex::new(killer),
                     child: Mutex::new(Some(child)),
+                    shell_pid,
                     exit_code: AtomicI32::new(-1),
                 },
                 reader,
@@ -314,6 +317,59 @@ mod native {
             killer.kill().map_err(PtyError::Io)
         }
 
+        pub fn foreground_pid(&self) -> Option<u32> {
+            #[cfg(unix)]
+            {
+                let m = self.master.lock().ok()?;
+                if let Some(fd) = m.as_raw_fd() {
+                    // SAFETY: `fd` is a valid open PTY master owned by `self.master`.
+                    let pgid = unsafe { libc::tcgetpgrp(fd) };
+                    if pgid > 0 {
+                        return Some(pgid as u32);
+                    }
+                }
+            }
+            self.shell_pid
+        }
+
+        pub fn foreground_cwd(&self) -> Option<std::path::PathBuf> {
+            let fg_pid = self.foreground_pid();
+            let candidates = [fg_pid, self.shell_pid];
+            for (idx, pid_opt) in candidates.into_iter().enumerate() {
+                let Some(pid) = pid_opt else {
+                    continue;
+                };
+                if idx == 1 && pid_opt == fg_pid {
+                    continue;
+                }
+                if let Some(path) = query_pid_cwd(pid)
+                    && path.is_dir()
+                {
+                    return Some(path);
+                }
+            }
+            None
+        }
+
+        pub fn foreground_command(&self) -> Option<String> {
+            let fg_pid = self.foreground_pid()?;
+            if Some(fg_pid) == self.shell_pid {
+                return None;
+            }
+            let args = query_pid_argv(fg_pid)?;
+            let first = args.first()?.as_str();
+            let basename = first.rsplit('/').next().unwrap_or(first);
+            if matches!(
+                basename,
+                "zsh" | "-zsh" | "bash" | "-bash" | "fish" | "-fish" | "sh" | "-sh" | "dash" | "-dash"
+            ) {
+                return None;
+            }
+            let joined = args.join(" ");
+            let trimmed = joined.trim();
+            (!trimmed.is_empty()).then(|| trimmed.chars().take(240).collect())
+        }
+
         pub fn is_password_input_active(&self) -> bool {
             #[cfg(unix)]
             {
@@ -336,6 +392,108 @@ mod native {
                 false
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn query_pid_cwd(pid: u32) -> Option<std::path::PathBuf> {
+        let mut info = std::mem::MaybeUninit::<libc::proc_vnodepathinfo>::zeroed();
+        let expected = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+        // SAFETY: `info` is validly sized and zero-initialized for `PROC_PIDVNODEPATHINFO`.
+        let ret = unsafe {
+            libc::proc_pidinfo(
+                pid as libc::c_int,
+                libc::PROC_PIDVNODEPATHINFO,
+                0,
+                info.as_mut_ptr().cast(),
+                expected,
+            )
+        };
+        if ret != expected {
+            return None;
+        }
+        let info = unsafe { info.assume_init() };
+        // SAFETY: `vip_path` is a contiguous 1024-byte (`[[c_char; 32]; 32]`) buffer initialized by `proc_pidinfo`.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                info.pvi_cdir.vip_path.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(&info.pvi_cdir.vip_path),
+            )
+        };
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        let s = std::str::from_utf8(&bytes[..end]).ok()?;
+        (!s.is_empty()).then(|| std::path::PathBuf::from(s))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn query_pid_cwd(pid: u32) -> Option<std::path::PathBuf> {
+        std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fn query_pid_cwd(_pid: u32) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    #[cfg(target_os = "macos")]
+    fn query_pid_argv(pid: u32) -> Option<Vec<String>> {
+        let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut size = buf.len();
+        // SAFETY: `mib` has 3 elements and `buf`/`size` describe a valid writable buffer.
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                mib.len() as libc::c_uint,
+                buf.as_mut_ptr().cast(),
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || size < 4 {
+            return None;
+        }
+        let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        if argc <= 0 {
+            return None;
+        }
+        let data = &buf[4..size];
+        let exec_end = data.iter().position(|&b| b == 0)?;
+        let mut pos = exec_end;
+        while pos < data.len() && data[pos] == 0 {
+            pos += 1;
+        }
+        let mut out = Vec::new();
+        let limit = (argc as usize).min(64);
+        while pos < data.len() && out.len() < limit {
+            let end = data[pos..]
+                .iter()
+                .position(|&b| b == 0)
+                .map(|rel| pos + rel)
+                .unwrap_or(data.len());
+            if end > pos {
+                out.push(String::from_utf8_lossy(&data[pos..end]).into_owned());
+            }
+            pos = end + 1;
+        }
+        (!out.is_empty()).then_some(out)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn query_pid_argv(pid: u32) -> Option<Vec<String>> {
+        let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let out: Vec<String> = raw
+            .split(|&b| b == 0)
+            .filter(|part| !part.is_empty())
+            .take(64)
+            .map(|part| String::from_utf8_lossy(part).into_owned())
+            .collect();
+        (!out.is_empty()).then_some(out)
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    fn query_pid_argv(_pid: u32) -> Option<Vec<String>> {
+        None
     }
 }
 
@@ -414,6 +572,18 @@ impl LocalPty {
 
     pub fn kill(&self) -> Result<(), PtyError> {
         Err(PtyError::UnsupportedPlatform)
+    }
+
+    pub fn foreground_pid(&self) -> Option<u32> {
+        None
+    }
+
+    pub fn foreground_cwd(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    pub fn foreground_command(&self) -> Option<String> {
+        None
     }
 
     pub fn is_password_input_active(&self) -> bool {

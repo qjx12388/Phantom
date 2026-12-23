@@ -399,3 +399,40 @@ mod shell_integration_tests {
         assert!(!out2.contains("\x1b]2;"), "unexpected title seq in {out2:?}");
     }
 }
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn foreground_cwd_reports_spawned_directory_for_live_pty() {
+    let dir = std::env::temp_dir().join(format!("phantom-pty-cwd-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let expected = std::fs::canonicalize(&dir).unwrap();
+
+    let (pty, _reader) = phantom_pty::LocalPty::spawn_with_options(
+        Some("/bin/sh"),
+        &["-c".to_owned(), "sleep 1".to_owned()],
+        80,
+        24,
+        &[],
+        false,
+        phantom_pty::SpawnOptions {
+            working_directory: Some(&expected),
+            term: None,
+        },
+    )
+    .expect("spawn pty");
+
+    let mut observed = None;
+    for _ in 0..20 {
+        if let Some(p) = pty.foreground_cwd() {
+            observed = std::fs::canonicalize(p).ok();
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let _ = pty.kill();
+    let _ = pty.wait_exit();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert_eq!(observed.as_deref(), Some(expected.as_path()));
+}

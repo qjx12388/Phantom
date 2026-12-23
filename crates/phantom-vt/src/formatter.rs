@@ -2,7 +2,7 @@ use core::fmt::Write;
 
 use crate::cell::{Cell, Color, Style, StyleFlags, UnderlineStyle};
 use crate::page::RowMeta;
-use crate::terminal::{Selection, Terminal, serialize_sgr};
+use crate::terminal::{Screen, Selection, Terminal, serialize_sgr};
 
 /// Output encoding format for terminal screen and selection formatting.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,11 +114,113 @@ pub fn format_selection(term: &Terminal, sel: Selection, kind: FormatKind) -> St
     out
 }
 
-fn collect_rows<F>(term: &Terminal, start_abs: usize, end_abs: usize, mut f: F)
+/// Formats primary-screen scrollback history and viewport as VT/ANSI sequences,
+/// preserving soft-wrap continuity so lines reflow cleanly when replayed into a pane.
+pub fn format_scrollback_vt(term: &Terminal, max_lines: usize, max_bytes: usize) -> String {
+    let screen = &term.primary;
+    let total = screen.ring.total_rows();
+    if total == 0 || screen.cols == 0 || max_lines == 0 || max_bytes == 0 {
+        return String::new();
+    }
+    let start = total.saturating_sub(max_lines);
+    format_screen_range_vt(term, screen, start, total - 1, max_bytes)
+}
+
+/// Formats the active alternate-screen viewport as VT/ANSI sequences, or `None`
+/// when the terminal is on the primary screen or has no non-blank rows.
+pub fn format_alt_screen_vt(term: &Terminal, max_bytes: usize) -> Option<String> {
+    if !term.using_alt || max_bytes == 0 {
+        return None;
+    }
+    let screen = &term.alternate;
+    let rows = screen.rows as usize;
+    if rows == 0 || screen.cols == 0 {
+        return None;
+    }
+    let base = screen.viewport_base_abs_row();
+    let s = format_screen_range_vt(term, screen, base, base + rows - 1, max_bytes);
+    (!s.is_empty()).then_some(s)
+}
+
+fn format_screen_range_vt(
+    term: &Terminal,
+    screen: &Screen,
+    start_abs: usize,
+    end_abs: usize,
+    max_bytes: usize,
+) -> String {
+    let mut row_slices = Vec::new();
+    collect_screen_rows(screen, start_abs, end_abs, |abs_row, meta, cells| {
+        row_slices.push((abs_row, meta, cells.to_vec()));
+    });
+
+    let first_non_blank = row_slices
+        .iter()
+        .position(|(_, meta, cells)| meta.is_wrapped() || !cells.iter().all(is_default_blank));
+    let Some(first_idx) = first_non_blank else {
+        return String::new();
+    };
+    let mut last_idx = row_slices.len() - 1;
+    while last_idx > first_idx && row_slices[last_idx].2.iter().all(is_default_blank) {
+        last_idx -= 1;
+    }
+    let slice = &row_slices[first_idx..=last_idx];
+
+    let mut out = String::new();
+    let mut active_style = Style::default();
+    let mut active_link: u16 = 0;
+
+    for (idx, (_, meta, cells)) in slice.iter().enumerate() {
+        let soft_wrap_cont = meta.is_wrapped() && idx + 1 < slice.len();
+        let end = if soft_wrap_cont {
+            cells.len()
+        } else {
+            trim_trailing_default_blanks(cells)
+        };
+        emit_row_slice(
+            term,
+            &cells[..end],
+            FormatKind::Vt,
+            &mut active_style,
+            &mut active_link,
+            &mut out,
+        );
+        if !soft_wrap_cont {
+            close_open_attrs(FormatKind::Vt, &mut active_style, &mut active_link, &mut out);
+            if idx + 1 < slice.len() {
+                out.push_str("\r\n");
+            }
+        }
+    }
+    close_open_attrs(FormatKind::Vt, &mut active_style, &mut active_link, &mut out);
+
+    if out.len() > max_bytes {
+        let mut cut_min = out.len() - max_bytes;
+        while cut_min < out.len() && !out.is_char_boundary(cut_min) {
+            cut_min += 1;
+        }
+        if let Some(rel) = out[cut_min..].find("\r\n") {
+            out.drain(..cut_min + rel + 2);
+        } else {
+            // Single logical line exceeds max_bytes; drop cleanly to avoid partial escape sequences.
+            return String::new();
+        }
+    }
+    out
+}
+
+fn collect_rows<F>(term: &Terminal, start_abs: usize, end_abs: usize, f: F)
 where
     F: FnMut(usize, RowMeta, &[Cell]),
 {
-    let ring = &term.screen().ring;
+    collect_screen_rows(term.screen(), start_abs, end_abs, f);
+}
+
+fn collect_screen_rows<F>(screen: &Screen, start_abs: usize, end_abs: usize, mut f: F)
+where
+    F: FnMut(usize, RowMeta, &[Cell]),
+{
+    let ring = &screen.ring;
     let mut all_hot = true;
     for r in start_abs..=end_abs {
         if ring.hot_row_cells(r).is_none() {
